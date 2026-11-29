@@ -4,6 +4,10 @@
 # Signing with a stable identity keeps Keychain "Always Allow" grants valid across
 # rebuilds. Set QUICK_EDIT_SIGN_IDENTITY to pick one; otherwise the first
 # "Apple Development" identity is used, falling back to ad-hoc signing.
+#
+# macOS vets every binary it hasn't launched before (~1 s for ours), so an unchanged
+# build leaves the existing bundle alone, and the bundled copy is stripped of symbols
+# (target/release/quick-edit keeps them) to make that check quicker.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -11,10 +15,18 @@ cargo build --release
 
 app=target/release/QuickEdit.app
 version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+binary="$app/Contents/MacOS/QuickEdit"
+
+if [[ -f "$binary" && ! target/release/quick-edit -nt "$binary" \
+    && ! assets/icon/AppIcon.icns -nt "$binary" && ! "$0" -nt "$binary" ]]; then
+    echo "$app is up to date"
+    exit 0
+fi
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/quick-edit "$app/Contents/MacOS/QuickEdit"
+cp target/release/quick-edit "$binary"
+strip -x "$binary"
 cp assets/icon/AppIcon.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

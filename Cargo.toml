@@ -50,4 +50,5 @@ debug = "limited"
 debug = "limited"
 lto = "thin"
 codegen-units = 16
+panic = "abort"
 
