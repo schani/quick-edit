@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use futures::{FutureExt as _, future::Shared};
 use gpui::{
     App, AppContext as _, BorrowAppContext, Context, Entity, EventEmitter, Global, SharedString,
@@ -18,7 +18,10 @@ use theme::ActiveTheme as _;
 
 use crate::{
     markdown::Markdown,
-    state::{ArchivedTab, SavedBounds, State, TabId, TabState, WindowId, WindowKind, WindowState},
+    state::{
+        ArchivedTab, MoveTarget, SavedBounds, State, TabId, TabState, WindowId, WindowKind,
+        WindowState,
+    },
     store::{self, Store, secrets},
 };
 
@@ -133,6 +136,37 @@ impl Doc {
             });
         }
         self.markdown = Some(markdown);
+    }
+
+    /// Moves the document's storage between the docs folder and the keychain.
+    fn set_kind(&mut self, kind: WindowKind, cx: &mut Context<Self>) {
+        if kind == self.kind {
+            return;
+        }
+        let id = self.id;
+        match kind {
+            WindowKind::Secrets => {
+                self.kind = kind;
+                self.dirty = true;
+                self.save(cx);
+                self.store.delete_doc(id);
+            }
+            WindowKind::Normal => {
+                let pending = self.save(cx);
+                self.secret_write = None;
+                self.kind = kind;
+                self.dirty = true;
+                self.save(cx);
+                cx.spawn(async move |_, cx| {
+                    if let Some(pending) = pending {
+                        pending.await;
+                    }
+                    let delete = cx.update(|cx| secrets::delete(id, cx));
+                    log_err(delete.await, "removing moved secret");
+                })
+                .detach();
+            }
+        }
     }
 
     /// True while edits are waiting to be written.
@@ -353,23 +387,23 @@ impl Model {
         let fresh = self.fresh_tabs.remove(&tab_id);
         let markdown = self.markdown.clone();
         let doc = cx.new(|cx| Doc::new(tab_id, kind, store, fresh, markdown, cx));
-        if kind == WindowKind::Normal {
-            cx.subscribe(&doc, move |doc, _: &DocEvent, cx| {
-                let title = doc.read(cx).title.to_string();
-                Model::update(cx, |model, cx| {
-                    if let Some(tab) = model
-                        .state
-                        .window_mut(window_id)
-                        .and_then(|w| w.tab_mut(tab_id))
-                        && tab.title != title
-                    {
-                        tab.title = title;
-                        model.menus_changed(cx);
-                    }
-                });
-            })
-            .detach();
-        }
+        // Titles of secret documents never go into the state file.
+        cx.subscribe(&doc, move |doc, _: &DocEvent, cx| {
+            let doc = doc.read(cx);
+            if doc.kind != WindowKind::Normal {
+                return;
+            }
+            let title = doc.title.to_string();
+            Model::update(cx, |model, cx| {
+                if let Some(tab) = model.tab_mut(tab_id)
+                    && tab.title != title
+                {
+                    tab.title = title;
+                    model.menus_changed(cx);
+                }
+            });
+        })
+        .detach();
         self.docs.insert(tab_id, doc.clone());
         doc
     }
@@ -459,6 +493,133 @@ impl Model {
             tab.scroll_offset = scroll_offset;
             self.mark_dirty(cx);
         }
+    }
+
+    fn tab_mut(&mut self, tab_id: TabId) -> Option<&mut TabState> {
+        self.state
+            .windows
+            .iter_mut()
+            .find_map(|w| w.tab_mut(tab_id))
+    }
+
+    /// New windows open slightly offset from the most recently used one.
+    pub fn cascaded_bounds(&self) -> Option<SavedBounds> {
+        let bounds = self
+            .state
+            .windows
+            .iter()
+            .filter(|w| w.open)
+            .max_by_key(|w| w.last_activated)?
+            .bounds?;
+        Some(SavedBounds {
+            mode: crate::state::BoundsMode::Windowed,
+            x: bounds.x + 24.,
+            y: bounds.y + 24.,
+            ..bounds
+        })
+    }
+
+    /// Whether a tab holds nothing and was never touched, so it can just go away.
+    fn is_blank(&self, tab_id: TabId, kind: WindowKind, cx: &App) -> bool {
+        if self.fresh_tabs.contains(&tab_id) {
+            return true;
+        }
+        match self.docs.get(&tab_id) {
+            Some(doc) => doc.read(cx).text(cx).is_some_and(|t| t.is_empty()),
+            None => kind == WindowKind::Normal && self.store.doc_is_empty(tab_id),
+        }
+    }
+
+    /// Moves a tab into another window, converting its storage if it crosses
+    /// between the Secrets window and a normal one. Returns the target window
+    /// and whether the source window was left empty (and is now gone).
+    pub fn move_tab(
+        &mut self,
+        tab_id: TabId,
+        target: MoveTarget,
+        cx: &mut App,
+    ) -> Result<(WindowId, bool)> {
+        let source = self
+            .state
+            .windows
+            .iter()
+            .find(|w| w.tab(tab_id).is_some())
+            .map(|w| (w.id, w.kind))
+            .ok_or_else(|| anyhow!("no such tab"))?;
+        let target_kind = match target {
+            MoveTarget::Secrets => WindowKind::Secrets,
+            MoveTarget::NewWindow => WindowKind::Normal,
+            MoveTarget::Window(id) => {
+                self.state
+                    .window(id)
+                    .ok_or_else(|| anyhow!("no such window"))?
+                    .kind
+            }
+        };
+        if target == MoveTarget::Window(source.0) {
+            return Ok((source.0, false));
+        }
+        let doc = (target_kind != source.1).then(|| self.doc(source.0, tab_id, cx));
+        if doc.as_ref().is_some_and(|doc| !doc.read(cx).is_loaded()) {
+            return Err(anyhow!("the secret couldn't be read from the keychain"));
+        }
+        let target = match target {
+            MoveTarget::NewWindow => {
+                let bounds = self.cascaded_bounds();
+                self.new_window(WindowKind::Normal, bounds, cx)
+            }
+            MoveTarget::Secrets => self.secrets_window_id(self.cascaded_bounds(), cx),
+            MoveTarget::Window(id) => id,
+        };
+        if target == source.0 {
+            return Ok((target, false));
+        }
+
+        let source_window = self.state.window_mut(source.0).expect("source window");
+        let index = source_window.tab_index(tab_id).expect("tab");
+        let mut tab = source_window.tabs.remove(index);
+        if source_window.active_tab == tab_id
+            && let Some(next) = source_window
+                .tabs
+                .get(index)
+                .or_else(|| source_window.tabs.last())
+        {
+            source_window.active_tab = next.id;
+        }
+        let source_empty = source_window.tabs.is_empty();
+
+        if let Some(doc) = doc {
+            doc.update(cx, |doc, cx| doc.set_kind(target_kind, cx));
+            tab.title = match target_kind {
+                WindowKind::Normal => doc.read(cx).title.to_string(),
+                WindowKind::Secrets => String::new(),
+            };
+        }
+
+        // A window's only tab, if blank, gives way to the incoming one.
+        let blank = self.state.window(target).and_then(|w| match w.tabs.as_slice() {
+            [only] if self.is_blank(only.id, w.kind, cx) => Some(only.id),
+            _ => None,
+        });
+        let target_window = self.state.window_mut(target).expect("target window");
+        if let Some(blank) = blank {
+            target_window.tabs.clear();
+            self.docs.remove(&blank);
+            self.store.delete_doc(blank);
+        }
+        let target_window = self.state.window_mut(target).expect("target window");
+        let index = target_window
+            .tab_index(target_window.active_tab)
+            .map_or(target_window.tabs.len(), |i| i + 1);
+        target_window.tabs.insert(index, tab);
+        target_window.active_tab = tab_id;
+
+        if source_empty {
+            self.state.windows.retain(|w| w.id != source.0);
+        }
+        self.menus_changed(cx);
+        self.save_state_now();
+        Ok((target, source_empty))
     }
 
     pub fn new_tab(&mut self, window_id: WindowId, cx: &mut App) -> Option<TabId> {

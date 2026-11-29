@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Downloads editing traces from https://github.com/josephg/editing-traces.
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p traces
+for t in automerge-paper seph-blog1; do
+    curl -sSfL -o "traces/$t.json.gz" \
+        "https://github.com/josephg/editing-traces/raw/master/sequential_traces/$t.json.gz"
+done

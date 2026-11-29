@@ -4,14 +4,16 @@ use std::{collections::HashMap, sync::Arc};
 
 use editor::{Editor, EditorEvent, SelectionEffects, scroll::ScrollAnchor};
 use gpui::{
-    App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
-    SharedString, Subscription, Window, WindowBounds, div, point, prelude::*, px,
+    App, ClickEvent, Context, DismissEvent, Entity, FocusHandle, Focusable, FontWeight,
+    MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window, WindowBounds,
+    anchored, deferred, div, point, prelude::*, px,
 };
 use multi_buffer::MultiBufferOffset;
 use text::{Bias, Point};
 use theme::Theme;
 use ui::{
-    Button, Clickable, Color, Icon, IconName, IconSize, Label, LabelCommon, h_flex, v_flex,
+    Button, Clickable, Color, ContextMenu, Icon, IconName, IconSize, Label, LabelCommon, h_flex,
+    v_flex,
 };
 
 use crate::{
@@ -20,6 +22,11 @@ use crate::{
     model::{Doc, DocEvent, Model},
     state::{BoundsMode, SavedBounds, TabId, WindowId, WindowKind},
 };
+
+/// Lets a window ask the app to open or raise another one.
+pub struct OpenWindowHook(pub fn(WindowId, &mut App));
+
+impl gpui::Global for OpenWindowHook {}
 
 pub const TITLE_BAR_HEIGHT: f32 = 30.;
 const TAB_BAR_HEIGHT: f32 = 26.;
@@ -34,6 +41,7 @@ pub struct EditorWindow {
     title: String,
     should_move: bool,
     inverted_theme: Option<(bool, Arc<Theme>)>,
+    tab_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,6 +79,7 @@ impl EditorWindow {
             title: String::new(),
             should_move: false,
             inverted_theme: None,
+            tab_menu: None,
             _subscriptions: subscriptions,
         };
         this.show_active_tab(window, cx);
@@ -102,7 +111,7 @@ impl EditorWindow {
     }
 
     /// Makes sure the active tab has a live editor and focuses it.
-    fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab_id) = self.active_tab(cx) else {
             return;
         };
@@ -261,6 +270,49 @@ impl EditorWindow {
         }
     }
 
+    fn deploy_tab_menu(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = move_menu(window_id, tab_id, window, cx);
+        let focus = menu.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.tab_menu = None;
+            this.focus_active(window, cx);
+            cx.notify();
+        });
+        self.tab_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
+    fn move_tab(&mut self, action: &MoveTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = action.tab.or_else(|| self.active_tab(cx)) else {
+            return;
+        };
+        match Model::update(cx, |model, cx| model.move_tab(tab_id, action.target, cx)) {
+            Ok((target, source_gone)) => {
+                if target == self.id {
+                    return;
+                }
+                self.editors.remove(&tab_id);
+                self.doc_subscriptions.remove(&tab_id);
+                if source_gone {
+                    window.remove_window();
+                } else {
+                    self.show_active_tab(window, cx);
+                }
+                let open_window = cx.global::<OpenWindowHook>().0;
+                cx.defer(move |cx| open_window(target, cx));
+            }
+            Err(err) => log::error!("moving tab: {err:#}"),
+        }
+    }
+
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.id;
         Model::update(cx, |model, cx| model.close_window(id, cx));
@@ -358,6 +410,7 @@ impl EditorWindow {
             .border_color(p.separator)
             .children(tabs.iter().map(|tab| {
                 let tab_id = tab.id;
+                let window_id = self.id;
                 let group = SharedString::from(format!("tab-{tab_id}"));
                 div()
                     .id(("tab", tab_id))
@@ -379,6 +432,14 @@ impl EditorWindow {
                     .on_mouse_up(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| this.close(tab_id, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.deploy_tab_menu(window_id, tab_id, event.position, window, cx)
+                        }),
                     )
                     .child(
                         div()
@@ -502,6 +563,54 @@ impl EditorWindow {
     }
 }
 
+/// "Move to" entries for a tab's context menu.
+fn move_menu(
+    window_id: WindowId,
+    tab_id: TabId,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    let state = &Model::global(cx).state;
+    let in_secrets = state.window(window_id).is_some_and(|w| w.kind == WindowKind::Secrets);
+    let others: Vec<(WindowId, String)> = state
+        .windows
+        .iter()
+        .filter(|w| w.open && w.id != window_id && w.kind == WindowKind::Normal)
+        .map(|w| {
+            let title = w
+                .tab(w.active_tab)
+                .map(|t| t.title.as_str())
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Untitled");
+            (w.id, title.to_string())
+        })
+        .collect();
+    ContextMenu::build(window, cx, move |mut menu, _, _| {
+        let entry = |menu: ContextMenu, label: String, target: MoveTarget| {
+            menu.entry(label, None, move |window, cx| {
+                window.dispatch_action(
+                    Box::new(MoveTab {
+                        tab: Some(tab_id),
+                        target,
+                    }),
+                    cx,
+                )
+            })
+        };
+        menu = entry(menu, "Move to New Window".into(), MoveTarget::NewWindow);
+        if !in_secrets {
+            menu = entry(menu, "Move to Secrets".into(), MoveTarget::Secrets);
+        }
+        if !others.is_empty() {
+            menu = menu.separator();
+        }
+        for (id, title) in &others {
+            menu = entry(menu, format!("Move to “{title}”"), MoveTarget::Window(*id));
+        }
+        menu
+    })
+}
+
 struct TabInfo {
     id: TabId,
     active: bool,
@@ -592,6 +701,7 @@ impl Render for EditorWindow {
             .on_action(cx.listener(Self::activate_tab))
             .on_action(cx.listener(Self::activate_last_tab))
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::move_tab))
             .on_action(cx.listener(Self::minimize))
             .on_action(cx.listener(Self::zoom))
             .child(self.render_title_bar(title, tabs.len() < 2, p, cx))
@@ -616,7 +726,15 @@ impl Render for EditorWindow {
                     _ => this,
                 }
             }))
-            .child(self.render_status_bar(active_doc.as_ref(), p, cx));
+            .child(self.render_status_bar(active_doc.as_ref(), p, cx))
+            .children(self.tab_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }));
 
         match self.inverted_theme(dark, cx).filter(|_| secrets) {
             Some(theme) => ThemeScope::new(theme, content).into_any_element(),

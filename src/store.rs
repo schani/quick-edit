@@ -151,6 +151,10 @@ pub mod secrets {
         }
     }
 
+    pub fn delete(id: TabId, cx: &App) -> Task<Result<()>> {
+        cx.delete_credentials(&live_key(id))
+    }
+
     pub fn archive(id: TabId, text: &str, cx: &App) -> Task<Result<()>> {
         let write = if text.is_empty() {
             None

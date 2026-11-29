@@ -9,6 +9,14 @@ pub enum WindowKind {
     Secrets,
 }
 
+/// Where a tab is moved to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MoveTarget {
+    NewWindow,
+    Secrets,
+    Window(WindowId),
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct State {
     pub next_id: u64,

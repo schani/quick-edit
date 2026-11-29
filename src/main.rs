@@ -21,7 +21,7 @@ use crate::{
     model::Model,
     state::{BoundsMode, SavedBounds, WindowId, WindowKind},
     store::Store,
-    window_view::EditorWindow,
+    window_view::{EditorWindow, OpenWindowHook},
 };
 
 const USER_SETTINGS: &str = r##"{
@@ -179,6 +179,7 @@ fn init(store: Store, cx: &mut App) {
     Model::init(store, cx);
     mark!("state loaded");
     cx.set_global(Windows::default());
+    cx.set_global(OpenWindowHook(open_window));
 
     load_keymap(cx);
     mark!("keymap");
@@ -305,14 +306,14 @@ fn load_keymap(cx: &mut App) {
 
 fn register_actions(cx: &mut App) {
     cx.on_action(|_: &NewWindow, cx| {
-        let bounds = cascaded_bounds(cx);
+        let bounds = Model::global(cx).cascaded_bounds();
         let id = Model::update(cx, |model, cx| {
             model.new_window(WindowKind::Normal, bounds, cx)
         });
         open_window(id, cx);
     });
     cx.on_action(|_: &ShowSecrets, cx| {
-        let bounds = cascaded_bounds(cx);
+        let bounds = Model::global(cx).cascaded_bounds();
         let id = Model::update(cx, |model, cx| model.secrets_window_id(bounds, cx));
         open_window(id, cx);
     });
@@ -361,12 +362,39 @@ fn set_menus(cx: &mut App) {
         );
     }
 
+    let move_to = |target| MoveTab { tab: None, target };
+    let mut move_menu = vec![
+        MenuItem::action("New Window", move_to(MoveTarget::NewWindow)),
+        MenuItem::action("Secrets", move_to(MoveTarget::Secrets)),
+    ];
+    let open: Vec<_> = model
+        .state
+        .windows
+        .iter()
+        .filter(|w| w.open && w.kind == WindowKind::Normal)
+        .collect();
+    if !open.is_empty() {
+        move_menu.push(MenuItem::separator());
+    }
+    for w in open {
+        let title = w
+            .tab(w.active_tab)
+            .map(|t| t.title.as_str())
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Untitled");
+        move_menu.push(MenuItem::action(
+            title.to_string(),
+            move_to(MoveTarget::Window(w.id)),
+        ));
+    }
+
     let mut window_menu = vec![
         MenuItem::action("Minimize", Minimize),
         MenuItem::action("Zoom", Zoom),
         MenuItem::separator(),
         MenuItem::action("Show Next Tab", NextTab),
         MenuItem::action("Show Previous Tab", PreviousTab),
+        MenuItem::submenu(Menu::new("Move Tab To").items(move_menu)),
         MenuItem::separator(),
         MenuItem::action("Secrets", ShowSecrets),
     ];
@@ -442,7 +470,10 @@ fn open_most_recent_window(cx: &mut App) {
 
 fn open_window(id: WindowId, cx: &mut App) {
     if let Some(handle) = cx.global::<Windows>().0.get(&id).copied() {
-        let activated = handle.update(cx, |_, window, _| window.activate_window());
+        let activated = handle.update(cx, |view, window, cx| {
+            window.activate_window();
+            view.show_active_tab(window, cx);
+        });
         if activated.is_ok() {
             return;
         }
@@ -504,22 +535,5 @@ fn restorable_bounds(saved: SavedBounds, cx: &App) -> Option<WindowBounds> {
         BoundsMode::Windowed => WindowBounds::Windowed(bounds),
         BoundsMode::Maximized => WindowBounds::Maximized(bounds),
         BoundsMode::Fullscreen => WindowBounds::Fullscreen(bounds),
-    })
-}
-
-/// New windows open slightly offset from the most recently used one.
-fn cascaded_bounds(cx: &App) -> Option<SavedBounds> {
-    let bounds = Model::global(cx)
-        .state
-        .windows
-        .iter()
-        .filter(|w| w.open)
-        .max_by_key(|w| w.last_activated)?
-        .bounds?;
-    Some(SavedBounds {
-        mode: BoundsMode::Windowed,
-        x: bounds.x + 24.,
-        y: bounds.y + 24.,
-        ..bounds
     })
 }
