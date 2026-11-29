@@ -4,6 +4,7 @@ mod markdown;
 mod model;
 mod state;
 mod store;
+mod tab_drag;
 mod window_view;
 
 use std::{collections::HashMap, sync::OnceLock, time::Instant};

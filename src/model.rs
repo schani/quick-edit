@@ -556,10 +556,13 @@ impl Model {
     /// Moves a tab into another window, converting its storage if it crosses
     /// between the Secrets window and a normal one. Returns the target window
     /// and whether the source window was left empty (and is now gone).
-    pub fn move_tab(
+    /// Moves a tab, inserting it before `insert_at` in the target window (after the
+    /// active tab if `None`). Within its own window, an index reorders the tab.
+    pub fn move_tab_to(
         &mut self,
         tab_id: TabId,
         target: MoveTarget,
+        insert_at: Option<usize>,
         cx: &mut App,
     ) -> Result<(WindowId, bool)> {
         let source = self
@@ -580,6 +583,9 @@ impl Model {
             }
         };
         if target == MoveTarget::Window(source.0) {
+            if let Some(index) = insert_at {
+                self.reorder_tab(source.0, tab_id, index, cx);
+            }
             return Ok((source.0, false));
         }
         let doc = (target_kind != source.1).then(|| self.doc(source.0, tab_id, cx));
@@ -631,9 +637,14 @@ impl Model {
             self.store.delete_doc(blank);
         }
         let target_window = self.state.window_mut(target).expect("target window");
-        let index = target_window
-            .tab_index(target_window.active_tab)
-            .map_or(target_window.tabs.len(), |i| i + 1);
+        let index = insert_at.map_or_else(
+            || {
+                target_window
+                    .tab_index(target_window.active_tab)
+                    .map_or(target_window.tabs.len(), |i| i + 1)
+            },
+            |index| index.min(target_window.tabs.len()),
+        );
         target_window.tabs.insert(index, tab);
         target_window.active_tab = tab_id;
 
@@ -643,6 +654,21 @@ impl Model {
         self.menus_changed(cx);
         self.save_state_now();
         Ok((target, source_empty))
+    }
+
+    fn reorder_tab(&mut self, window_id: WindowId, tab_id: TabId, index: usize, cx: &mut App) {
+        let Some(window) = self.state.window_mut(window_id) else {
+            return;
+        };
+        let Some(from) = window.tab_index(tab_id) else {
+            return;
+        };
+        let to = if index > from { index - 1 } else { index }.min(window.tabs.len() - 1);
+        if from != to {
+            let tab = window.tabs.remove(from);
+            window.tabs.insert(to, tab);
+            self.mark_dirty(cx);
+        }
     }
 
     pub fn new_tab(&mut self, window_id: WindowId, cx: &mut App) -> Option<TabId> {

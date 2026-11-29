@@ -5,8 +5,9 @@ use std::{collections::HashMap, sync::Arc};
 use editor::{Editor, EditorEvent, SelectionEffects, scroll::ScrollAnchor};
 use gpui::{
     App, ClickEvent, Context, DismissEvent, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window, WindowBounds,
-    anchored, deferred, div, point, prelude::*, px,
+    DispatchPhase, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    SharedString, Subscription, Window, WindowBounds, anchored, canvas, deferred, div, point,
+    prelude::*, px,
 };
 use multi_buffer::MultiBufferOffset;
 use text::{Bias, Point};
@@ -21,6 +22,7 @@ use crate::{
     chrome::{Palette, ThemeScope, UI_FONT, editor_theme, is_dark},
     model::{Doc, DocEvent, Model},
     state::{BoundsMode, SavedBounds, TabId, WindowId, WindowKind},
+    tab_drag::{DraggedTab, DropSpot, OpenWindows, TabDrag, TabGhost, drop_spot},
 };
 
 /// Lets a window ask the app to open or raise another one.
@@ -29,7 +31,8 @@ pub struct OpenWindowHook(pub fn(WindowId, &mut App));
 impl gpui::Global for OpenWindowHook {}
 
 pub const TITLE_BAR_HEIGHT: f32 = 30.;
-const TAB_BAR_HEIGHT: f32 = 26.;
+pub const TAB_BAR_HEIGHT: f32 = 26.;
+pub const NEW_TAB_BUTTON_WIDTH: f32 = 30.;
 const STATUS_BAR_HEIGHT: f32 = 24.;
 
 pub struct EditorWindow {
@@ -69,7 +72,20 @@ impl EditorWindow {
                 theme_settings::reload_theme(cx);
                 Model::global(cx).theme_changed(cx);
             }),
+            cx.observe_global::<TabDrag>(|_, cx| cx.notify()),
         ];
+        let handle = window.window_handle();
+        cx.update_default_global::<OpenWindows, _>(|windows, _| {
+            windows.0.insert(id, handle);
+        });
+        let mut subscriptions = subscriptions;
+        subscriptions.push(cx.on_release(move |_, cx| {
+            cx.update_default_global::<OpenWindows, _>(|windows, _| {
+                if windows.0.get(&id) == Some(&handle) {
+                    windows.0.remove(&id);
+                }
+            });
+        }));
         let mut this = Self {
             id,
             kind,
@@ -294,9 +310,31 @@ impl EditorWindow {
         let Some(tab_id) = action.tab.or_else(|| self.active_tab(cx)) else {
             return;
         };
-        match Model::update(cx, |model, cx| model.move_tab(tab_id, action.target, cx)) {
+        self.move_tab_to(tab_id, action.target, None, None, window, cx);
+    }
+
+    /// Moves a tab (see [`Model::move_tab_to`]), giving a newly created target window
+    /// `bounds` if set.
+    fn move_tab_to(
+        &mut self,
+        tab_id: TabId,
+        target: MoveTarget,
+        index: Option<usize>,
+        bounds: Option<SavedBounds>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let moved = Model::update(cx, |model, cx| {
+            let moved = model.move_tab_to(tab_id, target, index, cx);
+            if let (Ok((target, _)), Some(bounds)) = (&moved, bounds) {
+                model.set_bounds(*target, bounds, cx);
+            }
+            moved
+        });
+        match moved {
             Ok((target, source_gone)) => {
                 if target == self.id {
+                    cx.notify();
                     return;
                 }
                 self.editors.remove(&tab_id);
@@ -311,6 +349,56 @@ impl EditorWindow {
             }
             Err(err) => log::error!("moving tab: {err:#}"),
         }
+    }
+
+    fn tab_drag_moved(
+        &mut self,
+        event: &DragMoveEvent<DraggedTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let screen = window.bounds().origin + event.event.position;
+        let spot = drop_spot(screen, (self.id, window.bounds()), cx);
+        TabDrag::set_spot(spot, cx);
+    }
+
+    fn tab_drag_released(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.has_active_drag() {
+            return;
+        }
+        let Some(drag) = TabDrag::take(cx) else {
+            return;
+        };
+        let bounds = window.bounds();
+        let screen = bounds.origin + event.position;
+        let spot = drop_spot(screen, (self.id, bounds), cx);
+        // Moving now would rebuild the tab bar under GPUI's own mouse-up handling.
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            view.update(cx, |this, cx| {
+                let (target, index, bounds) = match spot {
+                    Some(DropSpot { window, index }) if window == this.id => match index {
+                        Some(index) => (MoveTarget::Window(window), Some(index), None),
+                        None => return,
+                    },
+                    Some(DropSpot { window, index }) => (MoveTarget::Window(window), index, None),
+                    // A secret only leaves the Secrets window for a window it's dropped on.
+                    None if drag.kind == WindowKind::Secrets => return,
+                    None => {
+                        let new_bounds = SavedBounds {
+                            mode: BoundsMode::Windowed,
+                            x: f32::from(screen.x) - 80.,
+                            y: f32::from(screen.y) - TITLE_BAR_HEIGHT / 2.,
+                            width: bounds.size.width.into(),
+                            height: bounds.size.height.into(),
+                        };
+                        (MoveTarget::NewWindow, None, Some(new_bounds))
+                    }
+                };
+                this.move_tab_to(drag.tab, target, index, bounds, window, cx);
+            })
+            .ok();
+        });
     }
 
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,6 +489,20 @@ impl EditorWindow {
     }
 
     fn render_tab_bar(&self, tabs: &[TabInfo], p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let dragging = TabDrag::dragging(cx);
+        let drop_index = TabDrag::spot(cx)
+            .filter(|spot| spot.window == self.id)
+            .and_then(|spot| spot.index);
+        let marker = move |right: bool| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(2.))
+                .map(|this| if right { this.right(px(-1.)) } else { this.left(px(-1.)) })
+                .bg(p.accent)
+        };
+        let last = tabs.len().saturating_sub(1);
         h_flex()
             .h(px(TAB_BAR_HEIGHT))
             .flex_none()
@@ -408,9 +510,15 @@ impl EditorWindow {
             .border_t_1()
             .border_b_1()
             .border_color(p.separator)
-            .children(tabs.iter().map(|tab| {
+            .children(tabs.iter().enumerate().map(|(ix, tab)| {
                 let tab_id = tab.id;
                 let window_id = self.id;
+                let dragged = DraggedTab {
+                    tab: tab_id,
+                    kind: self.kind,
+                    title: tab.title.clone(),
+                    palette: p,
+                };
                 let group = SharedString::from(format!("tab-{tab_id}"));
                 div()
                     .id(("tab", tab_id))
@@ -426,6 +534,15 @@ impl EditorWindow {
                     .border_r_1()
                     .border_color(p.separator)
                     .when(tab.active, |this| this.bg(p.title_bar))
+                    .when(dragging == Some(tab_id), |this| this.opacity(0.4))
+                    .when(drop_index == Some(ix), |this| this.child(marker(false)))
+                    .when(ix == last && drop_index == Some(ix + 1), |this| {
+                        this.child(marker(true))
+                    })
+                    .on_drag(dragged, |dragged, _, _, cx| {
+                        TabDrag::start(dragged.clone(), cx);
+                        cx.new(|_| TabGhost(dragged.clone()))
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.activate(tab_id, window, cx)
                     }))
@@ -478,7 +595,7 @@ impl EditorWindow {
             .child(
                 div()
                     .id("new-tab")
-                    .w(px(30.))
+                    .w(px(NEW_TAB_BUTTON_WIDTH))
                     .h_full()
                     .flex()
                     .flex_none()
@@ -687,6 +804,7 @@ impl Render for EditorWindow {
         let content = v_flex()
             .key_context("QuickEditWindow")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .font_family(UI_FONT)
             .bg(p.editor)
@@ -701,6 +819,12 @@ impl Render for EditorWindow {
             .on_action(cx.listener(Self::move_tab))
             .on_action(cx.listener(Self::minimize))
             .on_action(cx.listener(Self::zoom))
+            .on_drag_move(cx.listener(Self::tab_drag_moved))
+            .capture_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && TabDrag::cancel(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.render_title_bar(title, tabs.len() < 2, p, cx))
             .when(tabs.len() > 1, |this| {
                 this.child(self.render_tab_bar(&tabs, p, cx))
@@ -724,6 +848,39 @@ impl Render for EditorWindow {
                 }
             }))
             .child(self.render_status_bar(active_doc.as_ref(), p, cx))
+            .when(
+                TabDrag::spot(cx).is_some_and(|spot| {
+                    spot.window == self.id && (spot.index.is_none() || tabs.len() < 2)
+                }),
+                |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .border_2()
+                            .border_color(p.accent),
+                    )
+                },
+            )
+            .child({
+                // A drag's mouse-up can land outside every element (or window), so
+                // listen for it directly.
+                let view = cx.entity().downgrade();
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let view = view.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                view.update(cx, |this, cx| this.tab_drag_released(event, window, cx))
+                                    .ok();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
             .children(self.tab_menu.as_ref().map(|(menu, position, _)| {
                 deferred(
                     anchored()

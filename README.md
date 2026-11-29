@@ -15,6 +15,9 @@ text, ultramarine as the accent.
   isn't accessible from the UI yet.
 - **Closing a window** keeps it; reopen it from the **Window** menu. Windows with
   nothing in them are discarded.
+- **Dragging a tab** reorders it, moves it into the window it's dropped on, or, dropped
+  outside every window, gives it a window of its own. `Esc` cancels the drag. A secret
+  only leaves the Secrets window when dropped onto another window.
 - **Secrets** (`⌘⇧S`) is a special window, drawn in the inverted appearance (dark when
   the system is light and vice versa), whose tabs are stored in the macOS Keychain
   (login keychain, one item per tab, `quick-edit://secret/<id>`). Archived secrets move
