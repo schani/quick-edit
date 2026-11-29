@@ -49,6 +49,9 @@ open target/release/QuickEdit.app
 `QUICK_EDIT_SIGN_IDENTITY`). A stable signature matters: Keychain access grants are tied
 to it, so an ad-hoc signed build asks for Keychain access again after every rebuild.
 
+The app icon's source is `assets/icon/AppIcon.svg`; `script/icon` regenerates
+`AppIcon.icns` from it.
+
 ## Storage
 
 Documents and window state live in `~/Library/Application Support/QuickEdit`
