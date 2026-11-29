@@ -331,8 +331,24 @@ impl Model {
         }
         self.save_state_task = Some(cx.spawn(async move |cx| {
             cx.background_executor().timer(STATE_SAVE_DELAY).await;
-            cx.update(|cx| Model::update(cx, |model, _| model.save_state_now()));
+            cx.update(|cx| Model::update(cx, |model, cx| model.save_state_in_background(cx)));
         }));
+    }
+
+    fn save_state_in_background(&mut self, cx: &mut App) {
+        self.save_state_task = None;
+        match serde_json::to_vec(&self.state) {
+            Ok(bytes) => {
+                let write = self.store.save_state_in_background(bytes, cx);
+                cx.background_spawn(async move {
+                    if let Err(err) = write.await {
+                        log::error!("saving state: {err:#}");
+                    }
+                })
+                .detach();
+            }
+            Err(err) => log::error!("serializing state: {err}"),
+        }
     }
 
     fn menus_changed(&mut self, cx: &mut App) {

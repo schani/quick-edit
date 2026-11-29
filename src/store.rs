@@ -4,6 +4,10 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -17,6 +21,15 @@ const KEYCHAIN_USER: &str = "QuickEdit";
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    state_writes: Arc<StateWrites>,
+}
+
+/// Orders `state.json` writes that may finish out of order on background threads.
+#[derive(Default)]
+struct StateWrites {
+    issued: AtomicU64,
+    /// Sequence number of the newest state on disk.
+    written: Mutex<u64>,
 }
 
 /// Held for the lifetime of the process so a second instance can't clobber state.
@@ -36,7 +49,11 @@ impl Store {
         let lock = File::create(root.join("lock"))?;
         lock.try_lock()
             .map_err(|_| anyhow!("QuickEdit is already running"))?;
-        Ok((Self { root }, InstanceLock(lock)))
+        let store = Self {
+            root,
+            state_writes: Arc::default(),
+        };
+        Ok((store, InstanceLock(lock)))
     }
 
     fn state_path(&self) -> PathBuf {
@@ -66,7 +83,25 @@ impl Store {
     }
 
     pub fn save_state(&self, bytes: &[u8]) -> Result<()> {
-        write_atomic(&self.state_path(), bytes)
+        let seq = self.state_writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        self.write_state(seq, bytes)
+    }
+
+    /// Like `save_state`, but keeps the fsync off the calling (main) thread.
+    pub fn save_state_in_background(&self, bytes: Vec<u8>, cx: &App) -> Task<Result<()>> {
+        let seq = self.state_writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        let store = self.clone();
+        cx.background_spawn(async move { store.write_state(seq, &bytes) })
+    }
+
+    fn write_state(&self, seq: u64, bytes: &[u8]) -> Result<()> {
+        let mut written = self.state_writes.written.lock().unwrap();
+        if seq <= *written {
+            return Ok(());
+        }
+        write_atomic(&self.state_path(), bytes)?;
+        *written = seq;
+        Ok(())
     }
 
     pub fn read_doc(&self, id: TabId) -> String {
