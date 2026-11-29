@@ -61,5 +61,6 @@ Only one instance can run per data directory.
 ## License
 
 GPL-3.0-or-later, because Zed's `editor` crate is GPL. The bundled fonts in
-`assets/fonts` (Iosevka Etoile, subset to Latin, and JetBrains Mono) are under the SIL
+`assets/fonts` (Iosevka Etoile, subset to Latin, and JetBrains Mono, whose Regular and Italic are
+instanced from the variable font at weight 350) are under the SIL
 Open Font License.
