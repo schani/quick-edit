@@ -42,6 +42,7 @@ pub struct Doc {
     pending_save: Option<Task<()>>,
     /// Keychain writes are chained so they land in order.
     secret_write: Option<Shared<Task<()>>>,
+    secret_writes_in_flight: usize,
     _buffer_subscription: Option<Subscription>,
     markdown: Option<Rc<Markdown>>,
 }
@@ -73,6 +74,7 @@ impl Doc {
             dirty: false,
             pending_save: None,
             secret_write: None,
+            secret_writes_in_flight: 0,
             _buffer_subscription: None,
             markdown,
         };
@@ -171,7 +173,7 @@ impl Doc {
 
     /// True while edits are waiting to be written.
     pub fn is_saving(&self) -> bool {
-        self.dirty || self.secret_write.as_ref().is_some_and(|w| w.peek().is_none())
+        self.dirty || self.secret_writes_in_flight > 0
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -244,6 +246,7 @@ impl Doc {
                 WindowKind::Secrets => {
                     let previous = self.secret_write.take();
                     let id = self.id;
+                    self.secret_writes_in_flight += 1;
                     self.secret_write = Some(
                         cx.spawn(async move |this, cx| {
                             if let Some(previous) = previous {
@@ -253,7 +256,11 @@ impl Doc {
                             if let Err(err) = write.await {
                                 log::error!("saving secret {id}: {err:#}");
                             }
-                            this.update(cx, |_, cx| cx.notify()).ok();
+                            this.update(cx, |this, cx| {
+                                this.secret_writes_in_flight -= 1;
+                                cx.notify();
+                            })
+                            .ok();
                         })
                         .shared(),
                     );
