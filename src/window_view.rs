@@ -1,0 +1,626 @@
+//! View layer: one native window with a tab strip and a Zed editor per tab.
+
+use std::{collections::HashMap, sync::Arc};
+
+use editor::{Editor, EditorEvent, SelectionEffects, scroll::ScrollAnchor};
+use gpui::{
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
+    SharedString, Subscription, Window, WindowBounds, div, point, prelude::*, px,
+};
+use multi_buffer::MultiBufferOffset;
+use text::{Bias, Point};
+use theme::Theme;
+use ui::{
+    Button, Clickable, Color, Icon, IconName, IconSize, Label, LabelCommon, h_flex, v_flex,
+};
+
+use crate::{
+    actions::*,
+    chrome::{Palette, ThemeScope, UI_FONT, editor_theme, is_dark},
+    model::{Doc, DocEvent, Model},
+    state::{BoundsMode, SavedBounds, TabId, WindowId, WindowKind},
+};
+
+pub const TITLE_BAR_HEIGHT: f32 = 30.;
+const TAB_BAR_HEIGHT: f32 = 26.;
+const STATUS_BAR_HEIGHT: f32 = 24.;
+
+pub struct EditorWindow {
+    id: WindowId,
+    kind: WindowKind,
+    editors: HashMap<TabId, Entity<Editor>>,
+    doc_subscriptions: HashMap<TabId, Subscription>,
+    focus_handle: FocusHandle,
+    title: String,
+    should_move: bool,
+    inverted_theme: Option<(bool, Arc<Theme>)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EditorWindow {
+    pub fn new(id: WindowId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let kind = Model::global(cx)
+            .state
+            .window(id)
+            .map_or(WindowKind::Normal, |w| w.kind);
+        let subscriptions = vec![
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                let bounds = saved_bounds(window.window_bounds());
+                Model::update(cx, |model, cx| model.set_bounds(id, bounds, cx));
+            }),
+            cx.observe_window_activation(window, move |_, window, cx| {
+                if window.is_window_active() {
+                    Model::update(cx, |model, cx| model.window_activated(id, cx));
+                } else {
+                    Model::update(cx, |model, cx| model.flush_window(id, cx));
+                }
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                *theme::SystemAppearance::global_mut(cx) =
+                    theme::SystemAppearance(window.appearance().into());
+                theme_settings::reload_theme(cx);
+                Model::global(cx).theme_changed(cx);
+            }),
+        ];
+        let mut this = Self {
+            id,
+            kind,
+            editors: HashMap::new(),
+            doc_subscriptions: HashMap::new(),
+            focus_handle: cx.focus_handle(),
+            title: String::new(),
+            should_move: false,
+            inverted_theme: None,
+            _subscriptions: subscriptions,
+        };
+        this.show_active_tab(window, cx);
+        this
+    }
+
+    fn active_tab(&self, cx: &App) -> Option<TabId> {
+        Model::global(cx)
+            .state
+            .window(self.id)
+            .map(|w| w.active_tab)
+    }
+
+    fn doc(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) -> Entity<Doc> {
+        let id = self.id;
+        let doc = Model::update(cx, |model, cx| model.doc(id, tab_id, cx));
+        self.doc_subscriptions.entry(tab_id).or_insert_with(|| {
+            cx.subscribe_in(&doc, window, move |this, doc, event, window, cx| {
+                if let DocEvent::Loaded = event
+                    && this.active_tab(cx) == Some(tab_id)
+                {
+                    this.ensure_editor(tab_id, doc.clone(), window, cx);
+                    this.focus_active(window, cx);
+                }
+                cx.notify();
+            })
+        });
+        doc
+    }
+
+    /// Makes sure the active tab has a live editor and focuses it.
+    fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab(cx) else {
+            return;
+        };
+        let doc = self.doc(tab_id, window, cx);
+        self.ensure_editor(tab_id, doc, window, cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn focus_active(&self, window: &mut Window, cx: &mut App) {
+        let editor = self.active_tab(cx).and_then(|id| self.editors.get(&id));
+        match editor {
+            Some(editor) => editor.focus_handle(cx).focus(window, cx),
+            None => self.focus_handle.focus(window, cx),
+        }
+    }
+
+    fn ensure_editor(
+        &mut self,
+        tab_id: TabId,
+        doc: Entity<Doc>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editors.contains_key(&tab_id) {
+            return;
+        }
+        let Some(buffer) = doc.read(cx).buffer.clone() else {
+            return;
+        };
+        let tab_state = Model::global(cx)
+            .state
+            .window(self.id)
+            .and_then(|w| w.tab(tab_id))
+            .cloned()
+            .unwrap_or_default();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::for_buffer(buffer.clone(), None, window, cx);
+            editor.set_show_code_actions(false, cx);
+            editor.set_show_runnables(false, cx);
+            editor.set_show_breakpoints(false, cx);
+            editor.set_show_git_diff_gutter(false, cx);
+            editor.set_soft_wrap();
+            editor.set_show_wrap_guides(false, cx);
+            editor.set_show_indent_guides(false, cx);
+
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let (tail, head) = tab_state.selection;
+            let tail = snapshot.clip_offset(MultiBufferOffset(tail), Bias::Left);
+            let head = snapshot.clip_offset(MultiBufferOffset(head), Bias::Left);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                s.select_ranges([tail..head]);
+            });
+            let top = snapshot.clip_point(Point::new(tab_state.scroll_row, 0), Bias::Left);
+            editor.set_scroll_anchor(
+                ScrollAnchor {
+                    anchor: snapshot.anchor_before(top),
+                    offset: point(tab_state.scroll_offset.0, tab_state.scroll_offset.1),
+                },
+                window,
+                cx,
+            );
+            editor
+        });
+        let window_id = self.id;
+        cx.subscribe(&editor, move |_, editor, event, cx| match event {
+            EditorEvent::SelectionsChanged { .. } | EditorEvent::ScrollPositionChanged { .. } => {
+                let (selection, row, offset) = editor.update(cx, |editor, cx| {
+                    let snapshot = editor.display_snapshot(cx);
+                    let selection = editor.selections.newest::<MultiBufferOffset>(&snapshot);
+                    let anchor = editor.scroll_manager.native_anchor(&snapshot, cx);
+                    (
+                        (selection.tail().0, selection.head().0),
+                        anchor.top_row(snapshot.buffer_snapshot()),
+                        (anchor.offset.x, anchor.offset.y),
+                    )
+                });
+                Model::update(cx, |model, cx| {
+                    model.record_view(window_id, tab_id, selection, row, offset, cx)
+                });
+            }
+            _ => {}
+        })
+        .detach();
+        self.editors.insert(tab_id, editor);
+    }
+
+    fn activate(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.id;
+        Model::update(cx, |model, cx| model.activate_tab(id, tab_id, cx));
+        self.show_active_tab(window, cx);
+    }
+
+    fn close(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.id;
+        Model::update(cx, |model, cx| model.close_tab(id, tab_id, cx));
+        self.editors.remove(&tab_id);
+        self.doc_subscriptions.remove(&tab_id);
+        self.show_active_tab(window, cx);
+    }
+
+    fn tab_ids(&self, cx: &App) -> Vec<TabId> {
+        Model::global(cx)
+            .state
+            .window(self.id)
+            .map(|w| w.tabs.iter().map(|t| t.id).collect())
+            .unwrap_or_default()
+    }
+
+    fn cycle(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.tab_ids(cx);
+        let Some(active) = self.active_tab(cx) else {
+            return;
+        };
+        let Some(index) = ids.iter().position(|id| *id == active) else {
+            return;
+        };
+        let next = (index as isize + delta).rem_euclid(ids.len() as isize) as usize;
+        self.activate(ids[next], window, cx);
+    }
+
+    fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.id;
+        Model::update(cx, |model, cx| model.new_tab(id, cx));
+        self.show_active_tab(window, cx);
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.active_tab(cx) {
+            self.close(tab_id, window, cx);
+        }
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle(1, window, cx);
+    }
+
+    fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle(-1, window, cx);
+    }
+
+    fn activate_tab(&mut self, action: &ActivateTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.tab_ids(cx).get(action.0) {
+            self.activate(*id, window, cx);
+        }
+    }
+
+    fn activate_last_tab(
+        &mut self,
+        _: &ActivateLastTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.tab_ids(cx).last() {
+            self.activate(*id, window, cx);
+        }
+    }
+
+    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.id;
+        Model::update(cx, |model, cx| model.close_window(id, cx));
+        window.remove_window();
+    }
+
+    fn minimize(&mut self, _: &Minimize, window: &mut Window, _: &mut Context<Self>) {
+        window.minimize_window();
+    }
+
+    fn zoom(&mut self, _: &Zoom, window: &mut Window, _: &mut Context<Self>) {
+        window.zoom_window();
+    }
+
+    fn tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<TabInfo> {
+        let ids: Vec<(TabId, bool)> = Model::global(cx)
+            .state
+            .window(self.id)
+            .map(|w| w.tabs.iter().map(|t| (t.id, t.id == w.active_tab)).collect())
+            .unwrap_or_default();
+        ids.into_iter()
+            .map(|(id, active)| {
+                let doc = self.doc(id, window, cx);
+                TabInfo {
+                    id,
+                    active,
+                    title: tab_label(&doc, cx).into(),
+                    doc,
+                }
+            })
+            .collect()
+    }
+
+    fn render_title_bar(
+        &self,
+        title: SharedString,
+        bordered: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let secrets = self.kind == WindowKind::Secrets;
+        h_flex()
+            .id("title-bar")
+            .w_full()
+            .h(px(TITLE_BAR_HEIGHT))
+            .flex_none()
+            .justify_center()
+            .gap(px(6.))
+            .bg(p.title_bar)
+            .when(bordered, |this| this.border_b_1().border_color(p.separator))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.should_move = true),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.should_move = false),
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, _| this.should_move = false))
+            .on_mouse_move(cx.listener(|this, _, window, _| {
+                if this.should_move {
+                    this.should_move = false;
+                    window.start_window_move();
+                }
+            }))
+            .on_click(|event, window, _| {
+                if event.click_count() == 2 {
+                    window.titlebar_double_click();
+                }
+            })
+            .when(secrets, |this| {
+                this.child(
+                    Icon::new(IconName::Lock)
+                        .size(IconSize::XSmall)
+                        .color(Color::Custom(p.accent)),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_secondary)
+                    .truncate()
+                    .child(title),
+            )
+    }
+
+    fn render_tab_bar(&self, tabs: &[TabInfo], p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .h(px(TAB_BAR_HEIGHT))
+            .flex_none()
+            .bg(p.tab_bar)
+            .border_t_1()
+            .border_b_1()
+            .border_color(p.separator)
+            .children(tabs.iter().map(|tab| {
+                let tab_id = tab.id;
+                let group = SharedString::from(format!("tab-{tab_id}"));
+                div()
+                    .id(("tab", tab_id))
+                    .group(group.clone())
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(26.))
+                    .border_r_1()
+                    .border_color(p.separator)
+                    .when(tab.active, |this| this.bg(p.title_bar))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.activate(tab_id, window, cx)
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| this.close(tab_id, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .id(("close", tab_id))
+                            .absolute()
+                            .left(px(6.))
+                            .top(px(5.))
+                            .size(px(15.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .opacity(0.)
+                            .group_hover(group, |style| style.opacity(1.))
+                            .hover(|style| style.bg(p.separator))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.close(tab_id, window, cx)
+                            }))
+                            .child(
+                                Icon::new(IconName::Close)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Custom(p.muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .when(tab.active, |this| this.font_weight(FontWeight::BOLD))
+                            .text_color(if tab.active { p.text } else { p.text_secondary })
+                            .child(tab.title.clone()),
+                    )
+            }))
+            .child(
+                div()
+                    .id("new-tab")
+                    .w(px(30.))
+                    .h_full()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .hover(|style| style.bg(p.separator))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(NewTab), cx))
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size(IconSize::Small)
+                            .color(Color::Custom(p.text_secondary)),
+                    ),
+            )
+    }
+
+    fn render_status_bar(&self, doc: Option<&Entity<Doc>>, p: Palette, cx: &App) -> impl IntoElement {
+        let (words, saving) = doc
+            .map(|doc| {
+                let doc = doc.read(cx);
+                (doc.word_count, doc.is_saving())
+            })
+            .unwrap_or_default();
+        let segment = |label: String| {
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .px(px(14.))
+                .border_r_1()
+                .border_color(p.separator)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.muted)
+                        .child(label),
+                )
+        };
+        let words = if words == 1 {
+            "1 WORD".to_string()
+        } else {
+            format!("{words} WORDS")
+        };
+        h_flex()
+            .h(px(STATUS_BAR_HEIGHT))
+            .flex_none()
+            .bg(p.status_bar)
+            .border_t_1()
+            .border_color(p.separator)
+            .child(segment("MARKDOWN".into()))
+            .child(segment(words))
+            .when(self.kind == WindowKind::Secrets, |this| {
+                this.child(segment("IN KEYCHAIN".into()))
+            })
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if saving { p.accent } else { p.saved }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .italic()
+                            .text_color(p.muted)
+                            .child(if saving { "saving" } else { "saved" }),
+                    ),
+            )
+    }
+
+    /// The theme for the Secrets window, which shows the opposite appearance.
+    fn inverted_theme(&mut self, dark: bool, cx: &App) -> Option<Arc<Theme>> {
+        if self.inverted_theme.as_ref().is_none_or(|(d, _)| *d != dark) {
+            self.inverted_theme = editor_theme(dark, cx).map(|theme| (dark, theme));
+        }
+        self.inverted_theme.as_ref().map(|(_, theme)| theme.clone())
+    }
+}
+
+struct TabInfo {
+    id: TabId,
+    active: bool,
+    title: SharedString,
+    doc: Entity<Doc>,
+}
+
+fn tab_label(doc: &Entity<Doc>, cx: &App) -> String {
+    let doc = doc.read(cx);
+    if !doc.is_loaded() {
+        return "…".into();
+    }
+    if doc.title.is_empty() {
+        "Untitled".into()
+    } else {
+        doc.title.to_string()
+    }
+}
+
+pub fn saved_bounds(bounds: WindowBounds) -> SavedBounds {
+    let (mode, b) = match bounds {
+        WindowBounds::Windowed(b) => (BoundsMode::Windowed, b),
+        WindowBounds::Maximized(b) => (BoundsMode::Maximized, b),
+        WindowBounds::Fullscreen(b) => (BoundsMode::Fullscreen, b),
+    };
+    SavedBounds {
+        mode,
+        x: b.origin.x.into(),
+        y: b.origin.y.into(),
+        width: b.size.width.into(),
+        height: b.size.height.into(),
+    }
+}
+
+impl Focusable for EditorWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for EditorWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| {
+            if let Some(started) = crate::STARTED.get() {
+                log::info!("first frame after {:?}", started.elapsed());
+            }
+        });
+
+        let secrets = self.kind == WindowKind::Secrets;
+        let dark = is_dark(window.appearance()) != secrets;
+        let p = Palette::new(dark);
+
+        let tabs = self.tabs(window, cx);
+        let active = tabs.iter().find(|t| t.active);
+        let title: SharedString = match active {
+            Some(tab) => tab.title.clone(),
+            None => "QuickEdit".into(),
+        };
+        let window_title = if secrets {
+            format!("Secrets — {title}")
+        } else {
+            title.to_string()
+        };
+        if window_title != self.title {
+            window.set_window_title(&window_title);
+            self.title = window_title;
+        }
+
+        let active_doc = active.map(|t| t.doc.clone());
+        let editor = active.and_then(|t| self.editors.get(&t.id).cloned());
+        let error = match (&active_doc, &editor) {
+            (Some(doc), None) => doc.read(cx).load_error.clone(),
+            _ => None,
+        };
+
+        let content = v_flex()
+            .key_context("QuickEditWindow")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .font_family(UI_FONT)
+            .bg(p.editor)
+            .text_color(p.text)
+            .on_action(cx.listener(Self::new_tab))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::previous_tab))
+            .on_action(cx.listener(Self::activate_tab))
+            .on_action(cx.listener(Self::activate_last_tab))
+            .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::minimize))
+            .on_action(cx.listener(Self::zoom))
+            .child(self.render_title_bar(title, tabs.len() < 2, p, cx))
+            .when(tabs.len() > 1, |this| {
+                this.child(self.render_tab_bar(&tabs, p, cx))
+            })
+            .child(div().flex_1().min_h_0().pt(px(12.)).map(|this| {
+                match (editor, error, active_doc.clone()) {
+                    (Some(editor), _, _) => this.child(editor),
+                    (None, Some(error), Some(doc)) => this.p_4().child(
+                        v_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Label::new(format!("Couldn't read from the keychain: {error}"))
+                                    .color(Color::Error),
+                            )
+                            .child(Button::new("retry", "Try Again").on_click(move |_, _, cx| {
+                                doc.update(cx, |doc, cx| doc.load_secret(cx))
+                            })),
+                    ),
+                    _ => this,
+                }
+            }))
+            .child(self.render_status_bar(active_doc.as_ref(), p, cx));
+
+        match self.inverted_theme(dark, cx).filter(|_| secrets) {
+            Some(theme) => ThemeScope::new(theme, content).into_any_element(),
+            None => content.into_any_element(),
+        }
+    }
+}

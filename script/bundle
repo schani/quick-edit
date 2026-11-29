@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Builds target/release/QuickEdit.app and signs it.
+#
+# Signing with a stable identity keeps Keychain "Always Allow" grants valid across
+# rebuilds. Set QUICK_EDIT_SIGN_IDENTITY to pick one; otherwise the first
+# "Apple Development" identity is used, falling back to ad-hoc signing.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+cargo build --release
+
+app=target/release/QuickEdit.app
+version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS"
+cp target/release/quick-edit "$app/Contents/MacOS/QuickEdit"
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>QuickEdit</string>
+    <key>CFBundleDisplayName</key><string>QuickEdit</string>
+    <key>CFBundleExecutable</key><string>QuickEdit</string>
+    <key>CFBundleIdentifier</key><string>app.quickedit.QuickEdit</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+</dict>
+</plist>
+EOF
+
+identity=${QUICK_EDIT_SIGN_IDENTITY:-$(security find-identity -v -p codesigning \
+    | grep -m1 'Apple Development' | sed -E 's/.*"(.*)"/\1/' || true)}
+codesign --force --sign "${identity:--}" "$app"
+echo "Built $app (signed with ${identity:-ad-hoc identity})"
