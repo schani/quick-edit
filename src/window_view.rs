@@ -530,9 +530,6 @@ impl EditorWindow {
             .border_color(p.separator)
             .child(segment("MARKDOWN".into()))
             .child(segment(words))
-            .when(self.kind == WindowKind::Secrets, |this| {
-                this.child(segment("IN KEYCHAIN".into()))
-            })
             .child(div().flex_1())
             .child(
                 h_flex()
