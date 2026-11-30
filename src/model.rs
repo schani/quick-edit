@@ -3,6 +3,8 @@
 
 mod sync;
 
+pub use sync::SyncStatus;
+
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,

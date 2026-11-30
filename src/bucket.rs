@@ -149,8 +149,17 @@ pub enum Event {
         seq: u64,
     },
     WantSnapshot,
-    /// `None` once the bucket was reached; otherwise why it couldn't be.
-    Status(Option<String>),
+    Status(Status),
+}
+
+/// How the last attempt to reach the bucket went.
+#[derive(Clone, PartialEq)]
+pub enum Status {
+    Reached,
+    /// No answer, or a failure on the bucket's side, which may pass by itself.
+    Unreachable,
+    /// Why it failed in a way that won't pass by itself.
+    Failed(String),
 }
 
 pub struct Sync {
@@ -218,7 +227,7 @@ struct Worker {
 impl Worker {
     fn run(mut self, commands: mpsc::Receiver<Command>) {
         let mut active = true;
-        let mut status = Some(String::new());
+        let mut status = None;
         let mut wait = Duration::ZERO;
         loop {
             let mut next = commands.recv_timeout(wait);
@@ -232,18 +241,22 @@ impl Worker {
                 next = commands.recv_timeout(Duration::ZERO);
             }
             let result = self.flush().and_then(|()| self.poll());
-            let now = result.as_ref().err().map(|err| format!("{err:#}"));
-            if now != status {
-                if let Some(err) = &now {
-                    log::warn!("sync: {err}");
+            let now = match &result {
+                Ok(()) => Status::Reached,
+                Err(err) if transient(err) => Status::Unreachable,
+                Err(err) => Status::Failed(format!("{err:#}")),
+            };
+            if status.as_ref() != Some(&now) {
+                if let Err(err) = &result {
+                    log::warn!("sync: {err:#}");
                 }
-                status = now.clone();
-                let _ = self.events.unbounded_send(Event::Status(now));
+                status = Some(now.clone());
+                let _ = self.events.unbounded_send(Event::Status(now.clone()));
             }
-            wait = match (&status, active) {
-                (Some(_), _) => RETRY,
-                (None, true) => FOREGROUND_POLL,
-                (None, false) => BACKGROUND_POLL,
+            wait = match (now, active) {
+                (Status::Reached, true) => FOREGROUND_POLL,
+                (Status::Reached, false) => BACKGROUND_POLL,
+                _ => RETRY,
             };
         }
     }
@@ -479,7 +492,7 @@ impl Remote {
             }
             304 => Ok(Got::NotModified),
             404 => Ok(Got::Missing),
-            status => bail!("reading {key}: HTTP {status}"),
+            status => Err(HttpStatus(status)).context(format!("reading {key}")),
         }
     }
 
@@ -504,7 +517,7 @@ impl Remote {
         match response.status().as_u16() {
             200 => Ok(Some(etag(&response)?)),
             412 => Ok(None),
-            status => bail!("writing {key}: HTTP {status}"),
+            status => Err(HttpStatus(status)).context(format!("writing {key}")),
         }
     }
 
@@ -517,9 +530,30 @@ impl Remote {
             .call()?;
         match response.status().as_u16() {
             200 | 204 | 404 => Ok(()),
-            status => bail!("deleting {key}: HTTP {status}"),
+            status => Err(HttpStatus(status)).context(format!("deleting {key}")),
         }
     }
+}
+
+/// A status the bucket answered with that it shouldn't have.
+#[derive(Debug)]
+struct HttpStatus(u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// Whether `err` may pass by itself: the bucket didn't answer, or failed on its side.
+fn transient(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.is::<ureq::Error>()
+            || e.downcast_ref::<HttpStatus>()
+                .is_some_and(|s| s.0 >= 500 || s.0 == 429)
+    })
 }
 
 fn etag<B>(response: &ureq::http::Response<B>) -> Result<String> {

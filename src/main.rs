@@ -25,7 +25,7 @@ use crate::{
     model::Model,
     state::{BoundsMode, SavedBounds, WindowId},
     store::Store,
-    window_view::{EditorWindow, OpenWindowHook},
+    window_view::{EditorWindow, OpenWindowHook, sync_status_label},
 };
 
 const USER_SETTINGS: &str = r##"{
@@ -470,13 +470,9 @@ fn set_menus(cx: &mut App) {
 
     let sync_menu = match model.sync_session() {
         Some(session) => {
-            let status = match &session.error {
-                None => "Syncing".to_string(),
-                Some(err) => format!("Can't sync: {}", truncate(err, 60)),
-            };
             vec![
                 MenuItem::Action {
-                    name: status.into(),
+                    name: sync_status_label(&session.status()).into(),
                     action: Box::new(ShowAll),
                     os_action: None,
                     checked: false,
@@ -525,13 +521,6 @@ fn set_menus(cx: &mut App) {
         ]),
         Menu::new("Window").items(window_menu),
     ]);
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &text[..i]),
-        None => text.to_string(),
-    }
 }
 
 /// Opens the windows that were open at last exit, most recently used last so it ends up on top.

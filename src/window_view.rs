@@ -18,7 +18,7 @@ use ui::{Color, ContextMenu, Icon, IconName, IconSize, Label, LabelCommon, h_fle
 use crate::{
     actions::*,
     chrome::{Palette, UI_FONT, is_dark},
-    model::{Doc, DocEvent, Model},
+    model::{Doc, DocEvent, Model, SyncStatus},
     state::{BoundsMode, SavedBounds, TabId, WindowId},
     tab_drag::{DraggedTab, DropSpot, OpenWindow, OpenWindows, TabDrag, TabGhost, drop_spot},
 };
@@ -52,9 +52,7 @@ pub struct EditorWindow {
 impl EditorWindow {
     pub fn new(id: WindowId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         #[cfg(not(target_os = "macos"))]
-        let mut sync_error = Model::global(cx)
-            .sync_session()
-            .is_some_and(|s| s.error.is_some());
+        let mut sync_error = sync_failed(cx);
         let mut subscriptions = vec![
             cx.observe_window_bounds(window, move |_, window, cx| {
                 let bounds = saved_bounds(window.window_bounds());
@@ -77,9 +75,7 @@ impl EditorWindow {
         ];
         #[cfg(not(target_os = "macos"))]
         subscriptions.push(cx.observe_global::<Model>(move |_, cx| {
-            let now = Model::global(cx)
-                .sync_session()
-                .is_some_and(|s| s.error.is_some());
+            let now = sync_failed(cx);
             if now != sync_error {
                 sync_error = now;
                 cx.notify();
@@ -525,9 +521,7 @@ impl EditorWindow {
 
         #[cfg(not(target_os = "macos"))]
         let menu_button = {
-            let sync_error = Model::global(cx)
-                .sync_session()
-                .is_some_and(|s| s.error.is_some());
+            let sync_error = sync_failed(cx);
             Some(
                 div()
                     .id("app-menu-button")
@@ -1140,16 +1134,9 @@ fn app_menu(focus: FocusHandle, window: &mut Window, cx: &mut App) -> Entity<Con
             (w.id, name)
         })
         .collect();
-    let sync_status = model.sync_session().map(|session| match &session.error {
-        None => "Syncing".to_string(),
-        Some(err) => {
-            let truncated = match err.char_indices().nth(60) {
-                Some((i, _)) => format!("{}…", &err[..i]),
-                None => err.clone(),
-            };
-            format!("Can't sync: {truncated}")
-        }
-    });
+    let sync_status = model
+        .sync_session()
+        .map(|session| sync_status_label(&session.status()));
     ContextMenu::build(window, cx, move |mut menu, _, _| {
         menu = menu
             .context(focus.clone())
@@ -1375,4 +1362,29 @@ fn resize_edge(
     } else {
         None
     }
+}
+
+pub fn sync_status_label(status: &SyncStatus) -> String {
+    let changes = |n: &usize| match n {
+        1 => "1 change".to_string(),
+        n => format!("{n} changes"),
+    };
+    match status {
+        SyncStatus::Connecting => "Connecting…".into(),
+        SyncStatus::UpToDate => "Up to Date".into(),
+        SyncStatus::Uploading(n) => format!("Uploading {}…", changes(n)),
+        SyncStatus::Offline(0) => "Offline".into(),
+        SyncStatus::Offline(n) => format!("Offline · {} not uploaded", changes(n)),
+        SyncStatus::Failed(err) => match err.char_indices().nth(60) {
+            Some((i, _)) => format!("Can't sync: {}…", &err[..i]),
+            None => format!("Can't sync: {err}"),
+        },
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_failed(cx: &App) -> bool {
+    Model::global(cx)
+        .sync_session()
+        .is_some_and(|s| matches!(s.status(), SyncStatus::Failed(_)))
 }

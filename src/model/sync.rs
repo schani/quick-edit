@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Model, TEXT, title_of};
 use crate::{
-    bucket::{Batch, Command, DocKey, Event, Seen, Sync, SyncCode},
+    bucket::{Batch, Command, DocKey, Event, Seen, Status, Sync, SyncCode},
     state::new_id,
 };
 
@@ -47,14 +47,43 @@ pub struct Session {
     in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
     changed: HashSet<DocKey>,
     upload_task: Option<Task<()>>,
-    /// Why the bucket can't be reached, if it can't.
-    pub error: Option<String>,
+    /// How the last attempt to reach the bucket went, once there was one.
+    reached: Option<Status>,
+    /// What `status` returned last.
+    shown: SyncStatus,
     _events: Task<()>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum SyncStatus {
+    Connecting,
+    UpToDate,
+    /// How many documents have changes the bucket doesn't have yet.
+    Uploading(usize),
+    Offline(usize),
+    Failed(String),
 }
 
 impl Session {
     pub fn code(&self) -> String {
         self.code.encode()
+    }
+
+    pub fn status(&self) -> SyncStatus {
+        let pending = self
+            .in_flight
+            .iter()
+            .flatten()
+            .map(|(key, _)| key)
+            .collect::<HashSet<_>>()
+            .len();
+        match &self.reached {
+            Some(Status::Failed(err)) => SyncStatus::Failed(err.clone()),
+            Some(Status::Unreachable) => SyncStatus::Offline(pending),
+            _ if pending > 0 => SyncStatus::Uploading(pending),
+            Some(Status::Reached) => SyncStatus::UpToDate,
+            None => SyncStatus::Connecting,
+        }
     }
 }
 
@@ -126,7 +155,8 @@ impl Model {
             in_flight: VecDeque::new(),
             changed: HashSet::new(),
             upload_task: None,
-            error: None,
+            reached: None,
+            shown: SyncStatus::Connecting,
             _events: events,
         });
         // Whatever the bucket doesn't have yet.
@@ -202,6 +232,18 @@ impl Model {
         if !batch.0.is_empty() {
             session.in_flight.push_back(versions);
             session.sync.send(Command::Upload(batch));
+            self.sync_status_changed();
+        }
+    }
+
+    fn sync_status_changed(&mut self) {
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        let status = session.status();
+        if status != session.shown {
+            session.shown = status;
+            self.menu_generation += 1;
         }
     }
 
@@ -233,6 +275,7 @@ impl Model {
                 }
                 session.state.uploaded = seq;
                 self.save_sync_state();
+                self.sync_status_changed();
             }
             Event::Remote { batches, seen } => {
                 self.apply_remote(batches, cx);
@@ -242,11 +285,9 @@ impl Model {
                 self.save_sync_state();
             }
             Event::WantSnapshot => self.send_snapshot(cx),
-            Event::Status(error) => {
-                if session.error != error {
-                    session.error = error;
-                    self.menus_changed(cx);
-                }
+            Event::Status(status) => {
+                session.reached = Some(status);
+                self.sync_status_changed();
             }
         }
     }
