@@ -41,6 +41,9 @@ util = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
 security-framework-sys = "2.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]

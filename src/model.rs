@@ -334,6 +334,8 @@ pub struct Model {
     sync: Option<sync::Session>,
     /// Bumped whenever something shown in the menu bar changes.
     pub menu_generation: u64,
+    /// Bumped whenever only the sync status changes.
+    pub sync_status_generation: u64,
     /// Bumped when another device changed which windows there are or their tabs.
     pub structure_generation: u64,
     pub quitting: bool,
@@ -371,6 +373,7 @@ impl Model {
             save_state_task: None,
             sync: None,
             menu_generation: 0,
+            sync_status_generation: 0,
             structure_generation: 0,
             quitting: false,
         });

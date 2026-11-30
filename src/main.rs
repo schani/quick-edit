@@ -1,6 +1,8 @@
 mod actions;
 mod bucket;
 mod chrome;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod markdown;
 mod model;
 mod state;
@@ -219,6 +221,7 @@ fn init(store: Store, cx: &mut App) {
     .detach();
 
     let mut menu_generation = Model::global(cx).menu_generation;
+    let mut sync_status_generation = Model::global(cx).sync_status_generation;
     let mut structure_generation = Model::global(cx).structure_generation;
     cx.observe_global::<Model>(move |cx| {
         let model = Model::global(cx);
@@ -227,10 +230,14 @@ fn init(store: Store, cx: &mut App) {
             cx.defer(show_structure_changes);
         }
         let generation = Model::global(cx).menu_generation;
+        let status_generation = Model::global(cx).sync_status_generation;
         if generation != menu_generation {
             menu_generation = generation;
             set_menus(cx);
+        } else if status_generation != sync_status_generation {
+            show_sync_status(cx);
         }
+        sync_status_generation = status_generation;
     })
     .detach();
 
@@ -401,6 +408,21 @@ fn show_structure_changes(cx: &mut App) {
     }
 }
 
+/// Updates the sync status in the menu bar in place: rebuilding it would close an open menu.
+fn show_sync_status(cx: &App) {
+    #[cfg(target_os = "macos")]
+    if let Some(session) = Model::global(cx).sync_session() {
+        mac_menu::retitle_app_menu_item_before(
+            COPY_SYNC_CODE,
+            &sync_status_label(&session.status()),
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = cx;
+}
+
+const COPY_SYNC_CODE: &str = "Copy Sync Code";
+
 fn set_menus(cx: &mut App) {
     let model = Model::global(cx);
     let mut windows: Vec<MenuItem> = model
@@ -478,7 +500,7 @@ fn set_menus(cx: &mut App) {
                     checked: false,
                     disabled: true,
                 },
-                MenuItem::action("Copy Sync Code", CopySyncCode),
+                MenuItem::action(COPY_SYNC_CODE, CopySyncCode),
             ]
         }
         None => vec![MenuItem::action("Paste Sync Code", PasteSyncCode)],

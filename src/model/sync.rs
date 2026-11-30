@@ -243,7 +243,7 @@ impl Model {
         let status = session.status();
         if status != session.shown {
             session.shown = status;
-            self.menu_generation += 1;
+            self.sync_status_generation += 1;
         }
     }
 
