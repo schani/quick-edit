@@ -1,5 +1,7 @@
 //! Model layer: documents and the persistent window/tab state.
-//! Talks to the storage layer; knows nothing about views.
+//! Talks to the storage and sync layers; knows nothing about views.
+
+mod sync;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -13,10 +15,11 @@ use gpui::{
     Subscription, Task,
 };
 use language::{Buffer, BufferEvent};
-use loro::{ExportMode, LoroDoc};
+use loro::{ContainerTrait as _, ExportMode, LoroDoc, TextDelta, VersionRange, event::Diff};
 use theme::ActiveTheme as _;
 
 use crate::{
+    bucket::DocKey,
     markdown::Markdown,
     state::{
         ArchivedTab, MoveTarget, SavedBounds, State, TabId, TabState, WindowId, WindowState, new_id,
@@ -50,6 +53,7 @@ pub struct Doc {
 pub enum DocEvent {
     Loaded,
     TitleChanged,
+    Saved,
 }
 
 impl EventEmitter<DocEvent> for Doc {}
@@ -148,16 +152,7 @@ impl Doc {
                 break;
             }
         }
-        let line = head
-            .lines()
-            .map(|l| l.trim().trim_start_matches('#').trim())
-            .find(|l| !l.is_empty())
-            .unwrap_or("");
-        let mut title: String = line.chars().take(TITLE_MAX_CHARS).collect();
-        if line.chars().count() > TITLE_MAX_CHARS {
-            title.push('…');
-        }
-        title.into()
+        title_of(&head).into()
     }
 
     fn edited(&mut self, cx: &mut Context<Self>) {
@@ -168,15 +163,66 @@ impl Doc {
             self.dirty = true;
             cx.notify();
         }
+        self.update_title(cx);
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DOC_SAVE_DELAY).await;
+            this.update(cx, |this, cx| this.save(cx)).ok();
+        }));
+    }
+
+    fn update_title(&mut self, cx: &mut Context<Self>) {
         let title = self.compute_title(cx);
         if title != self.title {
             self.title = title;
             cx.emit(DocEvent::TitleChanged);
         }
-        self.pending_save = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(DOC_SAVE_DELAY).await;
-            this.update(cx, |this, cx| this.save(cx)).ok();
-        }));
+    }
+
+    pub fn note(&self) -> &LoroDoc {
+        &self.note
+    }
+
+    /// Merges another device's updates into the note and the buffer, and saves.
+    pub fn apply_remote(
+        &mut self,
+        updates: &[Vec<u8>],
+        cx: &mut Context<Self>,
+    ) -> Result<VersionRange> {
+        if let Some(err) = &self.load_error {
+            return Err(anyhow!("not loaded: {err}"));
+        }
+        self.mirror_edits(cx)?;
+        let before = self.note.state_frontiers();
+        let status = self.note.import_batch(updates)?;
+        let text = self.note.get_text(TEXT);
+        if let Some(buffer) = self.buffer.clone() {
+            let old = buffer.read(cx).text();
+            let diff = self.note.diff(&before, &self.note.state_frontiers())?;
+            let edits = diff
+                .iter()
+                .filter(|(id, _)| **id == text.id())
+                .flat_map(|(_, diff)| match diff {
+                    Diff::Text(deltas) => byte_edits(&old, deltas),
+                    _ => Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit(edits, None, cx);
+                let new = text.to_string();
+                if buffer.text() != new {
+                    log::error!("doc {}: remote edits didn't line up; replacing", self.id);
+                    buffer.set_text(new, cx);
+                }
+            });
+            // Those edits are already in the note.
+            if let Some(edits) = &self.edits {
+                edits.consume();
+            }
+            self.update_title(cx);
+        }
+        self.dirty = true;
+        self.save(cx);
+        Ok(status.success)
     }
 
     /// Applies the buffer's edits since the last call to the note.
@@ -200,7 +246,7 @@ impl Doc {
         Ok(())
     }
 
-    /// Persists pending edits now. An empty note is removed.
+    /// Persists pending edits now.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         self.pending_save = None;
         if self.dirty {
@@ -214,7 +260,9 @@ impl Doc {
             }
             self.word_count = count_words(&text);
             cx.notify();
-            let result = if text.is_empty() {
+            // A note that was never written to has nothing to keep. One that was keeps
+            // its history even when empty, for merging with other devices.
+            let result = if self.note.oplog_vv().is_empty() {
                 self.store.delete_doc(self.id);
                 Ok(())
             } else {
@@ -223,12 +271,53 @@ impl Doc {
                     .map_err(anyhow::Error::from)
                     .and_then(|bytes| self.store.write_doc(self.id, &bytes))
             };
-            if let Err(err) = result {
-                log::error!("saving doc {}: {err:#}", self.id);
-                self.dirty = true;
+            match result {
+                Ok(()) => cx.emit(DocEvent::Saved),
+                Err(err) => {
+                    log::error!("saving doc {}: {err:#}", self.id);
+                    self.dirty = true;
+                }
             }
         }
     }
+}
+
+/// A note's title: its first non-empty line, without Markdown heading marks.
+fn title_of(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut title: String = line.chars().take(TITLE_MAX_CHARS).collect();
+    if line.chars().count() > TITLE_MAX_CHARS {
+        title.push('…');
+    }
+    title
+}
+
+/// Byte-range edits to `old` that a text diff (in characters) makes.
+fn byte_edits(old: &str, deltas: &[TextDelta]) -> Vec<(std::ops::Range<usize>, String)> {
+    let advance = |from: usize, chars: usize| {
+        old[from..]
+            .char_indices()
+            .nth(chars)
+            .map_or(old.len(), |(i, _)| from + i)
+    };
+    let mut pos = 0;
+    let mut edits = Vec::new();
+    for delta in deltas {
+        match delta {
+            TextDelta::Retain { retain, .. } => pos = advance(pos, *retain),
+            TextDelta::Insert { insert, .. } => edits.push((pos..pos, insert.clone())),
+            TextDelta::Delete { delete } => {
+                let end = advance(pos, *delete);
+                edits.push((pos..end, String::new()));
+                pos = end;
+            }
+        }
+    }
+    edits
 }
 
 pub struct Model {
@@ -240,8 +329,11 @@ pub struct Model {
     /// Tabs created this session that have never been saved, so need no loading.
     fresh_tabs: HashSet<TabId>,
     save_state_task: Option<Task<()>>,
+    sync: Option<sync::Session>,
     /// Bumped whenever something shown in the menu bar changes.
     pub menu_generation: u64,
+    /// Bumped when another device changed which windows there are or their tabs.
+    pub structure_generation: u64,
     pub quitting: bool,
 }
 
@@ -275,7 +367,9 @@ impl Model {
             markdown: None,
             fresh_tabs: HashSet::new(),
             save_state_task: None,
+            sync: None,
             menu_generation: 0,
+            structure_generation: 0,
             quitting: false,
         });
         Ok(())
@@ -323,6 +417,7 @@ impl Model {
 
     fn save_state_in_background(&mut self, cx: &mut App) {
         self.save_state_task = None;
+        self.sync_changed(DocKey::Workspace, cx);
         match self.serialize() {
             Ok((state, workspace)) => {
                 let write = self.store.save_state_in_background(state, workspace, cx);
@@ -342,8 +437,9 @@ impl Model {
         self.mark_dirty(cx);
     }
 
-    pub fn save_state_now(&mut self) {
+    pub fn save_state_now(&mut self, cx: &mut App) {
         self.save_state_task = None;
+        self.sync_changed(DocKey::Workspace, cx);
         match self.serialize() {
             Ok((state, workspace)) => {
                 if let Err(err) = self.store.save_state(&state, &workspace) {
@@ -359,17 +455,18 @@ impl Model {
         for doc in self.docs.values() {
             doc.update(cx, |doc, cx| doc.save(cx));
         }
-        self.save_state_now();
+        self.save_state_now(cx);
     }
 
     pub fn flush_window(&mut self, window_id: WindowId, cx: &mut App) {
+        self.set_sync_active(false);
         let Some(window) = self.state.window(window_id) else {
             return;
         };
         for doc in window.tabs.iter().filter_map(|tab| self.docs.get(&tab.id)) {
             doc.update(cx, |doc, cx| doc.save(cx));
         }
-        self.save_state_now();
+        self.save_state_now(cx);
     }
 
     pub fn doc(&mut self, tab_id: TabId, cx: &mut App) -> Entity<Doc> {
@@ -380,7 +477,11 @@ impl Model {
         let fresh = self.fresh_tabs.remove(&tab_id);
         let markdown = self.markdown.clone();
         let doc = cx.new(|cx| Doc::new(tab_id, store, fresh, markdown, cx));
-        cx.subscribe(&doc, move |doc, _: &DocEvent, cx| {
+        cx.subscribe(&doc, move |doc, event: &DocEvent, cx| {
+            if let DocEvent::Saved = event {
+                Model::update(cx, |model, cx| model.sync_changed(DocKey::Note(tab_id), cx));
+                return;
+            }
             let title = doc.read(cx).title.to_string();
             Model::update(cx, |model, cx| {
                 if let Some(tab) = model.tab_mut(tab_id)
@@ -437,6 +538,7 @@ impl Model {
     }
 
     pub fn window_activated(&mut self, window_id: WindowId, cx: &mut App) {
+        self.set_sync_active(true);
         self.state.activation_counter += 1;
         let counter = self.state.activation_counter;
         if let Some(window) = self.state.window_mut(window_id) {
@@ -585,7 +687,7 @@ impl Model {
             self.state.windows.retain(|w| w.id != source);
         }
         self.menus_changed(cx);
-        self.save_state_now();
+        self.save_state_now(cx);
         Ok((target, source_empty))
     }
 
@@ -704,7 +806,7 @@ impl Model {
             window.open = false;
         }
         self.menus_changed(cx);
-        self.save_state_now();
+        self.save_state_now(cx);
     }
 }
 

@@ -1,0 +1,532 @@
+//! Sync layer: exchanges encrypted batches of Loro updates with other devices through
+//! an S3-compatible bucket, on a thread of its own. Knows nothing about what's in
+//! the updates.
+//!
+//! Each device appends batches to `log/<device>/<n>`. `head` records every device's
+//! newest batch and the latest snapshot, which covers the logs up to some batch per
+//! device so they can be deleted. `head` is only replaced conditionally (If-Match),
+//! so concurrent writers can't lose each other's entries. Everything is sealed with
+//! the sync key, bound to its object name.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::mpsc,
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+use futures::channel::mpsc::UnboundedSender;
+use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle, actions};
+use serde::{Deserialize, Serialize};
+
+use crate::store::{open_with, seal_with};
+
+const CODE_PREFIX: &str = "qesync1.";
+const FOREGROUND_POLL: Duration = Duration::from_secs(2);
+const BACKGROUND_POLL: Duration = Duration::from_secs(30);
+const RETRY: Duration = Duration::from_secs(5);
+/// Batches since the last snapshot after which a new one is asked for.
+const SNAPSHOT_AFTER: u64 = 50;
+const SIGNATURE_LIFETIME: Duration = Duration::from_secs(600);
+
+/// Everything a device needs to sync: where the bucket is, credentials for it, and
+/// the key everything in it is encrypted with.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SyncCode {
+    pub endpoint: String,
+    pub bucket: String,
+    /// Where in the bucket everything goes, so one bucket can hold several.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    key_id: String,
+    secret: String,
+    key: String,
+}
+
+impl SyncCode {
+    pub fn parse(code: &str) -> Result<Self> {
+        let json = code
+            .trim()
+            .strip_prefix(CODE_PREFIX)
+            .ok_or_else(|| anyhow!("not a QuickEdit sync code"))?;
+        let code: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(json)?)?;
+        code.key()?;
+        Ok(code)
+    }
+
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).expect("serializable");
+        format!("{CODE_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
+    }
+
+    fn key(&self) -> Result<[u8; 32]> {
+        URL_SAFE_NO_PAD
+            .decode(&self.key)?
+            .try_into()
+            .map_err(|_| anyhow!("the sync key isn't 256 bits"))
+    }
+}
+
+/// Which document an update belongs to.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DocKey {
+    Workspace,
+    Note(u64),
+}
+
+/// Updates (or snapshots) for any number of documents.
+#[derive(Default)]
+pub struct Batch(pub Vec<(DocKey, Vec<u8>)>);
+
+impl Batch {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (key, bytes) in &self.0 {
+            let (tag, id) = match key {
+                DocKey::Workspace => (0u8, 0),
+                DocKey::Note(id) => (1, *id),
+            };
+            out.push(tag);
+            out.extend(id.to_le_bytes());
+            out.extend((bytes.len() as u64).to_le_bytes());
+            out.extend(bytes);
+        }
+        out
+    }
+
+    fn decode(mut bytes: &[u8]) -> Result<Self> {
+        let mut entries = Vec::new();
+        while let [tag, rest @ ..] = bytes {
+            let (id, rest) = take_u64(rest)?;
+            let (len, rest) = take_u64(rest)?;
+            let len = usize::try_from(len)?;
+            if rest.len() < len {
+                bail!("truncated batch");
+            }
+            let key = match tag {
+                0 => DocKey::Workspace,
+                1 => DocKey::Note(id),
+                _ => bail!("unknown document kind {tag}"),
+            };
+            entries.push((key, rest[..len].to_vec()));
+            bytes = &rest[len..];
+        }
+        Ok(Self(entries))
+    }
+}
+
+fn take_u64(bytes: &[u8]) -> Result<(u64, &[u8])> {
+    let (n, rest) = bytes
+        .split_first_chunk::<8>()
+        .ok_or_else(|| anyhow!("truncated batch"))?;
+    Ok((u64::from_le_bytes(*n), rest))
+}
+
+/// The newest batch seen from each device.
+pub type Seen = BTreeMap<u64, u64>;
+
+pub enum Command {
+    Upload(Batch),
+    /// A snapshot of everything, which includes every device's batches up to `covers`.
+    Snapshot {
+        batch: Batch,
+        covers: Seen,
+    },
+    /// Whether the app is in front, which polls more often.
+    Active(bool),
+}
+
+pub enum Event {
+    /// Other devices' batches, in order; `seen` is where they leave off.
+    Remote {
+        batches: Vec<Batch>,
+        seen: Seen,
+    },
+    /// The oldest upload not yet confirmed is in the bucket as batch `seq`.
+    Uploaded {
+        seq: u64,
+    },
+    WantSnapshot,
+    /// `None` once the bucket was reached; otherwise why it couldn't be.
+    Status(Option<String>),
+}
+
+pub struct Sync {
+    commands: mpsc::Sender<Command>,
+}
+
+impl Sync {
+    pub fn start(
+        code: &SyncCode,
+        device: u64,
+        seen: Seen,
+        events: UnboundedSender<Event>,
+    ) -> Result<Self> {
+        let remote = Remote::new(code)?;
+        let (commands, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("sync".into())
+            .spawn(move || {
+                Worker {
+                    remote,
+                    device,
+                    seen,
+                    head: None,
+                    events,
+                    pending: VecDeque::new(),
+                    snapshot_wanted: false,
+                }
+                .run(receiver)
+            })?;
+        Ok(Self { commands })
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Head {
+    logs: Seen,
+    snapshot: Option<Snapshot>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Snapshot {
+    key: String,
+    covers: Seen,
+}
+
+fn log_key(device: u64, n: u64) -> String {
+    format!("log/{device:016x}/{n}")
+}
+
+struct Worker {
+    remote: Remote,
+    device: u64,
+    seen: Seen,
+    /// The last head read or written, with its ETag.
+    head: Option<(Head, String)>,
+    events: UnboundedSender<Event>,
+    pending: VecDeque<Command>,
+    snapshot_wanted: bool,
+}
+
+impl Worker {
+    fn run(mut self, commands: mpsc::Receiver<Command>) {
+        let mut active = true;
+        let mut status = Some(String::new());
+        let mut wait = Duration::ZERO;
+        loop {
+            let mut next = commands.recv_timeout(wait);
+            loop {
+                match next {
+                    Ok(Command::Active(now)) => active = now,
+                    Ok(command) => self.pending.push_back(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                next = commands.recv_timeout(Duration::ZERO);
+            }
+            let result = self.flush().and_then(|()| self.poll());
+            let now = result.as_ref().err().map(|err| format!("{err:#}"));
+            if now != status {
+                if let Some(err) = &now {
+                    log::warn!("sync: {err}");
+                }
+                status = now.clone();
+                let _ = self.events.unbounded_send(Event::Status(now));
+            }
+            wait = match (&status, active) {
+                (Some(_), _) => RETRY,
+                (None, true) => FOREGROUND_POLL,
+                (None, false) => BACKGROUND_POLL,
+            };
+        }
+    }
+
+    /// Sends queued uploads and snapshots, oldest first.
+    fn flush(&mut self) -> Result<()> {
+        while let Some(command) = self.pending.front() {
+            match command {
+                Command::Upload(batch) => {
+                    let seq = self.upload(batch.encode())?;
+                    let _ = self.events.unbounded_send(Event::Uploaded { seq });
+                }
+                Command::Snapshot { batch, covers } => {
+                    self.snapshot(batch.encode(), covers.clone())?;
+                    self.snapshot_wanted = false;
+                }
+                Command::Active(_) => {}
+            }
+            self.pending.pop_front();
+        }
+        Ok(())
+    }
+
+    fn head(&mut self) -> Result<(Head, Option<String>)> {
+        if let Some((head, etag)) = &self.head {
+            return Ok((head.clone(), Some(etag.clone())));
+        }
+        match self.remote.get("head", None)? {
+            Got::Found(bytes, etag) => {
+                let head: Head = serde_json::from_slice(&bytes)?;
+                self.head = Some((head.clone(), etag.clone()));
+                Ok((head, Some(etag)))
+            }
+            _ => Ok((Head::default(), None)),
+        }
+    }
+
+    /// Replaces `head` if it's still `etag` (absent if `None`). Returns whether it was.
+    fn replace_head(&mut self, head: Head, etag: Option<String>) -> Result<bool> {
+        let cond = match &etag {
+            Some(etag) => Cond::IfMatch(etag),
+            None => Cond::IfAbsent,
+        };
+        match self.remote.put("head", &serde_json::to_vec(&head)?, cond)? {
+            Some(etag) => {
+                self.head = Some((head, etag));
+                Ok(true)
+            }
+            None => {
+                self.head = None;
+                Ok(false)
+            }
+        }
+    }
+
+    fn upload(&mut self, batch: Vec<u8>) -> Result<u64> {
+        let (head, _) = self.head()?;
+        // Only this device advances its entry, so even a stale head has it right.
+        let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
+        self.remote
+            .put(&log_key(self.device, n), &batch, Cond::None)?;
+        loop {
+            let (mut head, etag) = self.head()?;
+            head.logs.insert(self.device, n);
+            let backlog: u64 = head
+                .logs
+                .iter()
+                .map(|(device, n)| {
+                    let covered = head.snapshot.as_ref().and_then(|s| s.covers.get(device));
+                    n - covered.copied().unwrap_or(0).min(*n)
+                })
+                .sum();
+            if self.replace_head(head, etag)? {
+                if backlog >= SNAPSHOT_AFTER && !self.snapshot_wanted {
+                    self.snapshot_wanted = true;
+                    let _ = self.events.unbounded_send(Event::WantSnapshot);
+                }
+                return Ok(n);
+            }
+        }
+    }
+
+    fn snapshot(&mut self, batch: Vec<u8>, covers: Seen) -> Result<()> {
+        let key = format!("snap/{:016x}", getrandom::u64()?);
+        self.remote.put(&key, &batch, Cond::None)?;
+        loop {
+            let (mut head, etag) = self.head()?;
+            let old = head.snapshot.clone();
+            let old_covers = old.as_ref().map(|s| s.covers.clone()).unwrap_or_default();
+            if old_covers
+                .iter()
+                .any(|(device, n)| covers.get(device).is_none_or(|c| c < n))
+            {
+                // Someone else's newer snapshot got there first.
+                self.remote.delete(&key)?;
+                return Ok(());
+            }
+            head.snapshot = Some(Snapshot {
+                key: key.clone(),
+                covers: covers.clone(),
+            });
+            if !self.replace_head(head, etag)? {
+                continue;
+            }
+            for (&device, &n) in &covers {
+                let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
+                for k in from..=n {
+                    self.remote.delete(&log_key(device, k))?;
+                }
+            }
+            if let Some(old) = old {
+                self.remote.delete(&old.key)?;
+            }
+            return Ok(());
+        }
+    }
+
+    /// Fetches other devices' batches that haven't been seen yet.
+    fn poll(&mut self) -> Result<()> {
+        let cached = self.head.as_ref().map(|(_, etag)| etag.clone());
+        let head: Head = match self.remote.get("head", cached.as_deref())? {
+            Got::NotModified => return Ok(()),
+            Got::Missing => return Ok(()),
+            Got::Found(bytes, etag) => {
+                let head: Head = serde_json::from_slice(&bytes)?;
+                self.head = Some((head.clone(), etag));
+                head
+            }
+        };
+        let mut seen = self.seen.clone();
+        let mut batches = Vec::new();
+        let behind = |seen: &Seen, device: &u64, n: &u64| {
+            *device != self.device && seen.get(device).copied().unwrap_or(0) < *n
+        };
+        if let Some(snapshot) = &head.snapshot
+            && snapshot.covers.iter().any(|(d, n)| behind(&seen, d, n))
+        {
+            match self.remote.get(&snapshot.key, None)? {
+                Got::Found(bytes, _) => {
+                    batches.push(Batch::decode(&bytes)?);
+                    for (&device, &n) in &snapshot.covers {
+                        let entry = seen.entry(device).or_default();
+                        *entry = (*entry).max(n);
+                    }
+                }
+                // Replaced meanwhile; the next poll reads the new head.
+                _ => self.head = None,
+            }
+        }
+        'devices: for (&device, &n) in &head.logs {
+            while behind(&seen, &device, &n) {
+                let k = seen.get(&device).copied().unwrap_or(0) + 1;
+                match self.remote.get(&log_key(device, k), None)? {
+                    Got::Found(bytes, _) => {
+                        batches.push(Batch::decode(&bytes)?);
+                        seen.insert(device, k);
+                    }
+                    // Compacted into a snapshot meanwhile.
+                    _ => {
+                        self.head = None;
+                        break 'devices;
+                    }
+                }
+            }
+        }
+        if !batches.is_empty() {
+            self.seen = seen.clone();
+            let _ = self.events.unbounded_send(Event::Remote { batches, seen });
+        }
+        Ok(())
+    }
+}
+
+enum Got {
+    Found(Vec<u8>, String),
+    NotModified,
+    Missing,
+}
+
+enum Cond<'a> {
+    None,
+    IfMatch(&'a str),
+    IfAbsent,
+}
+
+/// The bucket, over plain HTTPS with presigned requests.
+struct Remote {
+    bucket: Bucket,
+    prefix: String,
+    credentials: Credentials,
+    cipher: XChaCha20Poly1305,
+    agent: ureq::Agent,
+}
+
+impl Remote {
+    fn new(code: &SyncCode) -> Result<Self> {
+        let endpoint = code.endpoint.parse().context("sync endpoint")?;
+        Ok(Self {
+            bucket: Bucket::new(endpoint, UrlStyle::Path, code.bucket.clone(), "auto")?,
+            prefix: code.prefix.clone(),
+            credentials: Credentials::new(code.key_id.clone(), code.secret.clone()),
+            cipher: XChaCha20Poly1305::new(&code.key()?.into()),
+            agent: ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build()
+                .into(),
+        })
+    }
+
+    fn get(&self, key: &str, if_none_match: Option<&str>) -> Result<Got> {
+        let object = format!("{}{key}", self.prefix);
+        let mut action = actions::GetObject::new(&self.bucket, Some(&self.credentials), &object);
+        if let Some(etag) = if_none_match {
+            action.headers_mut().insert("if-none-match", etag);
+        }
+        let mut request = self.agent.get(action.sign(SIGNATURE_LIFETIME).as_str());
+        if let Some(etag) = if_none_match {
+            request = request.header("if-none-match", etag);
+        }
+        let mut response = request.call()?;
+        match response.status().as_u16() {
+            200 => {
+                let etag = etag(&response)?;
+                let sealed = response
+                    .body_mut()
+                    .with_config()
+                    .limit(u64::MAX)
+                    .read_to_vec()?;
+                let bytes = open_with(&self.cipher, &sealed, key.as_bytes())
+                    .with_context(|| format!("{key} (wrong sync code?)"))?;
+                Ok(Got::Found(bytes, etag))
+            }
+            304 => Ok(Got::NotModified),
+            404 => Ok(Got::Missing),
+            status => bail!("reading {key}: HTTP {status}"),
+        }
+    }
+
+    /// Writes an object, returning its new ETag, or `None` if `cond` didn't hold.
+    fn put(&self, key: &str, bytes: &[u8], cond: Cond) -> Result<Option<String>> {
+        let header = match cond {
+            Cond::None => None,
+            Cond::IfMatch(etag) => Some(("if-match", etag)),
+            Cond::IfAbsent => Some(("if-none-match", "*")),
+        };
+        let object = format!("{}{key}", self.prefix);
+        let mut action = actions::PutObject::new(&self.bucket, Some(&self.credentials), &object);
+        if let Some((name, value)) = header {
+            action.headers_mut().insert(name, value);
+        }
+        let mut request = self.agent.put(action.sign(SIGNATURE_LIFETIME).as_str());
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        let sealed = seal_with(&self.cipher, bytes, key.as_bytes())?;
+        let response = request.send(&sealed[..])?;
+        match response.status().as_u16() {
+            200 => Ok(Some(etag(&response)?)),
+            412 => Ok(None),
+            status => bail!("writing {key}: HTTP {status}"),
+        }
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        let object = format!("{}{key}", self.prefix);
+        let action = actions::DeleteObject::new(&self.bucket, Some(&self.credentials), &object);
+        let response = self
+            .agent
+            .delete(action.sign(SIGNATURE_LIFETIME).as_str())
+            .call()?;
+        match response.status().as_u16() {
+            200 | 204 | 404 => Ok(()),
+            status => bail!("deleting {key}: HTTP {status}"),
+        }
+    }
+}
+
+fn etag<B>(response: &ureq::http::Response<B>) -> Result<String> {
+    Ok(response
+        .headers()
+        .get("etag")
+        .ok_or_else(|| anyhow!("no ETag"))?
+        .to_str()?
+        .to_string())
+}

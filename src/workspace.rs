@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use loro::{ExportMode, LoroDoc, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
+use loro::{
+    ExportMode, LoroDoc, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer, VersionRange,
+};
 
 use crate::state::{ArchivedTab, State, TabId, TabState, WindowState};
 
@@ -29,18 +31,37 @@ impl Workspace {
         if let Some(bytes) = snapshot {
             doc.import(bytes)?;
         }
-        let tree = doc.get_tree(TREE);
-        tree.enable_fractional_index(0);
-        let nodes = tree
+        doc.get_tree(TREE).enable_fractional_index(0);
+        let mut workspace = Self {
+            doc,
+            nodes: HashMap::new(),
+        };
+        workspace.index();
+        Ok(workspace)
+    }
+
+    fn index(&mut self) {
+        let tree = self.tree();
+        self.nodes = tree
             .get_nodes(false)
             .into_iter()
             .filter_map(|node| Some((meta_i64(&tree, node.id, ID)? as u64, node.id)))
             .collect();
-        Ok(Self { doc, nodes })
     }
 
     fn tree(&self) -> LoroTree {
         self.doc.get_tree(TREE)
+    }
+
+    pub fn doc(&self) -> &LoroDoc {
+        &self.doc
+    }
+
+    /// Merges another device's changes; `project` shows the result.
+    pub fn import(&mut self, updates: &[Vec<u8>]) -> Result<VersionRange> {
+        let status = self.doc.import_batch(updates)?;
+        self.index();
+        Ok(status.success)
     }
 
     pub fn snapshot(&self) -> Result<Vec<u8>> {

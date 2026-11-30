@@ -1,0 +1,424 @@
+//! Model layer: what to send to other devices and what to do with what they send.
+//! Each document's changes are exported as Loro updates since the version the bucket
+//! is known to have; incoming updates are merged into notes (open ones included) and
+//! the workspace.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
+
+use anyhow::Result;
+use futures::StreamExt as _;
+use gpui::{App, AppContext as _, Task};
+use loro::{ExportMode, LoroDoc, VersionRange, VersionVector};
+use serde::{Deserialize, Serialize};
+
+use super::{Model, TEXT, title_of};
+use crate::{
+    bucket::{Batch, Command, DocKey, Event, Seen, Sync, SyncCode},
+    state::new_id,
+};
+
+const UPLOAD_DELAY: Duration = Duration::from_millis(500);
+
+/// What has been synced, kept across launches.
+#[derive(Serialize, Deserialize)]
+struct SyncState {
+    /// The bucket this is about; another one starts over.
+    bucket: String,
+    device: u64,
+    /// The newest batch of each other device that has been merged.
+    seen: Seen,
+    /// This device's newest batch in the bucket.
+    uploaded: u64,
+    /// The version of each document the bucket is known to have.
+    known: Vec<(DocKey, Vec<u8>)>,
+}
+
+pub struct Session {
+    code: SyncCode,
+    sync: Sync,
+    state: SyncState,
+    known: HashMap<DocKey, VersionVector>,
+    /// Like `known`, plus uploads that haven't been confirmed yet.
+    sent: HashMap<DocKey, VersionVector>,
+    /// The versions in each unconfirmed upload, oldest first.
+    in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
+    changed: HashSet<DocKey>,
+    upload_task: Option<Task<()>>,
+    /// Why the bucket can't be reached, if it can't.
+    pub error: Option<String>,
+    _events: Task<()>,
+}
+
+impl Session {
+    pub fn code(&self) -> String {
+        self.code.encode()
+    }
+}
+
+impl Model {
+    /// Resumes syncing if this device was set up for it.
+    pub fn resume_sync(cx: &mut App) {
+        let store = Model::global(cx).store.clone();
+        cx.spawn(async move |cx| {
+            let code = cx.background_spawn(async move { store.sync_code() }).await;
+            let code = match code.and_then(|code| code.map(|c| SyncCode::parse(&c)).transpose()) {
+                Ok(Some(code)) => code,
+                Ok(None) => return,
+                Err(err) => {
+                    log::error!("sync: reading the sync code: {err:#}");
+                    return;
+                }
+            };
+            cx.update(|cx| {
+                Model::update(cx, |model, cx| {
+                    if let Err(err) = model.start_sync(code, cx) {
+                        log::error!("sync: {err:#}");
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// Syncs with the bucket in `code` from now on.
+    pub fn join_sync(&mut self, code: SyncCode, cx: &mut App) -> Result<()> {
+        self.store.set_sync_code(&code.encode())?;
+        self.start_sync(code, cx)
+    }
+
+    /// Starts syncing with the bucket in `code`.
+    fn start_sync(&mut self, code: SyncCode, cx: &mut App) -> Result<()> {
+        let bucket = format!("{}/{}/{}", code.endpoint, code.bucket, code.prefix);
+        let saved = self
+            .store
+            .read_sync_state()
+            .and_then(|bytes| serde_json::from_slice::<SyncState>(&bytes).ok())
+            .filter(|state| state.bucket == bucket);
+        let fresh = saved.is_none();
+        let state = saved.unwrap_or_else(|| SyncState {
+            bucket,
+            device: new_id(),
+            seen: Seen::new(),
+            uploaded: 0,
+            known: Vec::new(),
+        });
+        let known: HashMap<_, _> = state
+            .known
+            .iter()
+            .filter_map(|(key, vv)| Some((*key, VersionVector::decode(vv).ok()?)))
+            .collect();
+        let (events, mut receiver) = futures::channel::mpsc::unbounded();
+        let sync = Sync::start(&code, state.device, state.seen.clone(), events)?;
+        let events = cx.spawn(async move |cx| {
+            while let Some(event) = receiver.next().await {
+                cx.update(|cx| Model::update(cx, |model, cx| model.sync_event(event, cx)));
+            }
+        });
+        self.sync = Some(Session {
+            code,
+            sync,
+            state,
+            sent: known.clone(),
+            known,
+            in_flight: VecDeque::new(),
+            changed: HashSet::new(),
+            upload_task: None,
+            error: None,
+            _events: events,
+        });
+        // Whatever the bucket doesn't have yet.
+        let mut keys = vec![DocKey::Workspace];
+        if fresh {
+            keys.extend(self.store.doc_ids()?.into_iter().map(DocKey::Note));
+        }
+        keys.extend(self.docs.keys().copied().map(DocKey::Note));
+        for key in keys {
+            self.sync_changed(key, cx);
+        }
+        self.refresh_titles(&HashSet::new(), cx);
+        self.menus_changed(cx);
+        Ok(())
+    }
+
+    pub fn sync_session(&self) -> Option<&Session> {
+        self.sync.as_ref()
+    }
+
+    pub(super) fn set_sync_active(&mut self, active: bool) {
+        if let Some(session) = &self.sync {
+            session.sync.send(Command::Active(active));
+        }
+    }
+
+    /// Notes that `key` may have changes to upload.
+    pub(super) fn sync_changed(&mut self, key: DocKey, cx: &mut App) {
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        session.changed.insert(key);
+        if session.upload_task.is_none() {
+            session.upload_task = Some(cx.spawn(async move |cx| {
+                cx.background_executor().timer(UPLOAD_DELAY).await;
+                cx.update(|cx| Model::update(cx, |model, cx| model.upload(cx)));
+            }));
+        }
+    }
+
+    fn upload(&mut self, cx: &mut App) {
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        session.upload_task = None;
+        let changed: Vec<_> = session.changed.drain().collect();
+        let mut batch = Batch::default();
+        let mut versions = Vec::new();
+        for key in changed {
+            let doc = match self.loro_doc(key, cx) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    log::error!("sync: reading {key:?}: {err:#}");
+                    continue;
+                }
+            };
+            let session = self.sync.as_mut().expect("session");
+            let from = session.sent.get(&key).cloned().unwrap_or_default();
+            let to = doc.oplog_vv();
+            if from.includes_vv(&to) {
+                continue;
+            }
+            match doc.export(ExportMode::updates(&from)) {
+                Ok(bytes) => {
+                    batch.0.push((key, bytes));
+                    session.sent.insert(key, to.clone());
+                    versions.push((key, to));
+                }
+                Err(err) => log::error!("sync: exporting {key:?}: {err:#}"),
+            }
+        }
+        let session = self.sync.as_mut().expect("session");
+        if !batch.0.is_empty() {
+            session.in_flight.push_back(versions);
+            session.sync.send(Command::Upload(batch));
+        }
+    }
+
+    /// The current Loro document for `key`, loaded from disk if it isn't open.
+    fn loro_doc(&self, key: DocKey, cx: &App) -> Result<LoroDoc> {
+        Ok(match key {
+            DocKey::Workspace => self.workspace.doc().clone(),
+            DocKey::Note(id) => match self.docs.get(&id) {
+                Some(doc) => doc.read(cx).note().clone(),
+                None => {
+                    let doc = LoroDoc::new();
+                    if let Some(bytes) = self.store.read_doc(id)? {
+                        doc.import(&bytes)?;
+                    }
+                    doc
+                }
+            },
+        })
+    }
+
+    fn sync_event(&mut self, event: Event, cx: &mut App) {
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        match event {
+            Event::Uploaded { seq } => {
+                for (key, vv) in session.in_flight.pop_front().unwrap_or_default() {
+                    session.known.entry(key).or_default().merge(&vv);
+                }
+                session.state.uploaded = seq;
+                self.save_sync_state();
+            }
+            Event::Remote { batches, seen } => {
+                self.apply_remote(batches, cx);
+                if let Some(session) = &mut self.sync {
+                    session.state.seen = seen;
+                }
+                self.save_sync_state();
+            }
+            Event::WantSnapshot => self.send_snapshot(cx),
+            Event::Status(error) => {
+                if session.error != error {
+                    session.error = error;
+                    self.menus_changed(cx);
+                }
+            }
+        }
+    }
+
+    fn save_sync_state(&mut self) {
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        session.state.known = session
+            .known
+            .iter()
+            .map(|(key, vv)| (*key, vv.encode()))
+            .collect();
+        let result = serde_json::to_vec(&session.state)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| self.store.write_sync_state(&bytes));
+        if let Err(err) = result {
+            log::error!("saving sync state: {err:#}");
+        }
+    }
+
+    /// Records that the bucket has the updates in `range` for `key`, which came from it.
+    fn note_received(&mut self, key: DocKey, range: &VersionRange) {
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        for map in [&mut session.known, &mut session.sent] {
+            let vv = map.entry(key).or_default();
+            for (&peer, &(_, end)) in range.iter() {
+                if vv.get(&peer).is_none_or(|&counter| counter < end) {
+                    vv.insert(peer, end);
+                }
+            }
+        }
+    }
+
+    /// Merges other devices' batches: notes first, so tabs that appear have content.
+    fn apply_remote(&mut self, batches: Vec<Batch>, cx: &mut App) {
+        let mut workspace = Vec::new();
+        let mut notes: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+        for (key, bytes) in batches.into_iter().flat_map(|batch| batch.0) {
+            match key {
+                DocKey::Workspace => workspace.push(bytes),
+                DocKey::Note(id) => notes.entry(id).or_default().push(bytes),
+            }
+        }
+        let notes_seen: HashSet<u64> = notes.keys().copied().collect();
+        for (id, updates) in notes {
+            let result = match self.docs.get(&id) {
+                Some(doc) => doc.update(cx, |doc, cx| doc.apply_remote(&updates, cx)),
+                None => self.apply_to_stored_note(id, &updates),
+            };
+            match result {
+                Ok(range) => self.note_received(DocKey::Note(id), &range),
+                Err(err) => log::error!("sync: merging note {id}: {err:#}"),
+            }
+        }
+        if !workspace.is_empty()
+            && let Err(err) = self.apply_remote_workspace(&workspace, cx)
+        {
+            log::error!("sync: merging windows and tabs: {err:#}");
+        }
+        self.refresh_titles(&notes_seen, cx);
+    }
+
+    /// Updates the menus' titles of closed notes that changed or are new here.
+    fn refresh_titles(&mut self, changed: &HashSet<u64>, cx: &mut App) {
+        let stale: Vec<u64> = self
+            .state
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter(|t| !self.docs.contains_key(&t.id))
+            .filter(|t| t.title.is_empty() || changed.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
+        let mut renamed = false;
+        for id in stale {
+            let Ok(doc) = self.loro_doc(DocKey::Note(id), cx) else {
+                continue;
+            };
+            let title = title_of(&doc.get_text(TEXT).to_string());
+            if let Some(tab) = self.tab_mut(id)
+                && tab.title != title
+            {
+                tab.title = title;
+                renamed = true;
+            }
+        }
+        if renamed {
+            self.menus_changed(cx);
+        }
+    }
+
+    fn apply_to_stored_note(&self, id: u64, updates: &[Vec<u8>]) -> Result<VersionRange> {
+        let doc = LoroDoc::new();
+        if let Some(bytes) = self.store.read_doc(id)? {
+            doc.import(&bytes)?;
+        }
+        let status = doc.import_batch(updates)?;
+        self.store
+            .write_doc(id, &doc.export(ExportMode::Snapshot)?)?;
+        Ok(status.success)
+    }
+
+    fn apply_remote_workspace(&mut self, updates: &[Vec<u8>], cx: &mut App) -> Result<()> {
+        // Local changes go into the tree first so the merge keeps them.
+        self.workspace.update(&self.state)?;
+        let range = self.workspace.import(updates)?;
+        self.note_received(DocKey::Workspace, &range);
+        let local = std::mem::take(&mut self.state);
+        self.state = self.workspace.project(local);
+        self.state.normalize();
+
+        // Notes that left every window were archived or deleted elsewhere.
+        let live: HashSet<u64> = self
+            .state
+            .windows
+            .iter()
+            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .collect();
+        let gone: Vec<u64> = self
+            .docs
+            .keys()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in gone {
+            if let Some(doc) = self.docs.remove(&id) {
+                doc.update(cx, |doc, cx| doc.save(cx));
+            }
+            if self.state.archived.iter().any(|tab| tab.id == id)
+                && let Err(err) = self.store.archive_doc(id)
+            {
+                log::error!("archiving doc {id}: {err:#}");
+            }
+        }
+        self.structure_generation += 1;
+        self.menus_changed(cx);
+        self.save_state_now(cx);
+        Ok(())
+    }
+
+    /// Sends everything there is, so the bucket can drop the batches it includes.
+    fn send_snapshot(&mut self, cx: &mut App) {
+        let mut ids: HashSet<u64> = match self.store.doc_ids() {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                log::error!("sync: listing notes: {err:#}");
+                return;
+            }
+        };
+        ids.extend(self.docs.keys().copied());
+        let mut batch = Batch::default();
+        let keys = std::iter::once(DocKey::Workspace).chain(ids.into_iter().map(DocKey::Note));
+        for key in keys {
+            let snapshot = self
+                .loro_doc(key, cx)
+                .and_then(|doc| Ok(doc.export(ExportMode::Snapshot)?));
+            match snapshot {
+                Ok(bytes) => batch.0.push((key, bytes)),
+                Err(err) => {
+                    log::error!("sync: snapshotting {key:?}: {err:#}");
+                    return;
+                }
+            }
+        }
+        let Some(session) = &self.sync else {
+            return;
+        };
+        let mut covers = session.state.seen.clone();
+        covers.insert(session.state.device, session.state.uploaded);
+        session.sync.send(Command::Snapshot { batch, covers });
+    }
+}

@@ -1,4 +1,5 @@
 mod actions;
+mod bucket;
 mod chrome;
 mod markdown;
 mod model;
@@ -12,14 +13,15 @@ use std::{collections::HashMap, sync::OnceLock, time::Instant};
 
 use assets::Assets;
 use gpui::{
-    App, AppContext as _, Application, BorrowAppContext, Bounds, KeyBinding, Menu, MenuItem,
-    OsAction, SharedString, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, point, px,
-    size,
+    App, AppContext as _, Application, BorrowAppContext, Bounds, ClipboardItem, KeyBinding, Menu,
+    MenuItem, OsAction, PromptLevel, SharedString, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowOptions, point, px, size,
 };
 use settings::{KeymapFile, KeymapFileLoadResult, SettingsStore};
 
 use crate::{
     actions::*,
+    bucket::SyncCode,
     model::Model,
     state::{BoundsMode, SavedBounds, WindowId},
     store::Store,
@@ -209,11 +211,18 @@ fn init(store: Store, cx: &mut App) {
             Err(err) => log::error!("loading Markdown: {err:#}"),
         }
         mark!("markdown");
+        cx.update(Model::resume_sync);
     })
     .detach();
 
     let mut menu_generation = Model::global(cx).menu_generation;
+    let mut structure_generation = Model::global(cx).structure_generation;
     cx.observe_global::<Model>(move |cx| {
+        let model = Model::global(cx);
+        if model.structure_generation != structure_generation {
+            structure_generation = model.structure_generation;
+            cx.defer(show_structure_changes);
+        }
         let generation = Model::global(cx).menu_generation;
         if generation != menu_generation {
             menu_generation = generation;
@@ -324,6 +333,47 @@ fn register_actions(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &PasteSyncCode, cx| {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        let joined = SyncCode::parse(&text)
+            .and_then(|code| Model::update(cx, |model, cx| model.join_sync(code, cx)));
+        if let Err(err) = joined {
+            alert("Couldn't start syncing", &format!("{err:#}"), cx);
+        }
+    });
+    cx.on_action(|_: &CopySyncCode, cx| {
+        if let Some(session) = Model::global(cx).sync_session() {
+            cx.write_to_clipboard(ClipboardItem::new_string(session.code()));
+        }
+    });
+}
+
+fn alert(message: &str, detail: &str, cx: &mut App) {
+    let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
+        log::error!("{message}: {detail}");
+        return;
+    };
+    let _ = window.update(cx, |_, window, cx| {
+        let _ = window.prompt(PromptLevel::Critical, message, Some(detail), &["OK"], cx);
+    });
+}
+
+/// Closes windows another device removed and refreshes the tabs of the rest.
+fn show_structure_changes(cx: &mut App) {
+    let windows: Vec<_> = cx.global::<Windows>().0.clone().into_iter().collect();
+    for (id, handle) in windows {
+        let exists = Model::global(cx).state.window(id).is_some();
+        let _ = handle.update(cx, |view, window, cx| {
+            if exists {
+                view.tabs_changed(window, cx);
+            } else {
+                window.remove_window();
+            }
+        });
+    }
 }
 
 fn set_menus(cx: &mut App) {
@@ -393,14 +443,39 @@ fn set_menus(cx: &mut App) {
     ];
     window_menu.extend(windows);
 
+    let sync_menu = match model.sync_session() {
+        Some(session) => {
+            let status = match &session.error {
+                None => "Syncing".to_string(),
+                Some(err) => format!("Can't sync: {}", truncate(err, 60)),
+            };
+            vec![
+                MenuItem::Action {
+                    name: status.into(),
+                    action: Box::new(ShowAll),
+                    os_action: None,
+                    checked: false,
+                    disabled: true,
+                },
+                MenuItem::action("Copy Sync Code", CopySyncCode),
+            ]
+        }
+        None => vec![MenuItem::action("Paste Sync Code", PasteSyncCode)],
+    };
+    let mut app_menu = vec![
+        MenuItem::action("Hide QuickEdit", Hide),
+        MenuItem::action("Hide Others", HideOthers),
+        MenuItem::action("Show All", ShowAll),
+        MenuItem::separator(),
+    ];
+    app_menu.extend(sync_menu);
+    app_menu.extend([
+        MenuItem::separator(),
+        MenuItem::action("Quit QuickEdit", Quit),
+    ]);
+
     cx.set_menus([
-        Menu::new("QuickEdit").items([
-            MenuItem::action("Hide QuickEdit", Hide),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::action("Show All", ShowAll),
-            MenuItem::separator(),
-            MenuItem::action("Quit QuickEdit", Quit),
-        ]),
+        Menu::new("QuickEdit").items(app_menu),
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("New Window", NewWindow),
@@ -423,6 +498,13 @@ fn set_menus(cx: &mut App) {
         ]),
         Menu::new("Window").items(window_menu),
     ]);
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    }
 }
 
 /// Opens the windows that were open at last exit, most recently used last so it ends up on top.

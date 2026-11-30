@@ -60,10 +60,34 @@ overrides it). Only one instance can run per data directory.
 - `workspace.qe`: windows, their tabs in order, and the archive, as a Loro tree.
 - `state.qe`: what stays on this device: window positions, which windows are open,
   active tabs, cursors and scroll positions.
+- `sync.qe`: how far syncing has got.
 
 Each file is sealed with XChaCha20-Poly1305 under a 256-bit key that's generated on first
 launch and kept in the login keychain (generic password `app.quickedit.QuickEdit` /
-`encryption-key`). Without that key the files can't be read, so losing it loses the notes.
+`encryption-key`; a `QUICK_EDIT_DATA_DIR` gets its own). Without that key the files can't
+be read, so losing it loses the notes, unless they sync.
+
+## Sync
+
+Notes, which windows there are, their tabs and the archive sync between devices
+through an S3-compatible bucket (Cloudflare R2, for example), end-to-end encrypted.
+Window positions and which windows are open don't sync. There is no server: devices
+append encrypted Loro updates to the bucket and poll it every 2 seconds while
+QuickEdit is in front, every 30 seconds otherwise.
+
+To set it up, put the bucket's details in `.env`:
+
+```sh
+S3_API_URL=https://<account>.r2.cloudflarestorage.com/<bucket>
+S3_ACCESS_KEY_ID=...
+S3_SECRET_ACCESS_KEY=...
+```
+
+`script/sync-code` prints a sync code: those details plus a new encryption key. Copy
+it and choose **QuickEdit › Paste Sync Code** on each device; **Copy Sync Code**
+copies it from a device that already syncs. The code is kept in the keychain. It's the
+only way to read what's in the bucket, so keep a copy: with every device gone, only
+the code gets the notes back.
 
 ## License
 

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.86"
 assets = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
+base64 = "0.22"
 chacha20poly1305 = "0.10"
 core-foundation = "0.10"
 editor = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
@@ -26,6 +27,7 @@ log = { version = "0.4", default-features = false, features = ["std"] }
 loro = "1.19"
 multi_buffer = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 release_channel = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
+rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 security-framework-sys = "2.15"
 semver = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -36,6 +38,7 @@ theme = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f2
 theme_settings = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 tree-sitter-md = { git = "https://github.com/zed-industries/tree-sitter-markdown", rev = "b596e737286780d7bfa9fcddceaeeb754574b352" }
 ui = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 util = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326", features = ["debug-embed"] }
 
 [patch.crates-io]

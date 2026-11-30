@@ -29,6 +29,8 @@ const NONCE_LEN: usize = 24;
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    /// Distinguishes keychain items of a data directory other than the default.
+    keychain_suffix: String,
     state_writes: Arc<StateWrites>,
     key: Arc<KeyCell>,
 }
@@ -53,13 +55,20 @@ pub struct InstanceLock(#[allow(dead_code)] File);
 
 impl Store {
     pub fn open() -> Result<(Self, InstanceLock)> {
-        let fetch = std::thread::spawn(keychain::notes_key);
-        let root = match std::env::var_os("QUICK_EDIT_DATA_DIR") {
-            Some(dir) => PathBuf::from(dir),
+        let (root, keychain_suffix) = match std::env::var_os("QUICK_EDIT_DATA_DIR") {
+            Some(dir) => {
+                let suffix = format!(":{}", dir.to_string_lossy());
+                (PathBuf::from(dir), suffix)
+            }
             None => {
                 let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME not set"))?;
-                PathBuf::from(home).join("Library/Application Support/QuickEdit")
+                let root = PathBuf::from(home).join("Library/Application Support/QuickEdit");
+                (root, String::new())
             }
+        };
+        let fetch = {
+            let suffix = keychain_suffix.clone();
+            std::thread::spawn(move || keychain::notes_key(&suffix))
         };
         fs::create_dir_all(root.join("docs"))?;
         fs::create_dir_all(root.join("archive"))?;
@@ -68,6 +77,7 @@ impl Store {
             .map_err(|_| anyhow!("QuickEdit is already running"))?;
         let store = Self {
             root,
+            keychain_suffix,
             state_writes: Arc::default(),
             key: Arc::new(KeyCell {
                 fetch: Mutex::new(Some(fetch)),
@@ -105,8 +115,23 @@ impl Store {
         self.root.join("workspace.qe")
     }
 
+    fn sync_path(&self) -> PathBuf {
+        self.root.join("sync.qe")
+    }
+
     fn doc_path(&self, id: TabId) -> PathBuf {
         self.root.join("docs").join(format!("{id}.qe"))
+    }
+
+    /// Where a document is: live, archived, or (if neither) where a live one goes.
+    fn existing_doc_path(&self, id: TabId) -> PathBuf {
+        let path = self.doc_path(id);
+        let archived = self.archive_path(id);
+        if !path.exists() && archived.exists() {
+            archived
+        } else {
+            path
+        }
     }
 
     fn archive_path(&self, id: TabId) -> PathBuf {
@@ -182,7 +207,7 @@ impl Store {
 
     /// A document's contents; `None` if it doesn't exist.
     pub fn read_doc(&self, id: TabId) -> Result<Option<Vec<u8>>> {
-        match fs::read(self.doc_path(id)) {
+        match fs::read(self.existing_doc_path(id)) {
             Ok(sealed) => Ok(Some(self.open_sealed(&sealed, &doc_aad(id))?)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
@@ -194,31 +219,66 @@ impl Store {
     }
 
     pub fn write_doc(&self, id: TabId, bytes: &[u8]) -> Result<()> {
-        write_atomic(&self.doc_path(id), &self.seal(bytes, &doc_aad(id))?)
+        write_atomic(
+            &self.existing_doc_path(id),
+            &self.seal(bytes, &doc_aad(id))?,
+        )
+    }
+
+    /// Every stored document, live and archived.
+    pub fn doc_ids(&self) -> Result<Vec<TabId>> {
+        Ok(self.doc_files()?.into_iter().map(|(id, _)| id).collect())
+    }
+
+    fn doc_files(&self) -> Result<Vec<(TabId, PathBuf)>> {
+        let mut files = Vec::new();
+        for dir in ["docs", "archive"] {
+            for entry in fs::read_dir(self.root.join(dir))? {
+                let path = entry?.path();
+                if let Some(id) = path
+                    .extension()
+                    .filter(|ext| *ext == "qe")
+                    .and(path.file_stem())
+                    .and_then(|stem| stem.to_str()?.parse::<TabId>().ok())
+                {
+                    files.push((id, path));
+                }
+            }
+        }
+        Ok(files)
     }
 
     /// Rewrites every document, live and archived, through `convert`, which returns
     /// `None` to leave one as it is.
     pub fn convert_docs(&self, convert: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>) -> Result<()> {
-        for dir in ["docs", "archive"] {
-            for entry in fs::read_dir(self.root.join(dir))? {
-                let path = entry?.path();
-                let Some(id) = path
-                    .extension()
-                    .filter(|ext| *ext == "qe")
-                    .and(path.file_stem())
-                    .and_then(|stem| stem.to_str()?.parse::<TabId>().ok())
-                else {
-                    continue;
-                };
-                let aad = doc_aad(id);
-                let bytes = self.open_sealed(&fs::read(&path)?, &aad)?;
-                if let Some(bytes) = convert(&bytes).with_context(|| format!("document {id}"))? {
-                    write_atomic(&path, &self.seal(&bytes, &aad)?)?;
-                }
+        for (id, path) in self.doc_files()? {
+            let aad = doc_aad(id);
+            let bytes = self.open_sealed(&fs::read(&path)?, &aad)?;
+            if let Some(bytes) = convert(&bytes).with_context(|| format!("document {id}"))? {
+                write_atomic(&path, &self.seal(&bytes, &aad)?)?;
             }
         }
         Ok(())
+    }
+
+    /// What has been synced so far; `None` if nothing or unreadable.
+    pub fn read_sync_state(&self) -> Option<Vec<u8>> {
+        let sealed = fs::read(self.sync_path()).ok()?;
+        self.open_sealed(&sealed, b"sync")
+            .inspect_err(|err| log::error!("unreadable sync state: {err:#}"))
+            .ok()
+    }
+
+    pub fn write_sync_state(&self, bytes: &[u8]) -> Result<()> {
+        write_atomic(&self.sync_path(), &self.seal(bytes, b"sync")?)
+    }
+
+    pub fn sync_code(&self) -> Result<Option<String>> {
+        keychain::sync_code(&self.keychain_suffix)
+    }
+
+    pub fn set_sync_code(&self, code: &str) -> Result<()> {
+        keychain::set_sync_code(&self.keychain_suffix, code)
     }
 
     pub fn archive_doc(&self, id: TabId) -> Result<()> {
@@ -233,40 +293,47 @@ impl Store {
         let _ = fs::remove_file(self.doc_path(id));
     }
 
-    /// `MAGIC || nonce || ciphertext`, authenticated together with `aad` so a file
-    /// can't be passed off as another one.
     fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|err| anyhow!("no randomness: {err}"))?;
-        let ciphertext = self
-            .cipher()?
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .map_err(|_| anyhow!("encryption failed"))?;
-        Ok([MAGIC.as_slice(), &nonce, &ciphertext].concat())
+        seal_with(self.cipher()?, plaintext, aad)
     }
 
     fn open_sealed(&self, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        let rest = sealed
-            .strip_prefix(MAGIC.as_slice())
-            .filter(|rest| rest.len() >= NONCE_LEN)
-            .ok_or_else(|| anyhow!("not an encrypted QuickEdit file"))?;
-        let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
-        self.cipher()?
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
-            .map_err(|_| anyhow!("decryption failed (wrong key or damaged file)"))
+        open_with(self.cipher()?, sealed, aad)
     }
+}
+
+/// `MAGIC || nonce || ciphertext`, authenticated together with `aad` so a file
+/// can't be passed off as another one.
+pub fn seal_with(cipher: &XChaCha20Poly1305, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|err| anyhow!("no randomness: {err}"))?;
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| anyhow!("encryption failed"))?;
+    Ok([MAGIC.as_slice(), &nonce, &ciphertext].concat())
+}
+
+pub fn open_with(cipher: &XChaCha20Poly1305, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let rest = sealed
+        .strip_prefix(MAGIC.as_slice())
+        .filter(|rest| rest.len() >= NONCE_LEN)
+        .ok_or_else(|| anyhow!("not encrypted by QuickEdit"))?;
+    let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| anyhow!("decryption failed (wrong key or damaged data)"))
 }
 
 fn doc_aad(id: TabId) -> Vec<u8> {
@@ -309,17 +376,18 @@ mod keychain {
             kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecReturnData,
             kSecValueData,
         },
-        keychain_item::{SecItemAdd, SecItemCopyMatching},
+        keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete},
     };
 
     const SERVICE: &str = "app.quickedit.QuickEdit";
     const KEY_ACCOUNT: &str = "encryption-key";
+    const SYNC_ACCOUNT: &str = "sync-code";
 
     fn query(pairs: &[(CFString, CFType)]) -> CFDictionary<CFString, CFType> {
         CFDictionary::from_CFType_pairs(pairs)
     }
 
-    fn key_query() -> Vec<(CFString, CFType)> {
+    fn item_query(account: &str) -> Vec<(CFString, CFType)> {
         unsafe {
             vec![
                 (
@@ -332,7 +400,7 @@ mod keychain {
                 ),
                 (
                     CFString::wrap_under_get_rule(kSecAttrAccount),
-                    CFString::new(KEY_ACCOUNT).into_CFType(),
+                    CFString::new(account).into_CFType(),
                 ),
             ]
         }
@@ -358,29 +426,45 @@ mod keychain {
         }
     }
 
+    fn add(mut pairs: Vec<(CFString, CFType)>, data: &[u8]) -> Result<()> {
+        pairs.push(unsafe {
+            (
+                CFString::wrap_under_get_rule(kSecValueData),
+                CFData::from_buffer(data).into_CFType(),
+            )
+        });
+        match unsafe { SecItemAdd(query(&pairs).as_concrete_TypeRef(), std::ptr::null_mut()) } {
+            0 => Ok(()),
+            status => Err(anyhow!("storing in the keychain failed ({status})")),
+        }
+    }
+
+    pub fn sync_code(suffix: &str) -> Result<Option<String>> {
+        find(item_query(&format!("{SYNC_ACCOUNT}{suffix}")))?
+            .map(|bytes| Ok(String::from_utf8(bytes)?))
+            .transpose()
+    }
+
+    pub fn set_sync_code(suffix: &str, code: &str) -> Result<()> {
+        let account = format!("{SYNC_ACCOUNT}{suffix}");
+        let status = unsafe { SecItemDelete(query(&item_query(&account)).as_concrete_TypeRef()) };
+        if status != 0 && status != errSecItemNotFound {
+            return Err(anyhow!("keychain error {status}"));
+        }
+        add(item_query(&account), code.as_bytes())
+    }
+
     /// The key that encrypts every note, created on first use.
-    pub fn notes_key() -> Result<[u8; 32]> {
-        if let Some(bytes) = find(key_query())? {
+    pub fn notes_key(suffix: &str) -> Result<[u8; 32]> {
+        let account = format!("{KEY_ACCOUNT}{suffix}");
+        if let Some(bytes) = find(item_query(&account))? {
             return bytes
                 .try_into()
                 .map_err(|_| anyhow!("the keychain item doesn't hold a 256-bit key"));
         }
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|err| anyhow!("no randomness: {err}"))?;
-        let mut pairs = key_query();
-        pairs.push(unsafe {
-            (
-                CFString::wrap_under_get_rule(kSecValueData),
-                CFData::from_buffer(&key).into_CFType(),
-            )
-        });
-        let status =
-            unsafe { SecItemAdd(query(&pairs).as_concrete_TypeRef(), std::ptr::null_mut()) };
-        if status != 0 {
-            return Err(anyhow!(
-                "storing a new key in the keychain failed ({status})"
-            ));
-        }
+        add(item_query(&account), &key)?;
         Ok(key)
     }
 }

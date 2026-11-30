@@ -17,6 +17,8 @@ actions!(
         Hide,
         HideOthers,
         ShowAll,
+        PasteSyncCode,
+        CopySyncCode,
     ]
 );
 

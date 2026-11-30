@@ -124,6 +124,14 @@ impl EditorWindow {
         cx.notify();
     }
 
+    /// Drops editors of tabs that left this window and shows the active one.
+    pub fn tabs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.tab_ids(cx);
+        self.editors.retain(|id, _| ids.contains(id));
+        self.doc_subscriptions.retain(|id, _| ids.contains(id));
+        self.show_active_tab(window, cx);
+    }
+
     fn focus_active(&self, window: &mut Window, cx: &mut App) {
         let editor = self.active_tab(cx).and_then(|id| self.editors.get(&id));
         match editor {
