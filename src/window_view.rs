@@ -104,7 +104,13 @@ impl EditorWindow {
             popup_menu: None,
             _subscriptions: subscriptions,
         };
-        this.show_active_tab(window, cx);
+        if let Some(tab_id) = this.active_tab(cx) {
+            let doc = this.doc(tab_id, window, cx);
+            this.ensure_editor(tab_id, doc, window, cx);
+        }
+        // `open_window` draws once before the editor's focus listener is live;
+        // focusing before that draw would never start the cursor blinking.
+        cx.defer_in(window, |this, window, cx| this.focus_active(window, cx));
         this
     }
 
