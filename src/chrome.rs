@@ -1,15 +1,6 @@
-//! Window chrome styling: the palette for each appearance, and a scope that
-//! renders part of the element tree with a different editor theme.
+//! Window chrome styling: the palette for each appearance.
 
-use std::sync::Arc;
-
-use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Window, WindowAppearance, rgb, rgba,
-};
-use theme::{GlobalTheme, Theme, ThemeRegistry};
-use settings::Settings as _;
-use theme_settings::ThemeSettings;
+use gpui::{Hsla, WindowAppearance, rgb, rgba};
 
 pub const UI_FONT: &str = "Iosevka Etoile";
 
@@ -64,86 +55,4 @@ pub fn is_dark(appearance: WindowAppearance) -> bool {
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     )
-}
-
-/// The editor theme for an appearance, with the user's overrides applied.
-pub fn editor_theme(dark: bool, cx: &App) -> Option<Arc<Theme>> {
-    let name = if dark { "One Dark" } else { "One Light" };
-    let theme = ThemeRegistry::global(cx).get(name).ok()?;
-    Some(ThemeSettings::get_global(cx).apply_theme_overrides(theme))
-}
-
-/// Lays out and paints its child as if `theme` were the global theme.
-/// The theme is global in Zed; this is how one window gets a different one.
-pub struct ThemeScope {
-    theme: Arc<Theme>,
-    child: AnyElement,
-}
-
-impl ThemeScope {
-    pub fn new(theme: Arc<Theme>, child: impl IntoElement) -> Self {
-        Self {
-            theme,
-            child: child.into_any_element(),
-        }
-    }
-
-    fn with_theme<R>(&mut self, cx: &mut App, f: impl FnOnce(&mut AnyElement, &mut App) -> R) -> R {
-        let previous = GlobalTheme::theme(cx).clone();
-        GlobalTheme::update_theme(cx, self.theme.clone());
-        let result = f(&mut self.child, cx);
-        GlobalTheme::update_theme(cx, previous);
-        result
-    }
-}
-
-impl Element for ThemeScope {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let layout_id = self.with_theme(cx, |child, cx| child.request_layout(window, cx));
-        (layout_id, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.with_theme(cx, |child, cx| {
-            child.prepaint(window, cx);
-        });
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.with_theme(cx, |child, cx| child.paint(window, cx));
-    }
 }

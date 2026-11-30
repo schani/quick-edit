@@ -11,7 +11,6 @@ actions!(
         PreviousTab,
         NewWindow,
         CloseWindow,
-        ShowSecrets,
         Minimize,
         Zoom,
         Quit,

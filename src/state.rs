@@ -3,17 +3,10 @@ use serde::{Deserialize, Serialize};
 pub type WindowId = u64;
 pub type TabId = u64;
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WindowKind {
-    Normal,
-    Secrets,
-}
-
 /// Where a tab is moved to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MoveTarget {
     NewWindow,
-    Secrets,
     Window(WindowId),
 }
 
@@ -29,7 +22,6 @@ pub struct State {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct WindowState {
     pub id: WindowId,
-    pub kind: WindowKind,
     pub tabs: Vec<TabState>,
     pub active_tab: TabId,
     pub open: bool,
@@ -42,7 +34,7 @@ pub struct WindowState {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct TabState {
     pub id: TabId,
-    /// Cached title. Always empty for secret tabs so nothing secret hits the disk.
+    /// Cached title, for the menus.
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -72,7 +64,6 @@ pub struct SavedBounds {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ArchivedTab {
     pub id: TabId,
-    pub kind: WindowKind,
     pub archived_at: u64,
 }
 
@@ -90,23 +81,9 @@ impl State {
         self.windows.iter_mut().find(|w| w.id == id)
     }
 
-    pub fn secrets_window(&self) -> Option<&WindowState> {
-        self.windows.iter().find(|w| w.kind == WindowKind::Secrets)
-    }
-
     /// Repairs invariants after loading from disk.
     pub fn normalize(&mut self) {
         let mut max_id = self.next_id;
-        let mut seen_secrets = false;
-        self.windows.retain(|w| {
-            if w.kind == WindowKind::Secrets {
-                if seen_secrets {
-                    return false;
-                }
-                seen_secrets = true;
-            }
-            true
-        });
         for window in &mut self.windows {
             max_id = max_id.max(window.id);
             for tab in &window.tabs {

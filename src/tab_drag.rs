@@ -14,7 +14,7 @@ use gpui::{
 use crate::{
     chrome::{Palette, UI_FONT},
     model::Model,
-    state::{TabId, WindowId, WindowKind},
+    state::{TabId, WindowId},
     window_view::{NEW_TAB_BUTTON_WIDTH, TAB_BAR_HEIGHT, TITLE_BAR_HEIGHT},
 };
 
@@ -22,7 +22,6 @@ use crate::{
 #[derive(Clone)]
 pub struct DraggedTab {
     pub tab: TabId,
-    pub kind: WindowKind,
     pub title: SharedString,
     pub palette: Palette,
 }
@@ -117,7 +116,10 @@ pub fn drop_spot(
             continue;
         }
         let local = screen - bounds.origin;
-        let tabs = Model::global(cx).state.window(id).map_or(0, |w| w.tabs.len());
+        let tabs = Model::global(cx)
+            .state
+            .window(id)
+            .map_or(0, |w| w.tabs.len());
         let index = (tabs > 1 && local.y < px(TITLE_BAR_HEIGHT + TAB_BAR_HEIGHT)).then(|| {
             let width = (bounds.size.width - px(NEW_TAB_BUTTON_WIDTH)) / tabs as f32;
             ((local.x / width).round().max(0.) as usize).min(tabs)

@@ -16,12 +16,8 @@ text, ultramarine as the accent.
 - **Closing a window** keeps it; reopen it from the **Window** menu. Windows with
   nothing in them are discarded.
 - **Dragging a tab** reorders it, moves it into the window it's dropped on, or, dropped
-  outside every window, gives it a window of its own. `Esc` cancels the drag. A secret
-  only leaves the Secrets window when dropped onto another window.
-- **Secrets** (`⌘⇧S`) is a special window, drawn in the inverted appearance (dark when
-  the system is light and vice versa), whose tabs are stored in the macOS Keychain
-  (login keychain, one item per tab, `quick-edit://secret/<id>`). Archived secrets move
-  to `quick-edit://archive/<id>`. Secret contents never touch the disk.
+  outside every window, gives it a window of its own. `Esc` cancels the drag.
+- **Everything is encrypted** on disk: notes, the archive, and the window/tab state.
 - On launch, every window that was open comes back with its position, tabs, active
   tab, cursor and scroll position.
 
@@ -33,7 +29,6 @@ text, ultramarine as the accent.
 | New window / close window | `⌘N` / `⌘⇧W` |
 | Next / previous tab | `⌘⇧]` / `⌘⇧[`, `⌃⇥` / `⌃⇧⇥` |
 | Go to tab 1–8 / last tab | `⌘1`–`⌘8` / `⌘9` |
-| Secrets window | `⌘⇧S` |
 
 Editing keys are Zed's defaults.
 
@@ -58,8 +53,16 @@ The app icon's source is `assets/icon/AppIcon.svg`; `script/icon` regenerates
 ## Storage
 
 Documents and window state live in `~/Library/Application Support/QuickEdit`
-(`QUICK_EDIT_DATA_DIR` overrides it): `state.json`, `docs/<id>.txt`, `archive/<id>.txt`.
+(`QUICK_EDIT_DATA_DIR` overrides it): `state.qe`, `docs/<id>.qe`, `archive/<id>.qe`.
 Only one instance can run per data directory.
+
+Each file is sealed with XChaCha20-Poly1305 under a 256-bit key that's generated on first
+launch and kept in the login keychain (generic password `app.quickedit.QuickEdit` /
+`encryption-key`). Without that key the files can't be read, so losing it loses the notes.
+
+Data from versions that stored notes as plain text and secrets as keychain items is
+encrypted on first launch; the plain-text files and those keychain items are then
+deleted.
 
 ## License
 

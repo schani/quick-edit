@@ -1,27 +1,23 @@
 //! View layer: one native window with a tab strip and a Zed editor per tab.
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use editor::{Editor, EditorEvent, SelectionEffects, scroll::ScrollAnchor};
 use gpui::{
-    App, ClickEvent, Context, DismissEvent, Entity, FocusHandle, Focusable, FontWeight,
-    DispatchPhase, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    App, ClickEvent, Context, DismissEvent, DispatchPhase, DragMoveEvent, Entity, FocusHandle,
+    Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
     SharedString, Subscription, Window, WindowBounds, anchored, canvas, deferred, div, point,
     prelude::*, px,
 };
 use multi_buffer::MultiBufferOffset;
 use text::{Bias, Point};
-use theme::Theme;
-use ui::{
-    Button, Clickable, Color, ContextMenu, Icon, IconName, IconSize, Label, LabelCommon, h_flex,
-    v_flex,
-};
+use ui::{Color, ContextMenu, Icon, IconName, IconSize, Label, LabelCommon, h_flex, v_flex};
 
 use crate::{
     actions::*,
-    chrome::{Palette, ThemeScope, UI_FONT, editor_theme, is_dark},
+    chrome::{Palette, UI_FONT, is_dark},
     model::{Doc, DocEvent, Model},
-    state::{BoundsMode, SavedBounds, TabId, WindowId, WindowKind},
+    state::{BoundsMode, SavedBounds, TabId, WindowId},
     tab_drag::{DraggedTab, DropSpot, OpenWindows, TabDrag, TabGhost, drop_spot},
 };
 
@@ -37,23 +33,17 @@ const STATUS_BAR_HEIGHT: f32 = 24.;
 
 pub struct EditorWindow {
     id: WindowId,
-    kind: WindowKind,
     editors: HashMap<TabId, Entity<Editor>>,
     doc_subscriptions: HashMap<TabId, Subscription>,
     focus_handle: FocusHandle,
     title: String,
     should_move: bool,
-    inverted_theme: Option<(bool, Arc<Theme>)>,
     tab_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EditorWindow {
     pub fn new(id: WindowId, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let kind = Model::global(cx)
-            .state
-            .window(id)
-            .map_or(WindowKind::Normal, |w| w.kind);
         let subscriptions = vec![
             cx.observe_window_bounds(window, move |_, window, cx| {
                 let bounds = saved_bounds(window.window_bounds());
@@ -88,13 +78,11 @@ impl EditorWindow {
         }));
         let mut this = Self {
             id,
-            kind,
             editors: HashMap::new(),
             doc_subscriptions: HashMap::new(),
             focus_handle: cx.focus_handle(),
             title: String::new(),
             should_move: false,
-            inverted_theme: None,
             tab_menu: None,
             _subscriptions: subscriptions,
         };
@@ -110,8 +98,7 @@ impl EditorWindow {
     }
 
     fn doc(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) -> Entity<Doc> {
-        let id = self.id;
-        let doc = Model::update(cx, |model, cx| model.doc(id, tab_id, cx));
+        let doc = Model::update(cx, |model, cx| model.doc(tab_id, cx));
         self.doc_subscriptions.entry(tab_id).or_insert_with(|| {
             cx.subscribe_in(&doc, window, move |this, doc, event, window, cx| {
                 if let DocEvent::Loaded = event
@@ -297,11 +284,12 @@ impl EditorWindow {
         let menu = move_menu(window_id, tab_id, window, cx);
         let focus = menu.focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
-        let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
-            this.tab_menu = None;
-            this.focus_active(window, cx);
-            cx.notify();
-        });
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                this.tab_menu = None;
+                this.focus_active(window, cx);
+                cx.notify();
+            });
         self.tab_menu = Some((menu, position, subscription));
         cx.notify();
     }
@@ -362,7 +350,12 @@ impl EditorWindow {
         TabDrag::set_spot(spot, cx);
     }
 
-    fn tab_drag_released(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn tab_drag_released(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !cx.has_active_drag() {
             return;
         }
@@ -382,8 +375,6 @@ impl EditorWindow {
                         None => return,
                     },
                     Some(DropSpot { window, index }) => (MoveTarget::Window(window), index, None),
-                    // A secret only leaves the Secrets window for a window it's dropped on.
-                    None if drag.kind == WindowKind::Secrets => return,
                     None => {
                         let new_bounds = SavedBounds {
                             mode: BoundsMode::Windowed,
@@ -419,7 +410,12 @@ impl EditorWindow {
         let ids: Vec<(TabId, bool)> = Model::global(cx)
             .state
             .window(self.id)
-            .map(|w| w.tabs.iter().map(|t| (t.id, t.id == w.active_tab)).collect())
+            .map(|w| {
+                w.tabs
+                    .iter()
+                    .map(|t| (t.id, t.id == w.active_tab))
+                    .collect()
+            })
             .unwrap_or_default();
         ids.into_iter()
             .map(|(id, active)| {
@@ -441,7 +437,6 @@ impl EditorWindow {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let secrets = self.kind == WindowKind::Secrets;
         h_flex()
             .id("title-bar")
             .w_full()
@@ -471,13 +466,6 @@ impl EditorWindow {
                     window.titlebar_double_click();
                 }
             })
-            .when(secrets, |this| {
-                this.child(
-                    Icon::new(IconName::Lock)
-                        .size(IconSize::XSmall)
-                        .color(Color::Custom(p.accent)),
-                )
-            })
             .child(
                 div()
                     .text_size(px(13.))
@@ -488,7 +476,12 @@ impl EditorWindow {
             )
     }
 
-    fn render_tab_bar(&self, tabs: &[TabInfo], p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab_bar(
+        &self,
+        tabs: &[TabInfo],
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let dragging = TabDrag::dragging(cx);
         let drop_index = TabDrag::spot(cx)
             .filter(|spot| spot.window == self.id)
@@ -499,7 +492,13 @@ impl EditorWindow {
                 .top_0()
                 .bottom_0()
                 .w(px(2.))
-                .map(|this| if right { this.right(px(-1.)) } else { this.left(px(-1.)) })
+                .map(|this| {
+                    if right {
+                        this.right(px(-1.))
+                    } else {
+                        this.left(px(-1.))
+                    }
+                })
                 .bg(p.accent)
         };
         let last = tabs.len().saturating_sub(1);
@@ -515,7 +514,6 @@ impl EditorWindow {
                 let window_id = self.id;
                 let dragged = DraggedTab {
                     tab: tab_id,
-                    kind: self.kind,
                     title: tab.title.clone(),
                     palette: p,
                 };
@@ -611,7 +609,12 @@ impl EditorWindow {
             )
     }
 
-    fn render_status_bar(&self, doc: Option<&Entity<Doc>>, p: Palette, cx: &App) -> impl IntoElement {
+    fn render_status_bar(
+        &self,
+        doc: Option<&Entity<Doc>>,
+        p: Palette,
+        cx: &App,
+    ) -> impl IntoElement {
         let (words, saving) = doc
             .map(|doc| {
                 let doc = doc.read(cx);
@@ -652,12 +655,11 @@ impl EditorWindow {
                 h_flex()
                     .gap(px(6.))
                     .px(px(14.))
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if saving { p.accent } else { p.saved }),
-                    )
+                    .child(div().size(px(6.)).rounded_full().bg(if saving {
+                        p.accent
+                    } else {
+                        p.saved
+                    }))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -666,14 +668,6 @@ impl EditorWindow {
                             .child(if saving { "saving" } else { "saved" }),
                     ),
             )
-    }
-
-    /// The theme for the Secrets window, which shows the opposite appearance.
-    fn inverted_theme(&mut self, dark: bool, cx: &App) -> Option<Arc<Theme>> {
-        if self.inverted_theme.as_ref().is_none_or(|(d, _)| *d != dark) {
-            self.inverted_theme = editor_theme(dark, cx).map(|theme| (dark, theme));
-        }
-        self.inverted_theme.as_ref().map(|(_, theme)| theme.clone())
     }
 }
 
@@ -685,11 +679,10 @@ fn move_menu(
     cx: &mut App,
 ) -> Entity<ContextMenu> {
     let state = &Model::global(cx).state;
-    let in_secrets = state.window(window_id).is_some_and(|w| w.kind == WindowKind::Secrets);
     let others: Vec<(WindowId, String)> = state
         .windows
         .iter()
-        .filter(|w| w.open && w.id != window_id && w.kind == WindowKind::Normal)
+        .filter(|w| w.open && w.id != window_id)
         .map(|w| {
             let title = w
                 .tab(w.active_tab)
@@ -712,9 +705,6 @@ fn move_menu(
             })
         };
         menu = entry(menu, "Move to New Window".into(), MoveTarget::NewWindow);
-        if !in_secrets {
-            menu = entry(menu, "Move to Secrets".into(), MoveTarget::Secrets);
-        }
         if !others.is_empty() {
             menu = menu.separator();
         }
@@ -774,9 +764,7 @@ impl Render for EditorWindow {
             }
         });
 
-        let secrets = self.kind == WindowKind::Secrets;
-        let dark = is_dark(window.appearance()) != secrets;
-        let p = Palette::new(dark);
+        let p = Palette::new(is_dark(window.appearance()));
 
         let tabs = self.tabs(window, cx);
         let active = tabs.iter().find(|t| t.active);
@@ -784,11 +772,7 @@ impl Render for EditorWindow {
             Some(tab) => tab.title.clone(),
             None => "QuickEdit".into(),
         };
-        let window_title = if secrets {
-            format!("Secrets — {title}")
-        } else {
-            title.to_string()
-        };
+        let window_title = title.to_string();
         if window_title != self.title {
             window.set_window_title(&window_title);
             self.title = window_title;
@@ -832,17 +816,8 @@ impl Render for EditorWindow {
             .child(div().flex_1().min_h_0().pt(px(12.)).map(|this| {
                 match (editor, error, active_doc.clone()) {
                     (Some(editor), _, _) => this.child(editor),
-                    (None, Some(error), Some(doc)) => this.p_4().child(
-                        v_flex()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                Label::new(format!("Couldn't read from the keychain: {error}"))
-                                    .color(Color::Error),
-                            )
-                            .child(Button::new("retry", "Try Again").on_click(move |_, _, cx| {
-                                doc.update(cx, |doc, cx| doc.load_secret(cx))
-                            })),
+                    (None, Some(error), Some(_)) => this.p_4().child(
+                        Label::new(format!("Couldn't read this note: {error}")).color(Color::Error),
                     ),
                     _ => this,
                 }
@@ -852,15 +827,7 @@ impl Render for EditorWindow {
                 TabDrag::spot(cx).is_some_and(|spot| {
                     spot.window == self.id && (spot.index.is_none() || tabs.len() < 2)
                 }),
-                |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .border_2()
-                            .border_color(p.accent),
-                    )
-                },
+                |this| this.child(div().absolute().inset_0().border_2().border_color(p.accent)),
             )
             .child({
                 // A drag's mouse-up can land outside every element (or window), so
@@ -872,8 +839,10 @@ impl Render for EditorWindow {
                         let view = view.clone();
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
-                                view.update(cx, |this, cx| this.tab_drag_released(event, window, cx))
-                                    .ok();
+                                view.update(cx, |this, cx| {
+                                    this.tab_drag_released(event, window, cx)
+                                })
+                                .ok();
                             }
                         });
                     },
@@ -882,17 +851,9 @@ impl Render for EditorWindow {
                 .size_0()
             })
             .children(self.tab_menu.as_ref().map(|(menu, position, _)| {
-                deferred(
-                    anchored()
-                        .position(*position)
-                        .child(menu.clone()),
-                )
-                .with_priority(1)
+                deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
             }));
 
-        match self.inverted_theme(dark, cx).filter(|_| secrets) {
-            Some(theme) => ThemeScope::new(theme, content).into_any_element(),
-            None => content.into_any_element(),
-        }
+        content
     }
 }

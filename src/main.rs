@@ -20,7 +20,7 @@ use settings::{KeymapFile, KeymapFileLoadResult, SettingsStore};
 use crate::{
     actions::*,
     model::Model,
-    state::{BoundsMode, SavedBounds, WindowId, WindowKind},
+    state::{BoundsMode, SavedBounds, WindowId},
     store::Store,
     window_view::{EditorWindow, OpenWindowHook},
 };
@@ -177,7 +177,13 @@ fn init(store: Store, cx: &mut App) {
     mark!("themes");
     editor::init(cx);
     mark!("editor init");
-    Model::init(store, cx);
+    // Without the key (or with old data that couldn't be migrated), starting up
+    // would only show nothing and then save over it.
+    if let Err(err) = Model::init(store, cx) {
+        log::error!("{err:#}");
+        eprintln!("quick-edit: {err:#}");
+        std::process::exit(1);
+    }
     mark!("state loaded");
     cx.set_global(Windows::default());
     cx.set_global(OpenWindowHook(open_window));
@@ -227,7 +233,8 @@ fn init(store: Store, cx: &mut App) {
         Model::update(cx, |model, cx| {
             model.quitting = true;
             model.flush_all(cx)
-        })
+        });
+        async {}
     })
     .detach();
 }
@@ -297,7 +304,6 @@ fn load_keymap(cx: &mut App) {
         KeyBinding::new("cmd-7", ActivateTab(6), None),
         KeyBinding::new("cmd-8", ActivateTab(7), None),
         KeyBinding::new("cmd-9", ActivateLastTab, None),
-        KeyBinding::new("cmd-shift-s", ShowSecrets, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", Hide, None),
@@ -308,14 +314,7 @@ fn load_keymap(cx: &mut App) {
 fn register_actions(cx: &mut App) {
     cx.on_action(|_: &NewWindow, cx| {
         let bounds = Model::global(cx).cascaded_bounds();
-        let id = Model::update(cx, |model, cx| {
-            model.new_window(WindowKind::Normal, bounds, cx)
-        });
-        open_window(id, cx);
-    });
-    cx.on_action(|_: &ShowSecrets, cx| {
-        let bounds = Model::global(cx).cascaded_bounds();
-        let id = Model::update(cx, |model, cx| model.secrets_window_id(bounds, cx));
+        let id = Model::update(cx, |model, cx| model.new_window(bounds, cx));
         open_window(id, cx);
     });
     cx.on_action(|action: &ShowWindow, cx| open_window(action.id, cx));
@@ -334,7 +333,7 @@ fn set_menus(cx: &mut App) {
         .windows
         .iter()
         // Open windows are already listed by macOS at the bottom of this menu.
-        .filter(|w| w.kind == WindowKind::Normal && !w.open)
+        .filter(|w| !w.open)
         .map(|w| {
             let title = w
                 .tab(w.active_tab)
@@ -364,16 +363,11 @@ fn set_menus(cx: &mut App) {
     }
 
     let move_to = |target| MoveTab { tab: None, target };
-    let mut move_menu = vec![
-        MenuItem::action("New Window", move_to(MoveTarget::NewWindow)),
-        MenuItem::action("Secrets", move_to(MoveTarget::Secrets)),
-    ];
-    let open: Vec<_> = model
-        .state
-        .windows
-        .iter()
-        .filter(|w| w.open && w.kind == WindowKind::Normal)
-        .collect();
+    let mut move_menu = vec![MenuItem::action(
+        "New Window",
+        move_to(MoveTarget::NewWindow),
+    )];
+    let open: Vec<_> = model.state.windows.iter().filter(|w| w.open).collect();
     if !open.is_empty() {
         move_menu.push(MenuItem::separator());
     }
@@ -396,8 +390,6 @@ fn set_menus(cx: &mut App) {
         MenuItem::action("Show Next Tab", NextTab),
         MenuItem::action("Show Previous Tab", PreviousTab),
         MenuItem::submenu(Menu::new("Move Tab To").items(move_menu)),
-        MenuItem::separator(),
-        MenuItem::action("Secrets", ShowSecrets),
     ];
     window_menu.extend(windows);
 
@@ -457,14 +449,11 @@ fn open_most_recent_window(cx: &mut App) {
         .state
         .windows
         .iter()
-        .filter(|w| w.kind == WindowKind::Normal)
         .max_by_key(|w| w.last_activated)
         .map(|w| w.id);
     let id = match recent {
         Some(id) => id,
-        None => Model::update(cx, |model, cx| {
-            model.new_window(WindowKind::Normal, None, cx)
-        }),
+        None => Model::update(cx, |model, cx| model.new_window(None, cx)),
     };
     open_window(id, cx);
 }
