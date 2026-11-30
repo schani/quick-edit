@@ -7,15 +7,15 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Global, Pixels, Point, SharedString, Window, div,
-    prelude::*, px,
+    AnyWindowHandle, App, Bounds, Context, Global, Pixels, Point, ScrollHandle, SharedString,
+    Window, div, prelude::*, px,
 };
 
 use crate::{
     chrome::{Palette, UI_FONT},
     model::Model,
     state::{TabId, WindowId},
-    window_view::{NEW_TAB_BUTTON_WIDTH, TAB_BAR_HEIGHT, TITLE_BAR_HEIGHT},
+    window_view::TITLE_BAR_HEIGHT,
 };
 
 /// The value carried by a tab drag.
@@ -34,9 +34,16 @@ pub struct DropSpot {
     pub index: Option<usize>,
 }
 
+/// Handle and tab-strip scroll state for an open editor window.
+#[derive(Clone)]
+pub struct OpenWindow {
+    pub handle: AnyWindowHandle,
+    pub tab_scroll: ScrollHandle,
+}
+
 /// Every open editor window, so a drag can find the one under the pointer.
 #[derive(Default)]
-pub struct OpenWindows(pub HashMap<WindowId, AnyWindowHandle>);
+pub struct OpenWindows(pub HashMap<WindowId, OpenWindow>);
 
 impl Global for OpenWindows {}
 
@@ -104,7 +111,7 @@ pub fn drop_spot(
         Some(stack) => stack
             .into_iter()
             .filter_map(|handle| {
-                let (&id, _) = windows.iter().find(|(_, h)| **h == handle)?;
+                let (&id, _) = windows.iter().find(|(_, w)| w.handle == handle)?;
                 let bounds = if id == source.0 {
                     source.1
                 } else {
@@ -124,10 +131,30 @@ pub fn drop_spot(
             .state
             .window(id)
             .map_or(0, |w| w.tabs.len());
-        let index = (tabs > 1 && local.y < px(TITLE_BAR_HEIGHT + TAB_BAR_HEIGHT)).then(|| {
-            let width = (bounds.size.width - px(NEW_TAB_BUTTON_WIDTH)) / tabs as f32;
-            ((local.x / width).round().max(0.) as usize).min(tabs)
-        });
+        let index = (tabs > 1)
+            .then(|| windows.get(&id))
+            .flatten()
+            .and_then(|win| {
+                let strip = win.tab_scroll.bounds();
+                if strip.size.width <= px(0.)
+                    || local.y > strip.bottom() + px(8.)
+                    || local.x < strip.left() - px(8.)
+                    || local.x > strip.right() + px(8.)
+                {
+                    return None;
+                }
+                let scroll_x = win.tab_scroll.offset().x;
+                let mut target = tabs;
+                for ix in 0..tabs {
+                    if let Some(tab_bounds) = win.tab_scroll.bounds_for_item(ix)
+                        && local.x < tab_bounds.center().x + scroll_x
+                    {
+                        target = ix;
+                        break;
+                    }
+                }
+                Some(target)
+            });
         return Some(DropSpot { window: id, index });
     }
     None
@@ -141,9 +168,9 @@ impl Render for TabGhost {
         let p = self.0.palette;
         div()
             .font_family(UI_FONT)
-            .h(px(TAB_BAR_HEIGHT))
+            .h(px(TITLE_BAR_HEIGHT))
             .max_w(px(220.))
-            .px(px(14.))
+            .px(px(10.))
             .flex()
             .items_center()
             .bg(p.title_bar)

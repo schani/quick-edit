@@ -7,8 +7,8 @@ use gpui::{
     AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Corners, CursorStyle, Decorations,
     DismissEvent, DispatchPhase, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight,
     HitboxBehavior, Hsla, KeyDownEvent, MAX_BUTTONS_PER_SIDE, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, ResizeEdge, SharedString, Size, Subscription, Tiling, Window,
-    WindowBounds, WindowButton, WindowControlArea, anchored, canvas, deferred, div, point,
+    MouseUpEvent, Pixels, ResizeEdge, ScrollHandle, SharedString, Size, Subscription, Tiling,
+    Window, WindowBounds, WindowButton, WindowControlArea, anchored, canvas, deferred, div, point,
     prelude::*, px, size, transparent_black,
 };
 use multi_buffer::MultiBufferOffset;
@@ -20,7 +20,7 @@ use crate::{
     chrome::{Palette, UI_FONT, is_dark},
     model::{Doc, DocEvent, Model},
     state::{BoundsMode, SavedBounds, TabId, WindowId},
-    tab_drag::{DraggedTab, DropSpot, OpenWindows, TabDrag, TabGhost, drop_spot},
+    tab_drag::{DraggedTab, DropSpot, OpenWindow, OpenWindows, TabDrag, TabGhost, drop_spot},
 };
 
 /// Lets a window ask the app to open or raise another one.
@@ -29,8 +29,9 @@ pub struct OpenWindowHook(pub fn(WindowId, &mut App));
 impl gpui::Global for OpenWindowHook {}
 
 pub const TITLE_BAR_HEIGHT: f32 = 30.;
-pub const TAB_BAR_HEIGHT: f32 = 26.;
-pub const NEW_TAB_BUTTON_WIDTH: f32 = 30.;
+const TAB_MIN_WIDTH: f32 = 96.;
+const TAB_MAX_WIDTH: f32 = 220.;
+const NEW_TAB_BUTTON_WIDTH: f32 = 28.;
 const STATUS_BAR_HEIGHT: f32 = 24.;
 const CSD_SHADOW: Pixels = px(10.);
 const CSD_ROUNDING: Pixels = px(8.);
@@ -41,6 +42,7 @@ pub struct EditorWindow {
     editors: HashMap<TabId, Entity<Editor>>,
     doc_subscriptions: HashMap<TabId, Subscription>,
     focus_handle: FocusHandle,
+    tab_scroll: ScrollHandle,
     title: String,
     should_move: bool,
     popup_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
@@ -84,12 +86,19 @@ impl EditorWindow {
             }
         }));
         let handle = window.window_handle();
+        let tab_scroll = ScrollHandle::new();
         cx.update_default_global::<OpenWindows, _>(|windows, _| {
-            windows.0.insert(id, handle);
+            windows.0.insert(
+                id,
+                OpenWindow {
+                    handle,
+                    tab_scroll: tab_scroll.clone(),
+                },
+            );
         });
         subscriptions.push(cx.on_release(move |_, cx| {
             cx.update_default_global::<OpenWindows, _>(|windows, _| {
-                if windows.0.get(&id) == Some(&handle) {
+                if windows.0.get(&id).is_some_and(|w| w.handle == handle) {
                     windows.0.remove(&id);
                 }
             });
@@ -99,6 +108,7 @@ impl EditorWindow {
             editors: HashMap::new(),
             doc_subscriptions: HashMap::new(),
             focus_handle: cx.focus_handle(),
+            tab_scroll,
             title: String::new(),
             should_move: false,
             popup_menu: None,
@@ -137,11 +147,18 @@ impl EditorWindow {
         doc
     }
 
-    /// Makes sure the active tab has a live editor and focuses it.
+    /// Makes sure the active tab has a live editor, scrolls it into view, and focuses it.
     pub fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab_id) = self.active_tab(cx) else {
             return;
         };
+        if let Some(index) = Model::global(cx)
+            .state
+            .window(self.id)
+            .and_then(|w| w.tab_index(tab_id))
+        {
+            self.tab_scroll.scroll_to_item(index);
+        }
         let doc = self.doc(tab_id, window, cx);
         self.ensure_editor(tab_id, doc, window, cx);
         self.focus_active(window, cx);
@@ -485,19 +502,19 @@ impl EditorWindow {
             .collect()
     }
 
-    fn render_title_bar(
+    fn render_header(
         &self,
         title: SharedString,
-        bordered: bool,
+        tabs: &[TabInfo],
         p: Palette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let multi_tab = tabs.len() > 1;
         let decorations = window.window_decorations();
         let controls = window.window_controls();
-        let client_controls = matches!(decorations, Decorations::Client { .. })
-            && !window.is_fullscreen()
-            && !window.is_simple_fullscreen();
+        let fullscreen = window.is_fullscreen() || window.is_simple_fullscreen();
+        let client_controls = matches!(decorations, Decorations::Client { .. }) && !fullscreen;
         let layout = client_controls.then(|| cx.button_layout()).flatten();
         let left_buttons = layout
             .filter(|l| l.left[0].is_some())
@@ -516,8 +533,9 @@ impl EditorWindow {
                     .id("app-menu-button")
                     .relative()
                     .size(px(22.))
-                    .ml(px(6.))
+                    .mx(px(4.))
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
                     .rounded(px(4.))
@@ -549,15 +567,21 @@ impl EditorWindow {
         #[cfg(target_os = "macos")]
         let menu_button: Option<gpui::Div> = None;
 
-        h_flex()
+        #[cfg(target_os = "macos")]
+        let traffic_light_gutter = (!fullscreen).then(|| div().w(px(76.)).h_full().flex_none());
+        #[cfg(not(target_os = "macos"))]
+        let traffic_light_gutter: Option<gpui::Div> = None;
+
+        let bar = h_flex()
             .id("title-bar")
             .window_control_area(WindowControlArea::Drag)
             .w_full()
             .h(px(TITLE_BAR_HEIGHT))
             .flex_none()
             .items_center()
-            .bg(p.title_bar)
-            .when(bordered, |this| this.border_b_1().border_color(p.separator))
+            .bg(if multi_tab { p.tab_bar } else { p.title_bar })
+            .border_b_1()
+            .border_color(p.separator)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.should_move = true),
@@ -590,41 +614,41 @@ impl EditorWindow {
                         window.show_window_menu(event.position);
                     })
                 },
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .children(left_buttons)
-                    .children(menu_button),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .px(px(8.))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.text_secondary)
-                    .truncate()
-                    .child(title),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .justify_end()
-                    .children(right_buttons),
-            )
-    }
+            );
 
-    fn render_tab_bar(
-        &self,
-        tabs: &[TabInfo],
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+        if !multi_tab {
+            return bar
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .children(traffic_light_gutter)
+                        .children(left_buttons)
+                        .children(menu_button),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .px(px(8.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_secondary)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .justify_end()
+                        .children(right_buttons),
+                );
+        }
+
+        let has_left =
+            traffic_light_gutter.is_some() || left_buttons.is_some() || menu_button.is_some();
         let dragging = TabDrag::dragging(cx);
         let drop_index = TabDrag::spot(cx)
             .filter(|spot| spot.window == self.id)
@@ -645,111 +669,140 @@ impl EditorWindow {
                 .bg(p.accent)
         };
         let last = tabs.len().saturating_sub(1);
-        h_flex()
-            .h(px(TAB_BAR_HEIGHT))
-            .flex_none()
-            .bg(p.tab_bar)
-            .border_t_1()
-            .border_b_1()
-            .border_color(p.separator)
-            .children(tabs.iter().enumerate().map(|(ix, tab)| {
-                let tab_id = tab.id;
-                let window_id = self.id;
-                let dragged = DraggedTab {
-                    tab: tab_id,
-                    title: tab.title.clone(),
-                    palette: p,
-                };
-                let group = SharedString::from(format!("tab-{tab_id}"));
-                div()
-                    .id(("tab", tab_id))
-                    .group(group.clone())
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
+
+        bar.when(has_left, |this| {
+            this.child(
+                h_flex()
                     .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(26.))
-                    .border_r_1()
-                    .border_color(p.separator)
-                    .when(tab.active, |this| this.bg(p.title_bar))
-                    .when(dragging == Some(tab_id), |this| this.opacity(0.4))
-                    .when(drop_index == Some(ix), |this| this.child(marker(false)))
-                    .when(ix == last && drop_index == Some(ix + 1), |this| {
-                        this.child(marker(true))
-                    })
-                    .on_drag(dragged, |dragged, _, _, cx| {
-                        TabDrag::start(dragged.clone(), cx);
-                        cx.new(|_| TabGhost(dragged.clone()))
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.activate(tab_id, window, cx)
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| this.close(tab_id, window, cx)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                            this.deploy_tab_menu(window_id, tab_id, event.position, window, cx)
-                        }),
-                    )
-                    .child(
-                        div()
-                            .id(("close", tab_id))
-                            .absolute()
-                            .left(px(6.))
-                            .top(px(5.))
-                            .size(px(15.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.))
-                            .opacity(0.)
-                            .group_hover(group, |style| style.opacity(1.))
-                            .hover(|style| style.bg(p.separator))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.close(tab_id, window, cx)
-                            }))
-                            .child(
-                                Icon::new(IconName::Close)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Custom(p.muted)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .when(tab.active, |this| this.font_weight(FontWeight::BOLD))
-                            .text_color(if tab.active { p.text } else { p.text_secondary })
-                            .child(tab.title.clone()),
-                    )
-            }))
-            .child(
-                div()
-                    .id("new-tab")
-                    .w(px(NEW_TAB_BUTTON_WIDTH))
-                    .h_full()
-                    .flex()
                     .flex_none()
                     .items_center()
-                    .justify_center()
-                    .hover(|style| style.bg(p.separator))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(NewTab), cx))
-                    .child(
-                        Icon::new(IconName::Plus)
-                            .size(IconSize::Small)
-                            .color(Color::Custom(p.text_secondary)),
-                    ),
+                    .border_r_1()
+                    .border_color(p.separator)
+                    .children(traffic_light_gutter)
+                    .children(left_buttons)
+                    .children(menu_button),
             )
+        })
+        .child(
+            h_flex()
+                .id("tab-strip")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_x_scroll()
+                .track_scroll(&self.tab_scroll)
+                .children(tabs.iter().enumerate().map(|(ix, tab)| {
+                    let tab_id = tab.id;
+                    let window_id = self.id;
+                    let tab_bg = if tab.active { p.title_bar } else { p.tab_bar };
+                    let dragged = DraggedTab {
+                        tab: tab_id,
+                        title: tab.title.clone(),
+                        palette: p,
+                    };
+                    let group = SharedString::from(format!("tab-{tab_id}"));
+                    div()
+                        .id(("tab", tab_id))
+                        .group(group.clone())
+                        .relative()
+                        .flex_1()
+                        .min_w(px(TAB_MIN_WIDTH))
+                        .max_w(px(TAB_MAX_WIDTH))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .px(px(8.))
+                        .bg(tab_bg)
+                        .border_r_1()
+                        .border_color(p.separator)
+                        .when(dragging == Some(tab_id), |this| this.opacity(0.4))
+                        .when(drop_index == Some(ix), |this| this.child(marker(false)))
+                        .when(ix == last && drop_index == Some(ix + 1), |this| {
+                            this.child(marker(true))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_drag(dragged, |dragged, _, _, cx| {
+                            TabDrag::start(dragged.clone(), cx);
+                            cx.new(|_| TabGhost(dragged.clone()))
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.activate(tab_id, window, cx)
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| this.close(tab_id, window, cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.deploy_tab_menu(window_id, tab_id, event.position, window, cx)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .when(tab.active, |this| this.font_weight(FontWeight::BOLD))
+                                .text_color(if tab.active { p.text } else { p.text_secondary })
+                                .child(tab.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("close", tab_id))
+                                .absolute()
+                                .right(px(4.))
+                                .top(px(5.))
+                                .size(px(19.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .bg(tab_bg)
+                                .opacity(0.)
+                                .group_hover(group, |style| style.opacity(1.))
+                                .hover(|style| style.bg(p.separator))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close(tab_id, window, cx)
+                                }))
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Custom(p.muted)),
+                                ),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .id("new-tab")
+                .w(px(NEW_TAB_BUTTON_WIDTH))
+                .h_full()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .border_l_1()
+                .border_color(p.separator)
+                .hover(|style| style.bg(p.separator))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(NewTab), cx)
+                })
+                .child(
+                    Icon::new(IconName::Plus)
+                        .size(IconSize::Small)
+                        .color(Color::Custom(p.text_secondary)),
+                ),
+        )
+        .children(right_buttons)
     }
 
     fn render_status_bar(
@@ -952,10 +1005,7 @@ impl Render for EditorWindow {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.render_title_bar(title, tabs.len() < 2, p, window, cx))
-            .when(tabs.len() > 1, |this| {
-                this.child(self.render_tab_bar(&tabs, p, cx))
-            })
+            .child(self.render_header(title, &tabs, p, window, cx))
             .child(div().flex_1().min_h_0().pt(px(12.)).map(|this| {
                 match (editor, error, active_doc.clone()) {
                     (Some(editor), _, _) => this.child(editor),
