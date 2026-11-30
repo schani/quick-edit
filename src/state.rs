@@ -12,7 +12,6 @@ pub enum MoveTarget {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct State {
-    pub next_id: u64,
     /// Monotonic counter used to order windows by last activation.
     pub activation_counter: u64,
     pub windows: Vec<WindowState>,
@@ -67,12 +66,12 @@ pub struct ArchivedTab {
     pub archived_at: u64,
 }
 
-impl State {
-    pub fn next_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
-    }
+/// A random id for a window or tab, unique across devices.
+pub fn new_id() -> u64 {
+    getrandom::u64().expect("system randomness").max(1)
+}
 
+impl State {
     pub fn window(&self, id: WindowId) -> Option<&WindowState> {
         self.windows.iter().find(|w| w.id == id)
     }
@@ -83,20 +82,9 @@ impl State {
 
     /// Repairs invariants after loading from disk.
     pub fn normalize(&mut self) {
-        let mut max_id = self.next_id;
-        for window in &mut self.windows {
-            max_id = max_id.max(window.id);
-            for tab in &window.tabs {
-                max_id = max_id.max(tab.id);
-            }
-        }
-        for tab in &self.archived {
-            max_id = max_id.max(tab.id);
-        }
-        self.next_id = max_id;
         for i in 0..self.windows.len() {
             if self.windows[i].tabs.is_empty() {
-                let id = self.next_id();
+                let id = new_id();
                 let window = &mut self.windows[i];
                 window.tabs.push(TabState {
                     id,

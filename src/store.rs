@@ -101,6 +101,10 @@ impl Store {
         self.root.join("state.qe")
     }
 
+    fn workspace_path(&self) -> PathBuf {
+        self.root.join("workspace.qe")
+    }
+
     fn doc_path(&self, id: TabId) -> PathBuf {
         self.root.join("docs").join(format!("{id}.qe"))
     }
@@ -115,7 +119,7 @@ impl Store {
         self.unlock()?;
         let path = self.state_path();
         let Ok(sealed) = fs::read(&path) else {
-            return Ok(fresh_state());
+            return Ok(State::default());
         };
         let state = self
             .open_sealed(&sealed, b"state")
@@ -127,40 +131,60 @@ impl Store {
             }
             Err(err) => {
                 log::error!("unreadable state file, starting fresh: {err:#}");
-                let _ = fs::rename(&path, path.with_extension(format!("unreadable-{}", now())));
-                fresh_state()
+                set_aside(&path);
+                State::default()
             }
         })
     }
 
-    pub fn save_state(&self, bytes: &[u8]) -> Result<()> {
+    /// The saved workspace; `None` if there is none or it's unreadable.
+    pub fn read_workspace(&self) -> Option<Vec<u8>> {
+        let path = self.workspace_path();
+        let sealed = fs::read(&path).ok()?;
+        self.open_sealed(&sealed, b"workspace")
+            .inspect_err(|err| {
+                log::error!("unreadable workspace file: {err:#}");
+                set_aside(&path);
+            })
+            .ok()
+    }
+
+    /// Saves the state and the workspace.
+    pub fn save_state(&self, state: &[u8], workspace: &[u8]) -> Result<()> {
         let seq = self.state_writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
-        self.write_state(seq, bytes)
+        self.write_state(seq, state, workspace)
     }
 
     /// Like `save_state`, but keeps the fsync off the calling (main) thread.
-    pub fn save_state_in_background(&self, bytes: Vec<u8>, cx: &App) -> Task<Result<()>> {
+    pub fn save_state_in_background(
+        &self,
+        state: Vec<u8>,
+        workspace: Vec<u8>,
+        cx: &App,
+    ) -> Task<Result<()>> {
         let seq = self.state_writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
         let store = self.clone();
-        cx.background_spawn(async move { store.write_state(seq, &bytes) })
+        cx.background_spawn(async move { store.write_state(seq, &state, &workspace) })
     }
 
-    fn write_state(&self, seq: u64, bytes: &[u8]) -> Result<()> {
-        let sealed = self.seal(bytes, b"state")?;
+    fn write_state(&self, seq: u64, state: &[u8], workspace: &[u8]) -> Result<()> {
+        let state = self.seal(state, b"state")?;
+        let workspace = self.seal(workspace, b"workspace")?;
         let mut written = self.state_writes.written.lock().unwrap();
         if seq <= *written {
             return Ok(());
         }
-        write_atomic(&self.state_path(), &sealed)?;
+        write_atomic(&self.workspace_path(), &workspace)?;
+        write_atomic(&self.state_path(), &state)?;
         *written = seq;
         Ok(())
     }
 
-    /// A document's text; empty if it doesn't exist.
-    pub fn read_doc(&self, id: TabId) -> Result<String> {
+    /// A document's contents; `None` if it doesn't exist.
+    pub fn read_doc(&self, id: TabId) -> Result<Option<Vec<u8>>> {
         match fs::read(self.doc_path(id)) {
-            Ok(sealed) => Ok(String::from_utf8(self.open_sealed(&sealed, &doc_aad(id))?)?),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Ok(sealed) => Ok(Some(self.open_sealed(&sealed, &doc_aad(id))?)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
     }
@@ -169,16 +193,32 @@ impl Store {
         !self.doc_path(id).exists()
     }
 
-    /// Writes a document; an empty one is just removed.
-    pub fn write_doc(&self, id: TabId, text: &str) -> Result<()> {
-        if text.is_empty() {
-            self.delete_doc(id);
-            return Ok(());
+    pub fn write_doc(&self, id: TabId, bytes: &[u8]) -> Result<()> {
+        write_atomic(&self.doc_path(id), &self.seal(bytes, &doc_aad(id))?)
+    }
+
+    /// Rewrites every document, live and archived, through `convert`, which returns
+    /// `None` to leave one as it is.
+    pub fn convert_docs(&self, convert: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>) -> Result<()> {
+        for dir in ["docs", "archive"] {
+            for entry in fs::read_dir(self.root.join(dir))? {
+                let path = entry?.path();
+                let Some(id) = path
+                    .extension()
+                    .filter(|ext| *ext == "qe")
+                    .and(path.file_stem())
+                    .and_then(|stem| stem.to_str()?.parse::<TabId>().ok())
+                else {
+                    continue;
+                };
+                let aad = doc_aad(id);
+                let bytes = self.open_sealed(&fs::read(&path)?, &aad)?;
+                if let Some(bytes) = convert(&bytes).with_context(|| format!("document {id}"))? {
+                    write_atomic(&path, &self.seal(&bytes, &aad)?)?;
+                }
+            }
         }
-        write_atomic(
-            &self.doc_path(id),
-            &self.seal(text.as_bytes(), &doc_aad(id))?,
-        )
+        Ok(())
     }
 
     pub fn archive_doc(&self, id: TabId) -> Result<()> {
@@ -233,15 +273,9 @@ fn doc_aad(id: TabId) -> Vec<u8> {
     format!("doc:{id}").into_bytes()
 }
 
-/// Fresh ids start from the clock rather than 0 so they don't collide with
-/// documents left behind by an earlier state.
-fn fresh_state() -> State {
-    State {
-        next_id: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64),
-        ..State::default()
-    }
+/// Keeps an unreadable file around instead of overwriting it.
+fn set_aside(path: &Path) {
+    let _ = fs::rename(path, path.with_extension(format!("unreadable-{}", now())));
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

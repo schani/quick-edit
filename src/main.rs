@@ -6,6 +6,7 @@ mod state;
 mod store;
 mod tab_drag;
 mod window_view;
+mod workspace;
 
 use std::{collections::HashMap, sync::OnceLock, time::Instant};
 

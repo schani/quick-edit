@@ -13,17 +13,23 @@ use gpui::{
     Subscription, Task,
 };
 use language::{Buffer, BufferEvent};
+use loro::{ExportMode, LoroDoc};
 use theme::ActiveTheme as _;
 
 use crate::{
     markdown::Markdown,
-    state::{ArchivedTab, MoveTarget, SavedBounds, State, TabId, TabState, WindowId, WindowState},
+    state::{
+        ArchivedTab, MoveTarget, SavedBounds, State, TabId, TabState, WindowId, WindowState, new_id,
+    },
     store::{self, Store},
+    workspace::Workspace,
 };
 
 const DOC_SAVE_DELAY: Duration = Duration::from_millis(300);
 const STATE_SAVE_DELAY: Duration = Duration::from_millis(500);
 const TITLE_MAX_CHARS: usize = 40;
+/// The text container in a note's Loro document.
+const TEXT: &str = "text";
 
 pub struct Doc {
     pub id: TabId,
@@ -32,6 +38,9 @@ pub struct Doc {
     pub load_error: Option<SharedString>,
     pub word_count: usize,
     store: Store,
+    /// The note's text with its history; the buffer's edits are mirrored into it.
+    note: LoroDoc,
+    edits: Option<text::Subscription<usize>>,
     dirty: bool,
     pending_save: Option<Task<()>>,
     _buffer_subscription: Option<Subscription>,
@@ -60,16 +69,24 @@ impl Doc {
             load_error: None,
             word_count: 0,
             store,
+            note: LoroDoc::new(),
+            edits: None,
             dirty: false,
             pending_save: None,
             _buffer_subscription: None,
             markdown,
         };
         match if fresh {
-            Ok(String::new())
+            Ok(None)
         } else {
             doc.store.read_doc(id)
-        } {
+        }
+        .and_then(|bytes| {
+            if let Some(bytes) = bytes {
+                doc.note.import(&bytes)?;
+            }
+            Ok(doc.note.get_text(TEXT).to_string())
+        }) {
             Ok(text) => doc.set_loaded(text, cx),
             Err(err) => {
                 log::error!("reading doc {id}: {err:#}");
@@ -82,6 +99,7 @@ impl Doc {
     fn set_loaded(&mut self, text: String, cx: &mut Context<Self>) {
         self.word_count = count_words(&text);
         let buffer = cx.new(|cx| Buffer::local(text, cx));
+        self.edits = Some(buffer.update(cx, |buffer, _| buffer.subscribe()));
         self._buffer_subscription = Some(cx.subscribe(&buffer, |this, _, event, cx| {
             if let BufferEvent::Edited { .. } = event {
                 this.edited(cx);
@@ -143,6 +161,9 @@ impl Doc {
     }
 
     fn edited(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.mirror_edits(cx) {
+            log::error!("recording edits to doc {}: {err:#}", self.id);
+        }
         if !self.dirty {
             self.dirty = true;
             cx.notify();
@@ -158,15 +179,51 @@ impl Doc {
         }));
     }
 
-    /// Persists pending edits now.
+    /// Applies the buffer's edits since the last call to the note.
+    fn mirror_edits(&mut self, cx: &App) -> Result<()> {
+        let (Some(buffer), Some(edits)) = (&self.buffer, &self.edits) else {
+            return Ok(());
+        };
+        let buffer = buffer.read(cx);
+        let text = self.note.get_text(TEXT);
+        // Edits are in order and don't overlap, so each one starts at its new offset.
+        for edit in edits.consume().into_inner() {
+            if !edit.old.is_empty() {
+                text.delete_utf8(edit.new.start, edit.old.len())?;
+            }
+            if !edit.new.is_empty() {
+                let inserted: String = buffer.text_for_range(edit.new.clone()).collect();
+                text.insert_utf8(edit.new.start, &inserted)?;
+            }
+        }
+        self.note.commit();
+        Ok(())
+    }
+
+    /// Persists pending edits now. An empty note is removed.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         self.pending_save = None;
         if self.dirty {
             self.dirty = false;
             let text = self.text(cx).unwrap_or_default();
+            let note_text = self.note.get_text(TEXT);
+            if note_text.to_string() != text {
+                log::error!("doc {} drifted from its buffer; resyncing", self.id);
+                let _ = note_text.update(&text, Default::default());
+                self.note.commit();
+            }
             self.word_count = count_words(&text);
             cx.notify();
-            if let Err(err) = self.store.write_doc(self.id, &text) {
+            let result = if text.is_empty() {
+                self.store.delete_doc(self.id);
+                Ok(())
+            } else {
+                self.note
+                    .export(ExportMode::Snapshot)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| self.store.write_doc(self.id, &bytes))
+            };
+            if let Err(err) = result {
                 log::error!("saving doc {}: {err:#}", self.id);
                 self.dirty = true;
             }
@@ -177,6 +234,7 @@ impl Doc {
 pub struct Model {
     pub store: Store,
     pub state: State,
+    workspace: Workspace,
     docs: HashMap<TabId, Entity<Doc>>,
     markdown: Option<Rc<Markdown>>,
     /// Tabs created this session that have never been saved, so need no loading.
@@ -192,9 +250,27 @@ impl Global for Model {}
 impl Model {
     pub fn init(store: Store, cx: &mut App) -> Result<()> {
         let state = store.load_state()?;
+        let workspace = store.read_workspace().and_then(|bytes| {
+            Workspace::load(Some(&bytes))
+                .inspect_err(|err| log::error!("unreadable workspace: {err:#}"))
+                .ok()
+        });
+        let (workspace, mut state) = match workspace {
+            Some(workspace) => {
+                let state = workspace.project(state);
+                (workspace, state)
+            }
+            // Rebuilt from the state, which has the same structure.
+            None => {
+                store.convert_docs(note_from_text)?;
+                (Workspace::load(None)?, state)
+            }
+        };
+        state.normalize();
         cx.set_global(Model {
             store,
             state,
+            workspace,
             docs: HashMap::new(),
             markdown: None,
             fresh_tabs: HashSet::new(),
@@ -239,11 +315,17 @@ impl Model {
         }));
     }
 
+    /// The state and the workspace, brought up to date with it, serialized.
+    fn serialize(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.workspace.update(&self.state)?;
+        Ok((serde_json::to_vec(&self.state)?, self.workspace.snapshot()?))
+    }
+
     fn save_state_in_background(&mut self, cx: &mut App) {
         self.save_state_task = None;
-        match serde_json::to_vec(&self.state) {
-            Ok(bytes) => {
-                let write = self.store.save_state_in_background(bytes, cx);
+        match self.serialize() {
+            Ok((state, workspace)) => {
+                let write = self.store.save_state_in_background(state, workspace, cx);
                 cx.background_spawn(async move {
                     if let Err(err) = write.await {
                         log::error!("saving state: {err:#}");
@@ -251,7 +333,7 @@ impl Model {
                 })
                 .detach();
             }
-            Err(err) => log::error!("serializing state: {err}"),
+            Err(err) => log::error!("serializing state: {err:#}"),
         }
     }
 
@@ -262,13 +344,13 @@ impl Model {
 
     pub fn save_state_now(&mut self) {
         self.save_state_task = None;
-        match serde_json::to_vec(&self.state) {
-            Ok(bytes) => {
-                if let Err(err) = self.store.save_state(&bytes) {
+        match self.serialize() {
+            Ok((state, workspace)) => {
+                if let Err(err) = self.store.save_state(&state, &workspace) {
                     log::error!("saving state: {err:#}");
                 }
             }
-            Err(err) => log::error!("serializing state: {err}"),
+            Err(err) => log::error!("serializing state: {err:#}"),
         }
     }
 
@@ -315,8 +397,8 @@ impl Model {
     }
 
     pub fn new_window(&mut self, bounds: Option<SavedBounds>, cx: &mut App) -> WindowId {
-        let id = self.state.next_id();
-        let tab_id = self.state.next_id();
+        let id = new_id();
+        let tab_id = new_id();
         self.state.windows.push(WindowState {
             id,
             tabs: vec![TabState {
@@ -523,7 +605,7 @@ impl Model {
     }
 
     pub fn new_tab(&mut self, window_id: WindowId, cx: &mut App) -> Option<TabId> {
-        let id = self.state.next_id();
+        let id = new_id();
         let window = self.state.window_mut(window_id)?;
         let index = window
             .tab_index(window.active_tab)
@@ -574,8 +656,12 @@ impl Model {
     }
 
     fn archive_doc(&mut self, tab_id: TabId, cx: &mut App) {
-        let doc = self.docs.remove(&tab_id);
-        let text = doc.as_ref().and_then(|doc| doc.read(cx).text(cx));
+        let text = self.docs.remove(&tab_id).and_then(|doc| {
+            doc.update(cx, |doc, cx| {
+                doc.save(cx);
+                doc.text(cx)
+            })
+        });
         let is_empty = match &text {
             Some(text) => text.is_empty(),
             None => self.store.doc_is_empty(tab_id),
@@ -584,12 +670,7 @@ impl Model {
             self.store.delete_doc(tab_id);
             return;
         }
-        let result = match &text {
-            Some(text) => self.store.write_doc(tab_id, text),
-            None => Ok(()),
-        }
-        .and_then(|_| self.store.archive_doc(tab_id));
-        log_err(result, "archiving doc");
+        log_err(self.store.archive_doc(tab_id), "archiving doc");
         self.state.archived.push(ArchivedTab {
             id: tab_id,
             archived_at: store::now(),
@@ -625,6 +706,17 @@ impl Model {
         self.menus_changed(cx);
         self.save_state_now();
     }
+}
+
+/// Notes used to be stored as plain text.
+fn note_from_text(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    if bytes.starts_with(b"loro") && LoroDoc::new().import(bytes).is_ok() {
+        return Ok(None);
+    }
+    let note = LoroDoc::new();
+    note.get_text(TEXT).insert(0, std::str::from_utf8(bytes)?)?;
+    note.commit();
+    Ok(Some(note.export(ExportMode::Snapshot)?))
 }
 
 fn count_words(text: &str) -> usize {

@@ -23,6 +23,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0c
 grammars = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 language = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 log = { version = "0.4", default-features = false, features = ["std"] }
+loro = "1.19"
 multi_buffer = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 release_channel = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 security-framework-sys = "2.15"

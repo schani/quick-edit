@@ -52,9 +52,14 @@ The app icon's source is `assets/icon/AppIcon.svg`; `script/icon` regenerates
 
 ## Storage
 
-Documents and window state live in `~/Library/Application Support/QuickEdit`
-(`QUICK_EDIT_DATA_DIR` overrides it): `state.qe`, `docs/<id>.qe`, `archive/<id>.qe`.
-Only one instance can run per data directory.
+Everything lives in `~/Library/Application Support/QuickEdit` (`QUICK_EDIT_DATA_DIR`
+overrides it). Only one instance can run per data directory.
+
+- `docs/<id>.qe`, `archive/<id>.qe`: each note is a [Loro](https://loro.dev) document
+  holding its text and edit history.
+- `workspace.qe`: windows, their tabs in order, and the archive, as a Loro tree.
+- `state.qe`: what stays on this device: window positions, which windows are open,
+  active tabs, cursors and scroll positions.
 
 Each file is sealed with XChaCha20-Poly1305 under a 256-bit key that's generated on first
 launch and kept in the login keychain (generic password `app.quickedit.QuickEdit` /
