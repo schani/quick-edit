@@ -177,8 +177,7 @@ fn init(store: Store, cx: &mut App) {
     mark!("themes");
     editor::init(cx);
     mark!("editor init");
-    // Without the key (or with old data that couldn't be migrated), starting up
-    // would only show nothing and then save over it.
+    // Without the key, starting up would only show nothing and then save over it.
     if let Err(err) = Model::init(store, cx) {
         log::error!("{err:#}");
         eprintln!("quick-edit: {err:#}");

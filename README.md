@@ -60,10 +60,6 @@ Each file is sealed with XChaCha20-Poly1305 under a 256-bit key that's generated
 launch and kept in the login keychain (generic password `app.quickedit.QuickEdit` /
 `encryption-key`). Without that key the files can't be read, so losing it loses the notes.
 
-Data from versions that stored notes as plain text and secrets as keychain items is
-encrypted on first launch; the plain-text files and those keychain items are then
-deleted.
-
 ## License
 
 GPL-3.0-or-later, because Zed's `editor` crate is GPL. The bundled fonts in

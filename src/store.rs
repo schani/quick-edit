@@ -109,11 +109,10 @@ impl Store {
         self.root.join("archive").join(format!("{id}.qe"))
     }
 
-    /// Fails only if the key or a pending migration of old data is unavailable,
-    /// in which case starting up (and saving over things) would lose data.
+    /// Fails only if the key is unavailable, in which case starting up (and saving
+    /// over things) would lose data.
     pub fn load_state(&self) -> Result<State> {
         self.unlock()?;
-        legacy::migrate(self).context("migrating unencrypted data")?;
         let path = self.state_path();
         let Ok(sealed) = fs::read(&path) else {
             return Ok(fresh_state());
@@ -260,8 +259,7 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The macOS Keychain, queried directly because older versions stored items with
-/// only a class, server and account, which the convenience APIs can't match.
+/// The macOS Keychain.
 mod keychain {
     use anyhow::{Result, anyhow};
     use core_foundation::{
@@ -274,10 +272,10 @@ mod keychain {
     use security_framework_sys::{
         base::errSecItemNotFound,
         item::{
-            kSecAttrAccount, kSecAttrServer, kSecAttrService, kSecClass, kSecClassGenericPassword,
-            kSecClassInternetPassword, kSecReturnData, kSecValueData,
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecReturnData,
+            kSecValueData,
         },
-        keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete},
+        keychain_item::{SecItemAdd, SecItemCopyMatching},
     };
 
     const SERVICE: &str = "app.quickedit.QuickEdit";
@@ -306,21 +304,6 @@ mod keychain {
         }
     }
 
-    fn internet_query(server: &str) -> Vec<(CFString, CFType)> {
-        unsafe {
-            vec![
-                (
-                    CFString::wrap_under_get_rule(kSecClass),
-                    CFString::wrap_under_get_rule(kSecClassInternetPassword).into_CFType(),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecAttrServer),
-                    CFString::new(server).into_CFType(),
-                ),
-            ]
-        }
-    }
-
     /// The item's data, `None` if there is no such item.
     fn find(mut pairs: Vec<(CFString, CFType)>) -> Result<Option<Vec<u8>>> {
         pairs.push(unsafe {
@@ -337,14 +320,6 @@ mod keychain {
                 unsafe { CFData::wrap_under_create_rule(result.cast()) }.to_vec(),
             )),
             s if s == errSecItemNotFound => Ok(None),
-            s => Err(anyhow!("keychain error {s}")),
-        }
-    }
-
-    fn delete(pairs: Vec<(CFString, CFType)>) -> Result<()> {
-        match unsafe { SecItemDelete(query(&pairs).as_concrete_TypeRef()) } {
-            0 => Ok(()),
-            s if s == errSecItemNotFound => Ok(()),
             s => Err(anyhow!("keychain error {s}")),
         }
     }
@@ -373,104 +348,5 @@ mod keychain {
             ));
         }
         Ok(key)
-    }
-
-    pub fn find_internet_password(server: &str) -> Result<Option<Vec<u8>>> {
-        find(internet_query(server))
-    }
-
-    pub fn delete_internet_password(server: &str) -> Result<()> {
-        delete(internet_query(server))
-    }
-}
-
-/// One-time conversion of data from versions that stored notes as plain text files
-/// and secrets as one keychain item each.
-mod legacy {
-    use serde_json::Value;
-
-    use super::*;
-
-    /// Ids of secrets, each with whether it's archived.
-    fn secret_ids(value: &Value) -> Vec<(u64, bool)> {
-        let list = |key: &str| value[key].as_array().cloned().unwrap_or_default();
-        let live = list("windows")
-            .into_iter()
-            .filter(|w| w["kind"] == "Secrets")
-            .flat_map(|w| w["tabs"].as_array().cloned().unwrap_or_default())
-            .filter_map(|t| t["id"].as_u64())
-            .map(|id| (id, false));
-        let archived = list("archived")
-            .into_iter()
-            .filter(|t| t["kind"] == "Secrets")
-            .filter_map(|t| t["id"].as_u64())
-            .map(|id| (id, true));
-        live.chain(archived).collect()
-    }
-
-    fn server(id: u64, archived: bool) -> String {
-        if archived {
-            format!("quick-edit://archive/{id}")
-        } else {
-            format!("quick-edit://secret/{id}")
-        }
-    }
-
-    pub fn migrate(store: &Store) -> Result<()> {
-        let old_state = store.root.join("state.json");
-        let Ok(bytes) = fs::read(&old_state) else {
-            return Ok(());
-        };
-        let value: Value = serde_json::from_slice(&bytes)?;
-
-        // Encrypt everything first; only then remove the plaintext originals.
-        if !store.state_path().exists() {
-            for dir in ["docs", "archive"] {
-                for entry in fs::read_dir(store.root.join(dir))? {
-                    let path = entry?.path();
-                    let Some(id) = txt_id(&path) else { continue };
-                    let text = fs::read_to_string(&path)?;
-                    store.write_sealed_doc(dir, id, &text)?;
-                }
-            }
-            for (id, archived) in secret_ids(&value) {
-                let Some(bytes) = keychain::find_internet_password(&server(id, archived))? else {
-                    continue;
-                };
-                let dir = if archived { "archive" } else { "docs" };
-                store.write_sealed_doc(dir, id, &String::from_utf8(bytes)?)?;
-            }
-            store.save_state(&bytes)?;
-        }
-
-        for (id, archived) in secret_ids(&value) {
-            keychain::delete_internet_password(&server(id, archived))?;
-        }
-        for dir in ["docs", "archive"] {
-            for entry in fs::read_dir(store.root.join(dir))? {
-                let path = entry?.path();
-                if txt_id(&path).is_some() {
-                    fs::remove_file(&path)?;
-                }
-            }
-        }
-        fs::remove_file(&old_state)?;
-        log::info!("migrated notes to encrypted storage");
-        Ok(())
-    }
-
-    fn txt_id(path: &Path) -> Option<u64> {
-        (path.extension()? == "txt").then_some(())?;
-        path.file_stem()?.to_str()?.parse().ok()
-    }
-
-    impl Store {
-        fn write_sealed_doc(&self, dir: &str, id: u64, text: &str) -> Result<()> {
-            if text.is_empty() {
-                return Ok(());
-            }
-            let path = self.root.join(dir).join(format!("{id}.qe"));
-            write_atomic(&path, &self.seal(text.as_bytes(), &doc_aad(id))?)
-        }
     }
 }
