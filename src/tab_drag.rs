@@ -97,21 +97,25 @@ pub fn drop_spot(
     cx: &mut App,
 ) -> Option<DropSpot> {
     let windows = cx.try_global::<OpenWindows>()?.0.clone();
-    let stack = cx
-        .window_stack()
-        .unwrap_or_else(|| windows.values().copied().collect());
-    for handle in stack {
-        let Some((&id, _)) = windows.iter().find(|(_, h)| **h == handle) else {
-            continue;
-        };
-        let bounds = if id == source.0 {
-            source.1
-        } else {
-            match handle.update(cx, |_, window, _| window.bounds()) {
-                Ok(bounds) => bounds,
-                Err(_) => continue,
-            }
-        };
+    // Platforms with global window stacking (macOS, X11) can hit-test every open
+    // window. Wayland hides global window positions, so only hit-test the source
+    // window (reordering within it, or tearing off outside it).
+    let targets: Vec<(WindowId, Bounds<Pixels>)> = match cx.window_stack() {
+        Some(stack) => stack
+            .into_iter()
+            .filter_map(|handle| {
+                let (&id, _) = windows.iter().find(|(_, h)| **h == handle)?;
+                let bounds = if id == source.0 {
+                    source.1
+                } else {
+                    handle.update(cx, |_, window, _| window.bounds()).ok()?
+                };
+                Some((id, bounds))
+            })
+            .collect(),
+        None => vec![source],
+    };
+    for (id, bounds) in targets {
         if !bounds.contains(&screen) {
             continue;
         }

@@ -13,9 +13,9 @@ use std::{collections::HashMap, sync::OnceLock, time::Instant};
 
 use assets::Assets;
 use gpui::{
-    App, AppContext as _, Application, BorrowAppContext, Bounds, ClipboardItem, KeyBinding, Menu,
-    MenuItem, OsAction, PromptLevel, SharedString, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowOptions, point, px, size,
+    Action, App, AppContext as _, Application, BorrowAppContext, Bounds, ClipboardItem, KeyBinding,
+    KeyBindingContextPredicate, Menu, MenuItem, OsAction, PromptLevel, SharedString,
+    TitlebarOptions, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, point, px, size,
 };
 use settings::{KeymapFile, KeymapFileLoadResult, SettingsStore};
 
@@ -93,6 +93,8 @@ const USER_SETTINGS: &str = r##"{
     }
 }"##;
 
+const APP_ID: &str = "app.quickedit.QuickEdit";
+
 /// Editor keymap sections from Zed's defaults that make sense for a plain text editor.
 const EDITOR_CONTEXTS: &[&str] = &["Editor", "Editor && mode == full"];
 
@@ -153,6 +155,7 @@ const FONTS: [&[u8]; 6] = [
 ];
 
 fn init(store: Store, cx: &mut App) {
+    cx.set_app_identity(APP_ID, "QuickEdit");
     if let Err(err) = cx
         .text_system()
         .add_fonts(FONTS.iter().map(|font| (*font).into()).collect())
@@ -235,6 +238,12 @@ fn init(store: Store, cx: &mut App) {
         cx.update_global::<Windows, _>(|windows, _| {
             windows.0.retain(|_, handle| handle.window_id() != closed);
         });
+        #[cfg(not(target_os = "macos"))]
+        cx.defer(|cx| {
+            if cx.global::<Windows>().0.is_empty() {
+                cx.quit();
+            }
+        });
     })
     .detach();
 
@@ -293,31 +302,47 @@ fn load_keymap(cx: &mut App) {
         KeymapFileLoadResult::JsonParseFailure { error } => log::error!("keymap: {error}"),
     }
 
-    cx.bind_keys([
-        KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
-        KeyBinding::new("cmd-n", NewWindow, None),
-        KeyBinding::new("cmd-shift-w", CloseWindow, None),
-        KeyBinding::new("cmd-shift-]", NextTab, None),
-        KeyBinding::new("cmd-shift-[", PreviousTab, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new("cmd-alt-right", NextTab, None),
-        KeyBinding::new("cmd-alt-left", PreviousTab, None),
-        KeyBinding::new("cmd-1", ActivateTab(0), None),
-        KeyBinding::new("cmd-2", ActivateTab(1), None),
-        KeyBinding::new("cmd-3", ActivateTab(2), None),
-        KeyBinding::new("cmd-4", ActivateTab(3), None),
-        KeyBinding::new("cmd-5", ActivateTab(4), None),
-        KeyBinding::new("cmd-6", ActivateTab(5), None),
-        KeyBinding::new("cmd-7", ActivateTab(6), None),
-        KeyBinding::new("cmd-8", ActivateTab(7), None),
-        KeyBinding::new("cmd-9", ActivateLastTab, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("cmd-alt-h", HideOthers, None),
+    let bind = |keystrokes: &str, action: Box<dyn Action>, context: Option<&str>| {
+        let predicate =
+            context.map(|c| std::rc::Rc::new(KeyBindingContextPredicate::parse(c).unwrap()));
+        KeyBinding::load(keystrokes, action, predicate, false, None, cx).expect("valid keybinding")
+    };
+    let mut bindings = vec![
+        bind("secondary-t", Box::new(NewTab), None),
+        bind("secondary-w", Box::new(CloseTab), None),
+        bind("secondary-n", Box::new(NewWindow), None),
+        bind("secondary-shift-w", Box::new(CloseWindow), None),
+        bind("secondary-shift-]", Box::new(NextTab), None),
+        bind("secondary-shift-[", Box::new(PreviousTab), None),
+        bind("secondary-}", Box::new(NextTab), Some("Editor")),
+        bind("secondary-{", Box::new(PreviousTab), Some("Editor")),
+        bind("ctrl-tab", Box::new(NextTab), None),
+        bind("ctrl-shift-tab", Box::new(PreviousTab), None),
+        bind("secondary-1", Box::new(ActivateTab(0)), None),
+        bind("secondary-2", Box::new(ActivateTab(1)), None),
+        bind("secondary-3", Box::new(ActivateTab(2)), None),
+        bind("secondary-4", Box::new(ActivateTab(3)), None),
+        bind("secondary-5", Box::new(ActivateTab(4)), None),
+        bind("secondary-6", Box::new(ActivateTab(5)), None),
+        bind("secondary-7", Box::new(ActivateTab(6)), None),
+        bind("secondary-8", Box::new(ActivateTab(7)), None),
+        bind("secondary-9", Box::new(ActivateLastTab), None),
+        bind("secondary-q", Box::new(Quit), None),
+    ];
+    #[cfg(target_os = "macos")]
+    bindings.extend([
+        bind("cmd-alt-right", Box::new(NextTab), None),
+        bind("cmd-alt-left", Box::new(PreviousTab), None),
+        bind("cmd-m", Box::new(Minimize), None),
+        bind("cmd-h", Box::new(Hide), None),
+        bind("cmd-alt-h", Box::new(HideOthers), None),
     ]);
+    #[cfg(not(target_os = "macos"))]
+    bindings.extend([
+        bind("ctrl-pagedown", Box::new(NextTab), None),
+        bind("ctrl-pageup", Box::new(PreviousTab), None),
+    ]);
+    cx.bind_keys(bindings);
 }
 
 fn register_actions(cx: &mut App) {
@@ -462,12 +487,14 @@ fn set_menus(cx: &mut App) {
         }
         None => vec![MenuItem::action("Paste Sync Code", PasteSyncCode)],
     };
-    let mut app_menu = vec![
+    let mut app_menu = Vec::new();
+    #[cfg(target_os = "macos")]
+    app_menu.extend([
         MenuItem::action("Hide QuickEdit", Hide),
         MenuItem::action("Hide Others", HideOthers),
         MenuItem::action("Show All", ShowAll),
         MenuItem::separator(),
-    ];
+    ]);
     app_menu.extend(sync_menu);
     app_menu.extend([
         MenuItem::separator(),
@@ -565,6 +592,8 @@ fn open_window(id: WindowId, cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.), px(9.))),
         }),
+        app_id: Some(APP_ID.into()),
+        window_decorations: Some(WindowDecorations::Client),
         window_min_size: Some(size(px(240.), px(120.))),
         focus: true,
         show: true,
@@ -592,16 +621,20 @@ fn open_window(id: WindowId, cx: &mut App) {
 }
 
 fn restorable_bounds(saved: SavedBounds, cx: &App) -> Option<WindowBounds> {
-    let bounds = Bounds {
+    if saved.width < 100. || saved.height < 60. {
+        return None;
+    }
+    let saved_size = size(px(saved.width), px(saved.height));
+    let mut bounds = Bounds {
         origin: point(px(saved.x), px(saved.y)),
-        size: size(px(saved.width), px(saved.height)),
+        size: saved_size,
     };
     let visible = cx
         .displays()
         .iter()
         .any(|display| display.bounds().intersects(&bounds));
-    if !visible || saved.width < 100. || saved.height < 60. {
-        return None;
+    if !visible {
+        bounds = Bounds::centered(None, saved_size, cx);
     }
     Some(match saved.mode {
         BoundsMode::Windowed => WindowBounds::Windowed(bounds),

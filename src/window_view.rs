@@ -4,10 +4,12 @@ use std::collections::HashMap;
 
 use editor::{Editor, EditorEvent, SelectionEffects, scroll::ScrollAnchor};
 use gpui::{
-    App, ClickEvent, Context, DismissEvent, DispatchPhase, DragMoveEvent, Entity, FocusHandle,
-    Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    SharedString, Subscription, Window, WindowBounds, anchored, canvas, deferred, div, point,
-    prelude::*, px,
+    AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Corners, CursorStyle, Decorations,
+    DismissEvent, DispatchPhase, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight,
+    HitboxBehavior, Hsla, KeyDownEvent, MAX_BUTTONS_PER_SIDE, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, ResizeEdge, SharedString, Size, Subscription, Tiling, Window,
+    WindowBounds, WindowButton, WindowControlArea, anchored, canvas, deferred, div, point,
+    prelude::*, px, size, transparent_black,
 };
 use multi_buffer::MultiBufferOffset;
 use text::{Bias, Point};
@@ -30,6 +32,9 @@ pub const TITLE_BAR_HEIGHT: f32 = 30.;
 pub const TAB_BAR_HEIGHT: f32 = 26.;
 pub const NEW_TAB_BUTTON_WIDTH: f32 = 30.;
 const STATUS_BAR_HEIGHT: f32 = 24.;
+const CSD_SHADOW: Pixels = px(10.);
+const CSD_ROUNDING: Pixels = px(8.);
+const CSD_BORDER: Pixels = px(1.);
 
 pub struct EditorWindow {
     id: WindowId,
@@ -38,13 +43,17 @@ pub struct EditorWindow {
     focus_handle: FocusHandle,
     title: String,
     should_move: bool,
-    tab_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
+    popup_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EditorWindow {
     pub fn new(id: WindowId, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![
+        #[cfg(not(target_os = "macos"))]
+        let mut sync_error = Model::global(cx)
+            .sync_session()
+            .is_some_and(|s| s.error.is_some());
+        let mut subscriptions = vec![
             cx.observe_window_bounds(window, move |_, window, cx| {
                 let bounds = saved_bounds(window.window_bounds());
                 Model::update(cx, |model, cx| model.set_bounds(id, bounds, cx));
@@ -64,11 +73,20 @@ impl EditorWindow {
             }),
             cx.observe_global::<TabDrag>(|_, cx| cx.notify()),
         ];
+        #[cfg(not(target_os = "macos"))]
+        subscriptions.push(cx.observe_global::<Model>(move |_, cx| {
+            let now = Model::global(cx)
+                .sync_session()
+                .is_some_and(|s| s.error.is_some());
+            if now != sync_error {
+                sync_error = now;
+                cx.notify();
+            }
+        }));
         let handle = window.window_handle();
         cx.update_default_global::<OpenWindows, _>(|windows, _| {
             windows.0.insert(id, handle);
         });
-        let mut subscriptions = subscriptions;
         subscriptions.push(cx.on_release(move |_, cx| {
             cx.update_default_global::<OpenWindows, _>(|windows, _| {
                 if windows.0.get(&id) == Some(&handle) {
@@ -83,7 +101,7 @@ impl EditorWindow {
             focus_handle: cx.focus_handle(),
             title: String::new(),
             should_move: false,
-            tab_menu: None,
+            popup_menu: None,
             _subscriptions: subscriptions,
         };
         this.show_active_tab(window, cx);
@@ -281,6 +299,25 @@ impl EditorWindow {
         }
     }
 
+    fn deploy_popup_menu(
+        &mut self,
+        menu: Entity<ContextMenu>,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = menu.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                this.popup_menu = None;
+                this.focus_active(window, cx);
+                cx.notify();
+            });
+        self.popup_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
     fn deploy_tab_menu(
         &mut self,
         window_id: WindowId,
@@ -290,16 +327,18 @@ impl EditorWindow {
         cx: &mut Context<Self>,
     ) {
         let menu = move_menu(window_id, tab_id, window, cx);
-        let focus = menu.focus_handle(cx);
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
-        let subscription =
-            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
-                this.tab_menu = None;
-                this.focus_active(window, cx);
-                cx.notify();
-            });
-        self.tab_menu = Some((menu, position, subscription));
-        cx.notify();
+        self.deploy_popup_menu(menu, position, window, cx);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn deploy_app_menu(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = app_menu(self.focus_handle.clone(), window, cx);
+        self.deploy_popup_menu(menu, position, window, cx);
     }
 
     fn move_tab(&mut self, action: &MoveTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -335,13 +374,15 @@ impl EditorWindow {
                 }
                 self.editors.remove(&tab_id);
                 self.doc_subscriptions.remove(&tab_id);
+                // Queue opening the target before removing the source so platforms
+                // that quit when the last window closes see the replacement first.
+                let open_window = cx.global::<OpenWindowHook>().0;
+                cx.defer(move |cx| open_window(target, cx));
                 if source_gone {
                     window.remove_window();
                 } else {
                     self.show_active_tab(window, cx);
                 }
-                let open_window = cx.global::<OpenWindowHook>().0;
-                cx.defer(move |cx| open_window(target, cx));
             }
             Err(err) => log::error!("moving tab: {err:#}"),
         }
@@ -443,15 +484,72 @@ impl EditorWindow {
         title: SharedString,
         bordered: bool,
         p: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let decorations = window.window_decorations();
+        let controls = window.window_controls();
+        let client_controls = matches!(decorations, Decorations::Client { .. })
+            && !window.is_fullscreen()
+            && !window.is_simple_fullscreen();
+        let layout = client_controls.then(|| cx.button_layout()).flatten();
+        let left_buttons = layout
+            .filter(|l| l.left[0].is_some())
+            .map(|l| render_window_controls("left-window-controls", l.left, p, window));
+        let right_buttons = layout
+            .filter(|l| l.right[0].is_some())
+            .map(|l| render_window_controls("right-window-controls", l.right, p, window));
+
+        #[cfg(not(target_os = "macos"))]
+        let menu_button = {
+            let sync_error = Model::global(cx)
+                .sync_session()
+                .is_some_and(|s| s.error.is_some());
+            Some(
+                div()
+                    .id("app-menu-button")
+                    .relative()
+                    .size(px(22.))
+                    .ml(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .hover(|style| style.bg(p.separator))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        let pos = point(event.position().x, event.position().y + px(8.));
+                        this.deploy_app_menu(pos, window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::Menu)
+                            .size(IconSize::Small)
+                            .color(Color::Custom(p.text_secondary)),
+                    )
+                    .when(sync_error, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(p.accent),
+                        )
+                    }),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let menu_button: Option<gpui::Div> = None;
+
         h_flex()
             .id("title-bar")
+            .window_control_area(WindowControlArea::Drag)
             .w_full()
             .h(px(TITLE_BAR_HEIGHT))
             .flex_none()
-            .justify_center()
-            .gap(px(6.))
+            .items_center()
             .bg(p.title_bar)
             .when(bordered, |this| this.border_b_1().border_color(p.separator))
             .on_mouse_down(
@@ -471,16 +569,47 @@ impl EditorWindow {
             }))
             .on_click(|event, window, _| {
                 if event.click_count() == 2 {
+                    #[cfg(target_os = "macos")]
                     window.titlebar_double_click();
+                    #[cfg(not(target_os = "macos"))]
+                    if window.window_controls().maximize && window.is_resizable() {
+                        window.zoom_window();
+                    }
                 }
             })
+            .when(
+                matches!(decorations, Decorations::Client { .. }) && controls.window_menu,
+                |this| {
+                    this.on_mouse_down(MouseButton::Right, |event, window, _| {
+                        window.show_window_menu(event.position);
+                    })
+                },
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .children(left_buttons)
+                    .children(menu_button),
+            )
             .child(
                 div()
+                    .min_w_0()
+                    .px(px(8.))
                     .text_size(px(13.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.text_secondary)
                     .truncate()
                     .child(title),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .justify_end()
+                    .children(right_buttons),
             )
     }
 
@@ -817,7 +946,7 @@ impl Render for EditorWindow {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.render_title_bar(title, tabs.len() < 2, p, cx))
+            .child(self.render_title_bar(title, tabs.len() < 2, p, window, cx))
             .when(tabs.len() > 1, |this| {
                 this.child(self.render_tab_bar(&tabs, p, cx))
             })
@@ -858,10 +987,336 @@ impl Render for EditorWindow {
                 .absolute()
                 .size_0()
             })
-            .children(self.tab_menu.as_ref().map(|(menu, position, _)| {
+            .children(self.popup_menu.as_ref().map(|(menu, position, _)| {
                 deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
             }));
 
-        content
+        wrap_window_frame(content, p, window)
+    }
+}
+
+fn render_window_controls(
+    id: &'static str,
+    buttons: [Option<WindowButton>; MAX_BUTTONS_PER_SIDE],
+    p: Palette,
+    window: &Window,
+) -> AnyElement {
+    let supported = window.window_controls();
+    let is_maximized = window.is_maximized();
+    let elements: Vec<AnyElement> = buttons
+        .iter()
+        .filter_map(|b| *b)
+        .filter(|button| match button {
+            WindowButton::Minimize => supported.minimize,
+            WindowButton::Maximize => supported.maximize,
+            WindowButton::Close => true,
+        })
+        .map(|button| {
+            let (icon, area) = match button {
+                WindowButton::Minimize => (IconName::GenericMinimize, WindowControlArea::Min),
+                WindowButton::Maximize => (
+                    if is_maximized {
+                        IconName::GenericRestore
+                    } else {
+                        IconName::GenericMaximize
+                    },
+                    WindowControlArea::Max,
+                ),
+                WindowButton::Close => (IconName::GenericClose, WindowControlArea::Close),
+            };
+            div()
+                .id(button.id())
+                .window_control_area(area)
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .hover(|style| style.bg(p.separator))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    match button {
+                        WindowButton::Minimize => window.minimize_window(),
+                        WindowButton::Maximize => window.zoom_window(),
+                        WindowButton::Close => window.dispatch_action(Box::new(CloseWindow), cx),
+                    }
+                })
+                .child(
+                    Icon::new(icon)
+                        .size(IconSize::XSmall)
+                        .color(Color::Custom(p.text_secondary)),
+                )
+                .into_any_element()
+        })
+        .collect();
+    h_flex()
+        .id(id)
+        .when(!elements.is_empty(), |el| {
+            el.gap(px(2.))
+                .px(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(elements)
+        })
+        .into_any_element()
+}
+
+/// App menu for platforms without a native global menu bar.
+#[cfg(not(target_os = "macos"))]
+fn app_menu(focus: FocusHandle, window: &mut Window, cx: &mut App) -> Entity<ContextMenu> {
+    let model = Model::global(cx);
+    let closed_windows: Vec<(WindowId, String)> = model
+        .state
+        .windows
+        .iter()
+        .filter(|w| !w.open)
+        .map(|w| {
+            let title = w
+                .tab(w.active_tab)
+                .map(|t| t.title.as_str())
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Untitled");
+            let name = if w.tabs.len() > 1 {
+                format!("{title} (+{})", w.tabs.len() - 1)
+            } else {
+                title.to_string()
+            };
+            (w.id, name)
+        })
+        .collect();
+    let sync_status = model.sync_session().map(|session| match &session.error {
+        None => "Syncing".to_string(),
+        Some(err) => {
+            let truncated = match err.char_indices().nth(60) {
+                Some((i, _)) => format!("{}…", &err[..i]),
+                None => err.clone(),
+            };
+            format!("Can't sync: {truncated}")
+        }
+    });
+    ContextMenu::build(window, cx, move |mut menu, _, _| {
+        menu = menu
+            .context(focus.clone())
+            .entry("New Tab", Some(Box::new(NewTab)), |window, cx| {
+                window.dispatch_action(Box::new(NewTab), cx)
+            })
+            .entry("New Window", Some(Box::new(NewWindow)), |window, cx| {
+                window.dispatch_action(Box::new(NewWindow), cx)
+            });
+        if !closed_windows.is_empty() {
+            menu = menu.separator().header("Closed Windows");
+            for (id, name) in &closed_windows {
+                let id = *id;
+                menu = menu.entry(name.clone(), None, move |window, cx| {
+                    window.dispatch_action(Box::new(ShowWindow { id }), cx)
+                });
+            }
+        }
+        menu = menu.separator();
+        match &sync_status {
+            Some(status) => {
+                menu = menu
+                    .item(ui::ContextMenuEntry::new(status.clone()).disabled(true))
+                    .entry(
+                        "Copy Sync Code",
+                        Some(Box::new(CopySyncCode)),
+                        |window, cx| window.dispatch_action(Box::new(CopySyncCode), cx),
+                    );
+            }
+            None => {
+                menu = menu.entry(
+                    "Paste Sync Code",
+                    Some(Box::new(PasteSyncCode)),
+                    |window, cx| window.dispatch_action(Box::new(PasteSyncCode), cx),
+                );
+            }
+        }
+        menu.separator()
+            .entry("Quit QuickEdit", Some(Box::new(Quit)), |window, cx| {
+                window.dispatch_action(Box::new(Quit), cx)
+            })
+    })
+}
+
+/// Wraps the window contents in client-side decorations (border, shadow, resize
+/// edges) when the platform asks the app to draw them; a pass-through otherwise.
+fn wrap_window_frame(
+    content: impl IntoElement,
+    p: Palette,
+    window: &mut Window,
+) -> AnyElement {
+    let decorations = window.window_decorations();
+    let Decorations::Client { tiling } = decorations else {
+        window.set_client_inset(px(0.));
+        window.set_client_corner_radii(Corners::default());
+        return content.into_any_element();
+    };
+    let is_resizable = window.is_resizable();
+    let radius = |rounded| if rounded { CSD_ROUNDING } else { px(0.) };
+    let corner_radii = Corners {
+        top_left: radius(!tiling.top && !tiling.left),
+        top_right: radius(!tiling.top && !tiling.right),
+        bottom_left: radius(!tiling.bottom && !tiling.left),
+        bottom_right: radius(!tiling.bottom && !tiling.right),
+    };
+    let shadow_inset = if tiling.is_tiled() {
+        px(0.)
+    } else {
+        CSD_SHADOW
+    };
+    window.set_client_inset(shadow_inset);
+    window.set_client_corner_radii(corner_radii);
+
+    struct GlobalResizeEdge(ResizeEdge);
+    impl gpui::Global for GlobalResizeEdge {}
+
+    div()
+        .id("window-backdrop")
+        .bg(transparent_black())
+        .size_full()
+        .rounded_tl(corner_radii.top_left)
+        .rounded_tr(corner_radii.top_right)
+        .rounded_bl(corner_radii.bottom_left)
+        .rounded_br(corner_radii.bottom_right)
+        .when(!tiling.top, |d| d.pt(CSD_SHADOW))
+        .when(!tiling.bottom, |d| d.pb(CSD_SHADOW))
+        .when(!tiling.left, |d| d.pl(CSD_SHADOW))
+        .when(!tiling.right, |d| d.pr(CSD_SHADOW))
+        .when(is_resizable && !tiling.is_tiled(), |d| {
+            d.on_mouse_move(move |event, window, cx| {
+                let size = window.window_bounds().get_bounds().size;
+                let new_edge = resize_edge(event.position, CSD_SHADOW, size, tiling);
+                if new_edge != cx.try_global::<GlobalResizeEdge>().map(|e| e.0) {
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                let size = window.window_bounds().get_bounds().size;
+                if let Some(edge) = resize_edge(event.position, CSD_SHADOW, size, tiling) {
+                    window.start_window_resize(edge);
+                }
+            })
+        })
+        .child(
+            div()
+                .cursor(CursorStyle::Arrow)
+                .size_full()
+                .overflow_hidden()
+                .rounded_tl(corner_radii.top_left)
+                .rounded_tr(corner_radii.top_right)
+                .rounded_bl(corner_radii.bottom_left)
+                .rounded_br(corner_radii.bottom_right)
+                .border_color(p.separator)
+                .when(!tiling.top, |d| d.border_t(CSD_BORDER))
+                .when(!tiling.bottom, |d| d.border_b(CSD_BORDER))
+                .when(!tiling.left, |d| d.border_l(CSD_BORDER))
+                .when(!tiling.right, |d| d.border_r(CSD_BORDER))
+                .when(!tiling.is_tiled(), |d| {
+                    d.shadow(vec![
+                        BoxShadow::new(
+                            px(0.),
+                            px(0.),
+                            Hsla {
+                                h: 0.,
+                                s: 0.,
+                                l: 0.,
+                                a: 0.35,
+                            },
+                        )
+                        .blur_radius(CSD_SHADOW / 2.),
+                    ])
+                })
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                .child(content),
+        )
+        .when(is_resizable && !tiling.is_tiled(), |d| {
+            d.child(
+                canvas(
+                    |_, window, _| {
+                        window.insert_hitbox(
+                            Bounds::new(
+                                point(px(0.), px(0.)),
+                                window.window_bounds().get_bounds().size,
+                            ),
+                            HitboxBehavior::Normal,
+                        )
+                    },
+                    move |_, hitbox, window, cx| {
+                        let mouse = window.mouse_position();
+                        let size = window.window_bounds().get_bounds().size;
+                        let Some(edge) = resize_edge(mouse, CSD_SHADOW, size, tiling) else {
+                            return;
+                        };
+                        cx.set_global(GlobalResizeEdge(edge));
+                        window.set_cursor_style(
+                            match edge {
+                                ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+                                ResizeEdge::Left | ResizeEdge::Right => {
+                                    CursorStyle::ResizeLeftRight
+                                }
+                                ResizeEdge::TopLeft | ResizeEdge::BottomRight => {
+                                    CursorStyle::ResizeUpLeftDownRight
+                                }
+                                ResizeEdge::TopRight | ResizeEdge::BottomLeft => {
+                                    CursorStyle::ResizeUpRightDownLeft
+                                }
+                            },
+                            &hitbox,
+                        );
+                    },
+                )
+                .size_full()
+                .absolute(),
+            )
+        })
+        .into_any_element()
+}
+
+fn resize_edge(
+    pos: gpui::Point<Pixels>,
+    shadow: Pixels,
+    window_size: Size<Pixels>,
+    tiling: Tiling,
+) -> Option<ResizeEdge> {
+    let inner = Bounds::new(point(px(0.), px(0.)), window_size).inset(shadow * 1.5);
+    if inner.contains(&pos) {
+        return None;
+    }
+    let corner = size(shadow * 1.5, shadow * 1.5);
+    if !tiling.top && Bounds::new(point(px(0.), px(0.)), corner).contains(&pos) {
+        return Some(ResizeEdge::TopLeft);
+    }
+    if !tiling.top
+        && Bounds::new(point(window_size.width - corner.width, px(0.)), corner).contains(&pos)
+    {
+        return Some(ResizeEdge::TopRight);
+    }
+    if !tiling.bottom
+        && Bounds::new(point(px(0.), window_size.height - corner.height), corner).contains(&pos)
+    {
+        return Some(ResizeEdge::BottomLeft);
+    }
+    if !tiling.bottom
+        && Bounds::new(
+            point(
+                window_size.width - corner.width,
+                window_size.height - corner.height,
+            ),
+            corner,
+        )
+        .contains(&pos)
+    {
+        return Some(ResizeEdge::BottomRight);
+    }
+    if !tiling.top && pos.y < shadow {
+        Some(ResizeEdge::Top)
+    } else if !tiling.bottom && pos.y > window_size.height - shadow {
+        Some(ResizeEdge::Bottom)
+    } else if !tiling.left && pos.x < shadow {
+        Some(ResizeEdge::Left)
+    } else if !tiling.right && pos.x > window_size.width - shadow {
+        Some(ResizeEdge::Right)
+    } else {
+        None
     }
 }

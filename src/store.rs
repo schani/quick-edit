@@ -60,11 +60,7 @@ impl Store {
                 let suffix = format!(":{}", dir.to_string_lossy());
                 (PathBuf::from(dir), suffix)
             }
-            None => {
-                let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME not set"))?;
-                let root = PathBuf::from(home).join("Library/Application Support/QuickEdit");
-                (root, String::new())
-            }
+            None => (default_data_dir()?, String::new()),
         };
         let fetch = {
             let suffix = keychain_suffix.clone();
@@ -354,117 +350,193 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn default_data_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME not set"))?;
+        Ok(PathBuf::from(home).join("Library/Application Support/QuickEdit"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                return Ok(path.join("quick-edit"));
+            }
+        }
+        let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME not set"))?;
+        Ok(PathBuf::from(home).join(".local/share/quick-edit"))
+    }
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-/// The macOS Keychain.
+/// The platform secret store (macOS Keychain / Linux Secret Service).
 mod keychain {
     use anyhow::{Result, anyhow};
-    use core_foundation::{
-        base::{CFType, TCFType},
-        boolean::CFBoolean,
-        data::CFData,
-        dictionary::CFDictionary,
-        string::CFString,
-    };
-    use security_framework_sys::{
-        base::errSecItemNotFound,
-        item::{
-            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecReturnData,
-            kSecValueData,
-        },
-        keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete},
-    };
 
     const SERVICE: &str = "app.quickedit.QuickEdit";
     const KEY_ACCOUNT: &str = "encryption-key";
     const SYNC_ACCOUNT: &str = "sync-code";
 
-    fn query(pairs: &[(CFString, CFType)]) -> CFDictionary<CFString, CFType> {
-        CFDictionary::from_CFType_pairs(pairs)
-    }
-
-    fn item_query(account: &str) -> Vec<(CFString, CFType)> {
-        unsafe {
-            vec![
-                (
-                    CFString::wrap_under_get_rule(kSecClass),
-                    CFString::wrap_under_get_rule(kSecClassGenericPassword).into_CFType(),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecAttrService),
-                    CFString::new(SERVICE).into_CFType(),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecAttrAccount),
-                    CFString::new(account).into_CFType(),
-                ),
-            ]
-        }
-    }
-
-    /// The item's data, `None` if there is no such item.
-    fn find(mut pairs: Vec<(CFString, CFType)>) -> Result<Option<Vec<u8>>> {
-        pairs.push(unsafe {
-            (
-                CFString::wrap_under_get_rule(kSecReturnData),
-                CFBoolean::true_value().into_CFType(),
-            )
-        });
-        let mut result = std::ptr::null();
-        let status =
-            unsafe { SecItemCopyMatching(query(&pairs).as_concrete_TypeRef(), &mut result) };
-        match status {
-            0 => Ok(Some(
-                unsafe { CFData::wrap_under_create_rule(result.cast()) }.to_vec(),
-            )),
-            s if s == errSecItemNotFound => Ok(None),
-            s => Err(anyhow!("keychain error {s}")),
-        }
-    }
-
-    fn add(mut pairs: Vec<(CFString, CFType)>, data: &[u8]) -> Result<()> {
-        pairs.push(unsafe {
-            (
-                CFString::wrap_under_get_rule(kSecValueData),
-                CFData::from_buffer(data).into_CFType(),
-            )
-        });
-        match unsafe { SecItemAdd(query(&pairs).as_concrete_TypeRef(), std::ptr::null_mut()) } {
-            0 => Ok(()),
-            status => Err(anyhow!("storing in the keychain failed ({status})")),
-        }
-    }
-
     pub fn sync_code(suffix: &str) -> Result<Option<String>> {
-        find(item_query(&format!("{SYNC_ACCOUNT}{suffix}")))?
+        backend::find(&format!("{SYNC_ACCOUNT}{suffix}"))?
             .map(|bytes| Ok(String::from_utf8(bytes)?))
             .transpose()
     }
 
     pub fn set_sync_code(suffix: &str, code: &str) -> Result<()> {
-        let account = format!("{SYNC_ACCOUNT}{suffix}");
-        let status = unsafe { SecItemDelete(query(&item_query(&account)).as_concrete_TypeRef()) };
-        if status != 0 && status != errSecItemNotFound {
-            return Err(anyhow!("keychain error {status}"));
-        }
-        add(item_query(&account), code.as_bytes())
+        backend::store(&format!("{SYNC_ACCOUNT}{suffix}"), code.as_bytes())
     }
 
     /// The key that encrypts every note, created on first use.
     pub fn notes_key(suffix: &str) -> Result<[u8; 32]> {
         let account = format!("{KEY_ACCOUNT}{suffix}");
-        if let Some(bytes) = find(item_query(&account))? {
+        if let Some(bytes) = backend::find(&account)? {
             return bytes
                 .try_into()
                 .map_err(|_| anyhow!("the keychain item doesn't hold a 256-bit key"));
         }
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|err| anyhow!("no randomness: {err}"))?;
-        add(item_query(&account), &key)?;
+        backend::store(&account, &key)?;
         Ok(key)
+    }
+
+    #[cfg(target_os = "macos")]
+    mod backend {
+        use anyhow::{Result, anyhow};
+        use core_foundation::{
+            base::{CFType, TCFType},
+            boolean::CFBoolean,
+            data::CFData,
+            dictionary::CFDictionary,
+            string::CFString,
+        };
+        use security_framework_sys::{
+            base::errSecItemNotFound,
+            item::{
+                kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword,
+                kSecReturnData, kSecValueData,
+            },
+            keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete},
+        };
+
+        fn query(pairs: &[(CFString, CFType)]) -> CFDictionary<CFString, CFType> {
+            CFDictionary::from_CFType_pairs(pairs)
+        }
+
+        fn item_query(account: &str) -> Vec<(CFString, CFType)> {
+            unsafe {
+                vec![
+                    (
+                        CFString::wrap_under_get_rule(kSecClass),
+                        CFString::wrap_under_get_rule(kSecClassGenericPassword).into_CFType(),
+                    ),
+                    (
+                        CFString::wrap_under_get_rule(kSecAttrService),
+                        CFString::new(super::SERVICE).into_CFType(),
+                    ),
+                    (
+                        CFString::wrap_under_get_rule(kSecAttrAccount),
+                        CFString::new(account).into_CFType(),
+                    ),
+                ]
+            }
+        }
+
+        pub fn find(account: &str) -> Result<Option<Vec<u8>>> {
+            let mut pairs = item_query(account);
+            pairs.push(unsafe {
+                (
+                    CFString::wrap_under_get_rule(kSecReturnData),
+                    CFBoolean::true_value().into_CFType(),
+                )
+            });
+            let mut result = std::ptr::null();
+            let status =
+                unsafe { SecItemCopyMatching(query(&pairs).as_concrete_TypeRef(), &mut result) };
+            match status {
+                0 => Ok(Some(
+                    unsafe { CFData::wrap_under_create_rule(result.cast()) }.to_vec(),
+                )),
+                s if s == errSecItemNotFound => Ok(None),
+                s => Err(anyhow!("keychain error {s}")),
+            }
+        }
+
+        pub fn store(account: &str, data: &[u8]) -> Result<()> {
+            let status =
+                unsafe { SecItemDelete(query(&item_query(account)).as_concrete_TypeRef()) };
+            if status != 0 && status != errSecItemNotFound {
+                return Err(anyhow!("keychain error {status}"));
+            }
+            let mut pairs = item_query(account);
+            pairs.push(unsafe {
+                (
+                    CFString::wrap_under_get_rule(kSecValueData),
+                    CFData::from_buffer(data).into_CFType(),
+                )
+            });
+            match unsafe { SecItemAdd(query(&pairs).as_concrete_TypeRef(), std::ptr::null_mut()) } {
+                0 => Ok(()),
+                status => Err(anyhow!("storing in the keychain failed ({status})")),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod backend {
+        use anyhow::{Context as _, Result};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        pub fn find(account: &str) -> Result<Option<Vec<u8>>> {
+            futures::executor::block_on(async {
+                let keyring = oo7::Keyring::new()
+                    .await
+                    .context("connecting to Secret Service keyring")?;
+                keyring.unlock().await.context("unlocking keyring")?;
+                let items = keyring
+                    .search_items(&[("service", super::SERVICE), ("account", account)])
+                    .await
+                    .context("searching keyring")?;
+                let Some(item) = items.into_iter().next() else {
+                    return Ok(None);
+                };
+                item.unlock().await.context("unlocking keyring item")?;
+                let secret = item.secret().await.context("reading keyring item")?;
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(secret.as_bytes())
+                    .context("decoding keyring item")?;
+                Ok(Some(bytes))
+            })
+        }
+
+        pub fn store(account: &str, data: &[u8]) -> Result<()> {
+            // Encode as ASCII text: some Secret Service backends (e.g. KeePassXC,
+            // KWallet) treat secrets as UTF-8 strings and corrupt raw binary bytes.
+            let encoded = oo7::Secret::text(URL_SAFE_NO_PAD.encode(data));
+            futures::executor::block_on(async {
+                let keyring = oo7::Keyring::new()
+                    .await
+                    .context("connecting to Secret Service keyring")?;
+                keyring.unlock().await.context("unlocking keyring")?;
+                let label = format!("QuickEdit ({account})");
+                keyring
+                    .create_item(
+                        &label,
+                        &[("service", super::SERVICE), ("account", account)],
+                        encoded,
+                        true,
+                    )
+                    .await
+                    .context("storing item in keyring")?;
+                Ok(())
+            })
+        }
     }
 }
