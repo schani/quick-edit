@@ -1,15 +1,18 @@
 //! View layer: one native window with a tab strip and a Zed editor per tab.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use editor::{Editor, EditorEvent, SelectionEffects, scroll::ScrollAnchor};
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Corners, CursorStyle, Decorations,
-    DismissEvent, DispatchPhase, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight,
-    HitboxBehavior, Hsla, KeyDownEvent, MAX_BUTTONS_PER_SIDE, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, ResizeEdge, ScrollHandle, SharedString, Size, Subscription, Tiling,
-    Window, WindowBounds, WindowButton, WindowControlArea, anchored, canvas, deferred, div, point,
-    prelude::*, px, size, transparent_black,
+    AnyElement, App, AsyncWindowContext, Bounds, BoxShadow, ClickEvent, Context, Corners,
+    CursorStyle, Decorations, DismissEvent, DispatchPhase, DragMoveEvent, Entity, FocusHandle,
+    Focusable, FontWeight, HitboxBehavior, Hsla, KeyDownEvent, MAX_BUTTONS_PER_SIDE, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, PromptLevel, ResizeEdge, ScrollHandle, SharedString,
+    Size, Subscription, Tiling, Window, WindowBounds, WindowButton, WindowControlArea, anchored,
+    canvas, deferred, div, point, prelude::*, px, size, transparent_black,
 };
 use multi_buffer::MultiBufferOffset;
 use text::{Bias, Point};
@@ -293,6 +296,49 @@ impl EditorWindow {
         }
     }
 
+    fn save_as(&mut self, action: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = action.tab.or_else(|| self.active_tab(cx)) else {
+            return;
+        };
+        let doc = self.doc(tab_id, window, cx);
+        let Some(text) = doc.read(cx).text(cx) else {
+            return;
+        };
+        let suggested = suggested_filename(&doc.read(cx).title);
+        let directory = Model::global(cx)
+            .state
+            .last_save_dir
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(window, async move |_, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(err)) => {
+                    show_save_error("Couldn't open save dialog", &format!("{err:#}"), cx);
+                    return;
+                }
+            };
+            let write_path = path.clone();
+            let result = cx
+                .background_spawn(async move { std::fs::write(&write_path, text.as_bytes()) })
+                .await;
+            match result {
+                Ok(()) => {
+                    if let Some(dir) = path.parent().map(Path::to_path_buf) {
+                        let _ = cx.update_global::<Model, _>(|model, _, cx| {
+                            model.set_last_save_dir(dir, cx);
+                        });
+                    }
+                }
+                Err(err) => show_save_error("Couldn't save file", &err.to_string(), cx),
+            }
+        })
+        .detach();
+    }
+
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle(1, window, cx);
     }
@@ -345,7 +391,7 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let menu = move_menu(window_id, tab_id, window, cx);
+        let menu = tab_menu(window_id, tab_id, window, cx);
         self.deploy_popup_menu(menu, position, window, cx);
     }
 
@@ -861,8 +907,8 @@ impl EditorWindow {
     }
 }
 
-/// "Move to" entries for a tab's context menu.
-fn move_menu(
+/// Context menu for a tab: Save As and "Move to" entries.
+fn tab_menu(
     window_id: WindowId,
     tab_id: TabId,
     window: &mut Window,
@@ -883,6 +929,11 @@ fn move_menu(
         })
         .collect();
     ContextMenu::build(window, cx, move |mut menu, _, _| {
+        menu = menu
+            .entry("Save As…", None, move |window, cx| {
+                window.dispatch_action(Box::new(SaveAs { tab: Some(tab_id) }), cx)
+            })
+            .separator();
         let entry = |menu: ContextMenu, label: String, target: MoveTarget| {
             menu.entry(label, None, move |window, cx| {
                 window.dispatch_action(
@@ -985,6 +1036,7 @@ impl Render for EditorWindow {
             .text_color(p.text)
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::activate_tab))
@@ -1145,7 +1197,13 @@ fn app_menu(focus: FocusHandle, window: &mut Window, cx: &mut App) -> Entity<Con
             })
             .entry("New Window", Some(Box::new(NewWindow)), |window, cx| {
                 window.dispatch_action(Box::new(NewWindow), cx)
-            });
+            })
+            .separator()
+            .entry(
+                "Save As…",
+                Some(Box::new(SaveAs::default())),
+                |window, cx| window.dispatch_action(Box::new(SaveAs::default()), cx),
+            );
         if !closed_windows.is_empty() {
             menu = menu.separator().header("Closed Windows");
             for (id, name) in &closed_windows {
@@ -1387,4 +1445,63 @@ fn sync_failed(cx: &App) -> bool {
     Model::global(cx)
         .sync_session()
         .is_some_and(|s| matches!(s.status(), SyncStatus::Failed(_)))
+}
+
+/// Turns a note's title into a safe `.md` filename for the Save As dialog.
+fn suggested_filename(title: &str) -> String {
+    let stem: String = title
+        .trim_end_matches('…')
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '\0' => '-',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let stem = stem.trim().trim_matches('.').trim();
+    if stem.is_empty() {
+        return "Untitled.md".into();
+    }
+    if stem
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+    {
+        stem.to_string()
+    } else {
+        format!("{stem}.md")
+    }
+}
+
+fn show_save_error(message: &str, detail: &str, cx: &mut AsyncWindowContext) {
+    if cx
+        .update(|window, cx| {
+            let _ = window.prompt(PromptLevel::Critical, message, Some(detail), &["OK"], cx);
+        })
+        .is_err()
+    {
+        log::error!("{message}: {detail}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suggested_filename;
+
+    #[test]
+    fn suggested_filename_sanitizes_titles() {
+        assert_eq!(suggested_filename(""), "Untitled.md");
+        assert_eq!(suggested_filename("   "), "Untitled.md");
+        assert_eq!(suggested_filename("..."), "Untitled.md");
+        assert_eq!(suggested_filename("…"), "Untitled.md");
+        assert_eq!(suggested_filename("Meeting notes"), "Meeting notes.md");
+        assert_eq!(suggested_filename("Meeting notes…"), "Meeting notes.md");
+        assert_eq!(
+            suggested_filename("2026/12/04: Standup"),
+            "2026-12-04- Standup.md"
+        );
+        assert_eq!(suggested_filename("README.md"), "README.md");
+        assert_eq!(suggested_filename("README.MD"), "README.MD");
+        assert_eq!(suggested_filename(".hidden"), "hidden.md");
+        assert_eq!(suggested_filename("v1.0 release"), "v1.0 release.md");
+    }
 }

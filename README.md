@@ -15,6 +15,7 @@ Iosevka Etoile for the UI, JetBrains Mono for text, ultramarine as the accent.
   isn't accessible from the UI yet.
 - **Closing a window** keeps it; reopen it from the **Window** menu (or the title-bar
   menu on Linux). Windows with nothing in them are discarded.
+- **Save As…** exports a copy of the current tab to a file without linking the tab to it.
 - **Dragging a tab** reorders it, moves it into the window it's dropped on (macOS and
   X11; on Wayland use the tab's right-click menu to move between windows), or, dropped
   outside every window, gives it a window of its own. `Esc` cancels the drag.
@@ -28,6 +29,7 @@ Iosevka Etoile for the UI, JetBrains Mono for text, ultramarine as the accent.
 | --- | --- | --- |
 | New tab / close tab | `⌘T` / `⌘W` | `Ctrl+T` / `Ctrl+W` |
 | New window / close window | `⌘N` / `⌘⇧W` | `Ctrl+N` / `Ctrl+Shift+W` |
+| Save as (export a copy) | `⌘⇧S` | `Ctrl+Shift+S` |
 | Next / previous tab | `⌘⇧]` / `⌘⇧[`, `⌃⇥` / `⌃⇧⇥` | `Ctrl+Shift+]` / `Ctrl+Shift+[`, `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+PgDn` / `Ctrl+PgUp` |
 | Go to tab 1–8 / last tab | `⌘1`–`⌘8` / `⌘9` | `Ctrl+1`–`Ctrl+8` / `Ctrl+9` |
 | Quit | `⌘Q` | `Ctrl+Q` |

@@ -7,6 +7,7 @@ pub use sync::SyncStatus;
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
     time::Duration,
 };
@@ -538,6 +539,13 @@ impl Model {
             && window.bounds != Some(bounds)
         {
             window.bounds = Some(bounds);
+            self.mark_dirty(cx);
+        }
+    }
+
+    pub fn set_last_save_dir(&mut self, dir: PathBuf, cx: &mut App) {
+        if self.state.last_save_dir.as_ref() != Some(&dir) {
+            self.state.last_save_dir = Some(dir);
             self.mark_dirty(cx);
         }
     }

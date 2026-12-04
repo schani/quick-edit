@@ -317,6 +317,7 @@ fn load_keymap(cx: &mut App) {
     let mut bindings = vec![
         bind("secondary-t", Box::new(NewTab), None),
         bind("secondary-w", Box::new(CloseTab), None),
+        bind("secondary-shift-s", Box::new(SaveAs::default()), None),
         bind("secondary-n", Box::new(NewWindow), None),
         bind("secondary-shift-w", Box::new(CloseWindow), None),
         bind("secondary-shift-]", Box::new(NextTab), None),
@@ -524,6 +525,8 @@ fn set_menus(cx: &mut App) {
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("New Window", NewWindow),
+            MenuItem::separator(),
+            MenuItem::action("Save As…", SaveAs::default()),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Close Window", CloseWindow),

@@ -38,6 +38,13 @@ pub struct MoveTab {
     pub target: MoveTarget,
 }
 
+/// Saves a copy of a tab (the active one if `tab` is `None`) to a file.
+#[derive(Clone, PartialEq, Default, Action)]
+#[action(namespace = quick_edit, no_json)]
+pub struct SaveAs {
+    pub tab: Option<u64>,
+}
+
 #[derive(Clone, PartialEq, Default, Action)]
 #[action(namespace = quick_edit, no_json)]
 pub struct ShowWindow {

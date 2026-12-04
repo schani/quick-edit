@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 pub type WindowId = u64;
@@ -16,6 +18,8 @@ pub struct State {
     pub activation_counter: u64,
     pub windows: Vec<WindowState>,
     pub archived: Vec<ArchivedTab>,
+    #[serde(default)]
+    pub last_save_dir: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

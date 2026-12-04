@@ -80,6 +80,7 @@ impl Workspace {
         let mut windows: HashMap<_, _> = local.windows.into_iter().map(|w| (w.id, w)).collect();
         let mut state = State {
             activation_counter: local.activation_counter,
+            last_save_dir: local.last_save_dir,
             ..State::default()
         };
         for root in tree.roots() {
