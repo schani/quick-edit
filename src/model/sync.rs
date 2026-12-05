@@ -328,6 +328,7 @@ impl Model {
                 if wiped {
                     session.state.epoch = epoch;
                     session.state.uploaded = 0;
+                    session.state.seen.clear();
                     session.known.clear();
                     session.sent.clear();
                     for entry in &mut session.in_flight {
@@ -348,8 +349,11 @@ impl Model {
                                 .retain(|d, s| seen.get(d).is_some_and(|&n| *s <= n));
                         }
                     }
-                    if wiped && let Err(err) = self.queue_all_docs(cx) {
-                        log::error!("sync: queuing docs after bucket reset: {err:#}");
+                    if wiped {
+                        if let Err(err) = self.queue_all_docs(cx) {
+                            log::error!("sync: queuing docs after bucket reset: {err:#}");
+                        }
+                        self.sync_status_changed();
                     }
                     self.save_sync_state();
                     return;
@@ -362,8 +366,11 @@ impl Model {
                         session.state.seen = seen;
                     }
                 }
-                if wiped && let Err(err) = self.queue_all_docs(cx) {
-                    log::error!("sync: queuing docs after bucket reset: {err:#}");
+                if wiped {
+                    if let Err(err) = self.queue_all_docs(cx) {
+                        log::error!("sync: queuing docs after bucket reset: {err:#}");
+                    }
+                    self.sync_status_changed();
                 }
                 self.save_sync_state();
             }
@@ -550,6 +557,12 @@ impl Model {
 
     /// Sends everything there is, so the bucket can drop the batches it includes.
     fn send_snapshot(&mut self, cx: &mut App) {
+        if let Some(session) = &self.sync
+            && session.remote_apply_failed
+        {
+            session.sync.send(Command::CancelSnapshot);
+            return;
+        }
         let batch = (|| -> Result<Batch> {
             let mut ids: HashSet<u64> = self.store.doc_ids()?.into_iter().collect();
             ids.extend(self.docs.keys().copied());

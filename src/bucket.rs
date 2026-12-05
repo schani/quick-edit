@@ -946,7 +946,7 @@ impl Remote {
         let sealed = seal_with(&self.cipher, bytes, key.as_bytes())?;
         let response = request.send(&sealed[..])?;
         match response.status().as_u16() {
-            200 => Ok(Some(etag(&response)?)),
+            200 | 201 => Ok(Some(etag(&response)?)),
             412 => Ok(None),
             409 if !matches!(cond, Cond::None) => Ok(None),
             // AWS S3 returns 404 NoSuchKey when PutObject with If-Match targets a missing key.
@@ -999,7 +999,7 @@ fn transient(err: &anyhow::Error) -> bool {
         e.is::<ureq::Error>()
             || e.is::<Transient>()
             || e.downcast_ref::<HttpStatus>()
-                .is_some_and(|s| s.0 >= 500 || s.0 == 408 || s.0 == 429)
+                .is_some_and(|s| s.0 >= 500 || s.0 == 408 || s.0 == 409 || s.0 == 429)
     })
 }
 

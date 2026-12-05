@@ -88,6 +88,7 @@ struct BucketState {
     etag_seq: u64,
     faults: VecDeque<ServerFault>,
     if_match_missing_status: u16,
+    put_success_status: u16,
 }
 
 impl Default for BucketState {
@@ -97,6 +98,7 @@ impl Default for BucketState {
             etag_seq: 0,
             faults: VecDeque::new(),
             if_match_missing_status: 412,
+            put_success_status: 200,
         }
     }
 }
@@ -185,6 +187,10 @@ impl S3Bucket {
 
     pub fn set_if_match_missing_status(&self, status: u16) {
         self.state.lock().unwrap().if_match_missing_status = status;
+    }
+
+    pub fn set_put_success_status(&self, status: u16) {
+        self.state.lock().unwrap().put_success_status = status;
     }
 
     pub fn objects(&self) -> BTreeMap<String, StoredObject> {
@@ -526,6 +532,7 @@ async fn handle_s3_conn(
                 } else {
                     guard.etag_seq += 1;
                     let etag = format!("\"v{}\"", guard.etag_seq);
+                    let status = guard.put_success_status;
                     guard.objects.insert(
                         key.clone(),
                         StoredObject {
@@ -533,18 +540,18 @@ async fn handle_s3_conn(
                             etag: etag.clone(),
                         },
                     );
-                    Ok(etag)
+                    Ok((status, etag))
                 }
             };
             match outcome {
                 Err(status) => write_response(&mut stream, status, None, &[]).await,
-                Ok(etag) => {
+                Ok((status, etag)) => {
                     if matches!(fault, Some(ServerFault::DropAfterCommit { .. })) {
                         // Server committed the PUT, now reset TCP before the client sees 200 OK!
                         let _ = stream.set_reset_linger();
                         return Ok(());
                     }
-                    write_response(&mut stream, 200, Some(&etag), &[]).await
+                    write_response(&mut stream, status, Some(&etag), &[]).await
                 }
             }
         }
@@ -564,6 +571,7 @@ async fn write_response(
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         304 => "Not Modified",
         404 => "Not Found",

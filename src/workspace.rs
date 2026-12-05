@@ -108,6 +108,7 @@ impl Workspace {
                     .children(root)
                     .unwrap_or_default()
                     .into_iter()
+                    .filter(|&node| meta_str(&tree, node, KIND).as_deref() == Some(TAB))
                     .filter_map(|node| meta_i64(&tree, node, ID))
                     .map(|id| id as u64)
                     .filter(|&tab_id| seen_live_tabs.insert(tab_id))
@@ -141,7 +142,7 @@ impl Workspace {
                         last_activated: 0,
                     },
                 });
-            } else {
+            } else if meta_str(&tree, root, KIND).as_deref() == Some(TAB) {
                 let ts = meta_i64(&tree, root, ARCHIVED_AT).unwrap_or(0) as u64;
                 archived
                     .entry(id)

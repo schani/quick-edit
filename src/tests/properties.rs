@@ -2043,6 +2043,133 @@ fn saved_bounds_rejects_non_finite_and_tiny() {
     }
 }
 
+#[hegel::test(test_cases = 40)]
+fn state_normalize_sanitizes_non_finite_scroll_and_invalid_bounds_for_json_roundtrip(tc: TestCase) {
+    use crate::state::{BoundsMode, SavedBounds, State, TabState, WindowState};
+
+    let bad_f64 = |choice: u8| match choice {
+        0 => f64::NAN,
+        1 => f64::INFINITY,
+        2 => f64::NEG_INFINITY,
+        _ => 42.5,
+    };
+    let bad_bounds = |choice: u8| match choice {
+        0 => Some(SavedBounds {
+            mode: BoundsMode::Windowed,
+            x: f32::NAN,
+            y: 10.0,
+            width: 500.0,
+            height: 400.0,
+        }),
+        1 => Some(SavedBounds {
+            mode: BoundsMode::Windowed,
+            x: 10.0,
+            y: 10.0,
+            width: 10.0,
+            height: 10.0,
+        }),
+        2 => Some(SavedBounds {
+            mode: BoundsMode::Windowed,
+            x: 50.0,
+            y: 60.0,
+            width: 760.0,
+            height: 560.0,
+        }),
+        _ => None,
+    };
+
+    let num_windows = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let mut windows = Vec::with_capacity(num_windows);
+    for w in 0..num_windows {
+        let num_tabs = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+        let mut tabs = Vec::with_capacity(num_tabs);
+        for t in 0..num_tabs {
+            let sx = bad_f64(tc.draw(gs::integers::<u8>().min_value(0).max_value(3)));
+            let sy = bad_f64(tc.draw(gs::integers::<u8>().min_value(0).max_value(3)));
+            tabs.push(TabState {
+                id: ((w + 1) * 10 + t + 1) as u64,
+                scroll_offset: (sx, sy),
+                ..Default::default()
+            });
+        }
+        windows.push(WindowState {
+            id: (w + 1) as u64,
+            tabs,
+            active_tab: 0,
+            open: tc.draw(gs::booleans()),
+            bounds: bad_bounds(tc.draw(gs::integers::<u8>().min_value(0).max_value(3))),
+            last_activated: w as u64,
+        });
+    }
+
+    let mut state = State {
+        windows,
+        ..Default::default()
+    };
+    state.normalize();
+
+    for w in &state.windows {
+        assert!(w.bounds.is_none_or(|b| b.is_valid()));
+        for t in &w.tabs {
+            assert!(t.scroll_offset.0.is_finite());
+            assert!(t.scroll_offset.1.is_finite());
+        }
+    }
+
+    // Must roundtrip cleanly through serde_json (never emitting JSON `null` for f64/f32).
+    let json = serde_json::to_vec(&state).expect("serialize normalized state");
+    let decoded: State = serde_json::from_slice(&json).expect("deserialize normalized state");
+    assert_eq!(decoded.windows.len(), state.windows.len());
+}
+
+#[test]
+fn workspace_project_ignores_malformed_kind_nodes() {
+    use crate::state::{State, TabState, WindowState};
+
+    let mut ws = Workspace::load(None).unwrap();
+    let initial = State {
+        windows: vec![WindowState {
+            id: 1,
+            tabs: vec![TabState {
+                id: 10,
+                ..Default::default()
+            }],
+            active_tab: 10,
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        }],
+        ..Default::default()
+    };
+    ws.update(&initial).unwrap();
+
+    // Inject malformed nodes directly into the underlying LoroTree:
+    // 1. A root node with missing `kind` and id 999 (must NOT appear in `archived`)
+    // 2. A nested `window` node under window 1 (must NOT appear as a tab of window 1)
+    let tree = ws.doc().get_tree("tabs");
+    let win_root = tree.roots()[0];
+    let bogus_root = tree.create(None).unwrap();
+    tree.get_meta(bogus_root).unwrap().insert("id", 999i64).unwrap();
+    let nested_win = tree.create(Some(win_root)).unwrap();
+    tree.get_meta(nested_win).unwrap().insert("kind", "window").unwrap();
+    tree.get_meta(nested_win).unwrap().insert("id", 888i64).unwrap();
+    ws.doc().commit();
+
+    let projected = ws.project(State::default());
+    assert_eq!(projected.windows.len(), 1);
+    assert_eq!(
+        projected.windows[0].tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![10],
+        "nested non-tab node must not appear as a live tab"
+    );
+    assert!(
+        projected.archived.is_empty(),
+        "root node without kind=\"tab\" must not appear in archived: {:?}",
+        projected.archived.iter().map(|a| a.id).collect::<Vec<_>>()
+    );
+}
+
+
 
 
 

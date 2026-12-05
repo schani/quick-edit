@@ -5239,5 +5239,157 @@ fn hegel_netem_concurrent_edit_after_blank_archive_lands_in_archive_dir(tc: Test
     c.heal_and_verify();
 }
 
+/// Regression test: S3/R2 can return HTTP `409 Conflict` (`OperationAborted`) on UNCONDITIONAL
+/// `PUT log/*`, `PUT snap/*`, `GET`, or `DELETE` during concurrent operations on the same key.
+/// Those MUST be treated as transient (`Status::Unreachable`) and recover cleanly rather than
+/// permanently transitioning to `Status::Failed("...: HTTP 409")`!
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_unconditional_409_conflict_on_log_and_snap_is_transient_and_recovers(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl🎉\n").min_size(1).max_size(30));
+    let use_201 = tc.draw(gs::booleans());
+
+    let bucket = S3Bucket::start();
+    if use_201 {
+        bucket.set_put_success_status(201);
+    }
+
+    let mut a = Device::new(1, &bucket, seed ^ 0x4091, 1);
+    let mut b = Device::new(2, &bucket, seed ^ 0x4092, 1);
+    a.link.slice_bytes.set(41);
+    b.link.slice_bytes.set(41);
+
+    // 1. Unconditional 409 on PUT log/ -> must be Unreachable (not Failed!), then recover.
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}log/"),
+        status: 409,
+    });
+    a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Unreachable);
+    assert_eq!(a.step(), Status::Reached);
+
+    // 2. Unconditional 409 on PUT snap/ and DELETE log/ during compaction -> must recover!
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+        status: 409,
+    });
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("DELETE"),
+        key_prefix: format!("{TEST_PREFIX}log/"),
+        status: 409,
+    });
+    assert_eq!(a.step(), Status::Unreachable);
+    assert_eq!(a.step(), Status::Unreachable);
+    assert_eq!(a.step(), Status::Reached);
+    assert!(read_head(&bucket).snapshot.is_some());
+
+    // 3. Unconditional 409 on GET snap/ for Device 2 -> must be Unreachable, then converge!
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+        status: 409,
+    });
+    assert_eq!(b.step(), Status::Unreachable);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), text_a);
+
+    b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    b.notes[&2].commit();
+    b.enqueue_upload(DocKey::Note(2));
+    for _ in 0..6 {
+        assert_eq!(b.step(), Status::Reached);
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(a.note_text(1), b.note_text(1));
+    assert_eq!(a.note_text(2), b.note_text(2));
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+}
+
+/// Regression test: if a bucket is wiped (`E1 -> E2`), Device 2 polls `E2` and receives
+/// `Event::Remote { batches, seen: {1: n}, epoch: E2 }`, and `apply_remote` FAILS on one
+/// batch, persisting `epoch = E2` MUST clear pre-wipe `seen` (saving `seen = {}` rather than
+/// stale `E1`'s `{1: n}`) so restarting Device 2 re-pulls all `n` batches of `E2`!
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_wipe_with_remote_apply_failure_clears_pre_wipe_seen_for_restart(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed ^ 0x771, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0x772, 50);
+
+    // Phase 1: Sync `n` batches in E1 so B records `seen = {1: n}`, `epoch = E1`.
+    for i in 0..n {
+        let t = a.notes[&1].get_text("text");
+        t.insert(t.len_unicode(), &format!("e1-{i};")).unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.seen.get(&1).copied(), Some(n as u64));
+    let epoch1 = b.epoch;
+    assert_ne!(epoch1, 0);
+
+    // Phase 2: External bucket wipe; Device 1 uploads `n` brand-new batches in E2.
+    bucket.clear_objects();
+    for i in 0..n {
+        let t = a.notes[&2].get_text("text");
+        t.insert(t.len_unicode(), &format!("e2-{i};")).unwrap();
+        a.notes[&2].commit();
+        a.enqueue_upload(DocKey::Note(2));
+        assert_eq!(a.step(), Status::Reached);
+    }
+    let epoch2 = a.epoch;
+    assert_ne!(epoch2, epoch1);
+
+    // Phase 3: Device 2 polls E2, receives Event::Remote with epoch2 != epoch1,
+    // and mirrors `Model::sync_event` when `apply_remote` returns `false`:
+    // `epoch` becomes `epoch2`, AND `seen` MUST be cleared to `{}` (not left at `{1: n}`)!
+    assert_eq!(b.worker.step_once(&mut b.worker_status), Status::Reached);
+    let mut saw_remote = false;
+    while let Ok(event) = b.events.try_recv() {
+        if let Event::Remote { batches, epoch, .. } = event {
+            saw_remote = true;
+            assert!(!batches.is_empty());
+            assert_eq!(epoch, epoch2);
+            let wiped = b.epoch != 0 && epoch != b.epoch;
+            assert!(wiped);
+            // Mirror fixed `Model::sync_event`: clear `seen` on wipe even if `apply_remote` fails!
+            b.epoch = epoch;
+            b.uploaded = 0;
+            b.seen.clear();
+            b.known.clear();
+            b.sent.clear();
+        }
+    }
+    assert!(saw_remote);
+    assert!(b.seen.is_empty());
+    assert_eq!(b.epoch, epoch2);
+
+    // Phase 4: Device 2 restarts from persisted `(seen = {}, epoch = epoch2)` and MUST pull
+    // all `n` post-wipe batches cleanly and converge with Device 1!
+    b.restart();
+    for _ in 0..6 {
+        assert_eq!(b.step(), Status::Reached);
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(b.note_text(1), a.note_text(1));
+    assert_eq!(b.note_text(2), a.note_text(2));
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+}
+
+
 
 

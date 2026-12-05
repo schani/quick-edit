@@ -282,9 +282,14 @@ impl Doc {
 
     fn persist(&mut self, emit_saved: bool, cx: &mut Context<Self>) {
         self.pending_save = None;
+        if let Ok(true) = self.mirror_edits(cx) {
+            self.dirty = true;
+        }
         if self.dirty {
+            let Some(text) = self.text(cx) else {
+                return;
+            };
             self.dirty = false;
-            let text = self.text(cx).unwrap_or_default();
             let note_text = self.note.get_text(TEXT);
             if note_text.to_string() != text {
                 log::error!("doc {} drifted from its buffer; resyncing", self.id);
@@ -489,9 +494,9 @@ impl Model {
 
     fn save_state_in_background(&mut self, cx: &mut App) {
         self.save_state_task = None;
-        self.sync_changed(DocKey::Workspace, cx);
         match self.serialize() {
             Ok((state, workspace)) => {
+                self.sync_changed(DocKey::Workspace, cx);
                 let write = self.store.save_state_in_background(state, workspace, cx);
                 cx.background_spawn(async move {
                     if let Err(err) = write.await {
@@ -511,9 +516,9 @@ impl Model {
 
     pub fn save_state_now(&mut self, cx: &mut App) {
         self.save_state_task = None;
-        self.sync_changed(DocKey::Workspace, cx);
         match self.serialize() {
             Ok((state, workspace)) => {
+                self.sync_changed(DocKey::Workspace, cx);
                 if let Err(err) = self.store.save_state(&state, &workspace) {
                     log::error!("saving state: {err:#}");
                 }
@@ -657,7 +662,18 @@ impl Model {
         {
             tab.selection = selection;
             tab.scroll_row = scroll_row;
-            tab.scroll_offset = scroll_offset;
+            tab.scroll_offset = (
+                if scroll_offset.0.is_finite() {
+                    scroll_offset.0
+                } else {
+                    0.0
+                },
+                if scroll_offset.1.is_finite() {
+                    scroll_offset.1
+                } else {
+                    0.0
+                },
+            );
             self.mark_dirty(cx);
         }
     }

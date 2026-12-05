@@ -126,6 +126,17 @@ impl State {
         }
 
         for window in &mut windows {
+            if window.bounds.is_some_and(|b| !b.is_valid()) {
+                window.bounds = None;
+            }
+            for tab in &mut window.tabs {
+                if !tab.scroll_offset.0.is_finite() {
+                    tab.scroll_offset.0 = 0.0;
+                }
+                if !tab.scroll_offset.1.is_finite() {
+                    tab.scroll_offset.1 = 0.0;
+                }
+            }
             if window.tabs.is_empty() {
                 let id = fresh_tab_id(&seen_tabs);
                 seen_tabs.insert(id);
