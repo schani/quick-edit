@@ -501,13 +501,15 @@ impl Worker {
     }
 
     fn upload(&mut self, batch: Vec<u8>) -> Result<(u64, bool)> {
-        let (head, _) = self.head()?;
-        // Only this device advances its entry, so even a stale head has it right.
-        let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
-        self.remote
-            .put(&log_key(self.device, n), &batch, Cond::None)?;
+        let mut uploaded_n = None;
         loop {
             let (mut head, etag) = self.head()?;
+            let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
+            if uploaded_n != Some(n) {
+                self.remote
+                    .put(&log_key(self.device, n), &batch, Cond::None)?;
+                uploaded_n = Some(n);
+            }
             head.logs.insert(self.device, n);
             let backlog: u64 = head
                 .logs
@@ -606,11 +608,12 @@ impl Worker {
 
     /// Fetches other devices' batches that haven't been seen yet.
     fn poll(&mut self) -> Result<()> {
+        let mut last_missing_etag: Option<String> = None;
         for _ in 0..8 {
             let cached = self.head.as_ref().map(|(_, etag)| etag.clone());
-            let head: Head = match self.remote.get("head", cached.as_deref())? {
+            let (head, etag): (Head, String) = match self.remote.get("head", cached.as_deref())? {
                 Got::NotModified => match &self.head {
-                    Some((head, _)) => head.clone(),
+                    Some((head, etag)) => (head.clone(), etag.clone()),
                     None => return Ok(()),
                 },
                 Got::Missing => {
@@ -619,8 +622,8 @@ impl Worker {
                 }
                 Got::Found(bytes, etag) => {
                     let head: Head = serde_json::from_slice(&bytes)?;
-                    self.head = Some((head.clone(), etag));
-                    head
+                    self.head = Some((head.clone(), etag.clone()));
+                    (head, etag)
                 }
             };
             let mut seen = self.seen.clone();
@@ -628,7 +631,7 @@ impl Worker {
             let behind = |seen: &Seen, device: &u64, n: &u64| {
                 *device != self.device && seen.get(device).copied().unwrap_or(0) < *n
             };
-            let mut compacted = false;
+            let mut missing_key: Option<String> = None;
             if let Some(snapshot) = &head.snapshot
                 && snapshot.covers.iter().any(|(d, n)| behind(&seen, d, n))
             {
@@ -636,22 +639,25 @@ impl Worker {
                     Got::Found(bytes, _) => {
                         batches.push(Batch::decode(&bytes)?);
                         for (&device, &n) in &snapshot.covers {
-                            let entry = seen.entry(device).or_default();
-                            *entry = (*entry).max(n);
+                            if device != self.device {
+                                let entry = seen.entry(device).or_default();
+                                *entry = (*entry).max(n);
+                            }
                         }
                     }
                     // Replaced meanwhile; discard this partial cut and re-read head.
                     _ => {
                         self.head = None;
-                        compacted = true;
+                        missing_key = Some(snapshot.key.clone());
                     }
                 }
             }
-            if !compacted {
+            if missing_key.is_none() {
                 'devices: for (&device, &n) in &head.logs {
                     while behind(&seen, &device, &n) {
                         let k = seen.get(&device).copied().unwrap_or(0) + 1;
-                        match self.remote.get(&log_key(device, k), None)? {
+                        let key = log_key(device, k);
+                        match self.remote.get(&key, None)? {
                             Got::Found(bytes, _) => {
                                 batches.push(Batch::decode(&bytes)?);
                                 seen.insert(device, k);
@@ -661,14 +667,18 @@ impl Worker {
                             // incomplete cut, and re-read the new head.
                             _ => {
                                 self.head = None;
-                                compacted = true;
+                                missing_key = Some(key);
                                 break 'devices;
                             }
                         }
                     }
                 }
             }
-            if compacted {
+            if let Some(key) = missing_key {
+                if last_missing_etag.as_deref() == Some(etag.as_str()) {
+                    bail!("missing {key} referenced by head");
+                }
+                last_missing_etag = Some(etag);
                 continue;
             }
             if !batches.is_empty() {
@@ -677,7 +687,7 @@ impl Worker {
             }
             return Ok(());
         }
-        Ok(())
+        Err(Transient("bucket kept changing while polling".into()).into())
     }
 }
 
@@ -798,10 +808,23 @@ impl std::fmt::Display for HttpStatus {
 
 impl std::error::Error for HttpStatus {}
 
+/// A failure that may pass by itself (e.g. concurrent compaction storm).
+#[derive(Debug)]
+struct Transient(String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
+
 /// Whether `err` may pass by itself: the bucket didn't answer, or failed on its side.
 fn transient(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
         e.is::<ureq::Error>()
+            || e.is::<Transient>()
             || e.downcast_ref::<HttpStatus>()
                 .is_some_and(|s| s.0 >= 500 || s.0 == 408 || s.0 == 429)
     })

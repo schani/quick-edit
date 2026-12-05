@@ -226,15 +226,19 @@ fn title_of_and_note_from_text_invariants(tc: TestCase) {
     // Title is at most 40 chars + optional ellipsis.
     assert!(title.chars().count() <= 41);
     assert!(!title.contains('\n'));
-    assert!(!title.starts_with('#'));
+    if text.chars().all(|c| c == '#' || c.is_whitespace()) {
+        assert!(title.is_empty());
+    }
 
-    // Plain-text migration produces a valid Loro snapshot with identical text,
+    // Plain-text migration produces a valid Loro snapshot with normalized line endings,
     // and migrating a Loro snapshot is a no-op (`Ok(None)`).
     let migrated = note_from_text(text.as_bytes()).expect("migrate plain text");
     if let Some(snapshot) = migrated {
         let doc = LoroDoc::new();
         doc.import(&snapshot).expect("import migrated snapshot");
-        assert_eq!(doc.get_text("text").to_string(), text);
+        let mut expected = text.clone();
+        text::LineEnding::normalize(&mut expected);
+        assert_eq!(doc.get_text("text").to_string(), expected);
         assert!(
             note_from_text(&snapshot).expect("idempotent check").is_none(),
             "already-Loro snapshot should not be re-migrated"

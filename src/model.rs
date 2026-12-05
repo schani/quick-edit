@@ -212,7 +212,7 @@ impl Doc {
             return Err(anyhow!("not loaded: {err}"));
         }
         let had_local_edits = self.mirror_edits(cx)?;
-        let notify_sync = self.dirty || had_local_edits;
+        let mut notify_sync = self.dirty || had_local_edits;
         let before = self.note.state_frontiers();
         let status = self.note.import_batch(updates)?;
         let text = self.note.get_text(TEXT);
@@ -227,16 +227,26 @@ impl Doc {
                     _ => Vec::new(),
                 })
                 .collect::<Vec<_>>();
+            let raw = text.to_string();
+            let mut expected = raw.clone();
+            if expected.contains('\r') {
+                text::LineEnding::normalize(&mut expected);
+            }
             buffer.update(cx, |buffer, cx| {
                 if !edits.is_empty() {
                     buffer.edit(edits, None, cx);
                 }
-                let new = text.to_string();
-                if buffer.text() != new {
+                if buffer.text() != expected {
                     log::error!("doc {}: remote edits didn't line up; replacing", self.id);
-                    buffer.set_text(new, cx);
+                    buffer.set_text(expected.clone(), cx);
                 }
             });
+            if expected != raw {
+                // Normalize CR/CRLF from legacy peers so `self.note` stays aligned with `buffer`.
+                let _ = text.update(&expected, Default::default());
+                self.note.commit();
+                notify_sync = true;
+            }
             // Those edits are already in the note.
             if let Some(edits) = &self.edits {
                 edits.consume();

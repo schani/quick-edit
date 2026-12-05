@@ -3416,6 +3416,332 @@ fn hegel_netem_key_rotation_same_prefix_resyncs_cleanly(tc: TestCase) {
     assert_eq!(actual_keys, expected_keys);
 }
 
+/// Regression test: if `head` points to a genuinely missing `log/<d>/<k>` or `snap/<id>` object
+/// (e.g. deleted by an S3 lifecycle policy) while `head`'s ETag does not change, `Worker::poll`
+/// MUST report `Status::Failed("missing ...")` instead of silently returning `Status::Reached`
+/// ("Up to Date").
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_missing_referenced_object_fails_instead_of_up_to_date(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let delete_snapshot = tc.draw(gs::booleans());
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed, if delete_snapshot { 2 } else { 50 });
+    let mut dev_b = Device::new(2, &bucket, seed.wrapping_add(1), 50);
+
+    let count = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+    for i in 0..count {
+        let doc = dev_a.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let len = text.len_unicode();
+        text.insert(len, &format!("msg-{i}\n")).unwrap();
+        doc.commit();
+        dev_a.enqueue_upload(DocKey::Note(1));
+        for _ in 0..4 {
+            let _ = dev_a.step();
+        }
+    }
+
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let head_obj = bucket.objects().get(&format!("{TEST_PREFIX}head")).unwrap().clone();
+    let head: Head = serde_json::from_slice(&open_with(&cipher, &head_obj.body, b"head").unwrap()).unwrap();
+
+    if delete_snapshot {
+        let snap = head.snapshot.expect("expected snapshot to exist");
+        bucket.remove_raw(&format!("{TEST_PREFIX}{}", snap.key));
+    } else {
+        let k = tc.draw(gs::integers::<u64>().min_value(1).max_value(count as u64));
+        bucket.remove_raw(&format!("{TEST_PREFIX}{}", log_key(1, k)));
+    }
+
+    let st = dev_b.step();
+    match st {
+        Status::Failed(msg) => {
+            assert!(
+                msg.contains("missing"),
+                "expected missing object error message, got: {msg}"
+            );
+        }
+        other => panic!(
+            "polling a bucket with a missing referenced object must yield Status::Failed, got {other:?}"
+        ),
+    }
+    assert!(dev_b.seen.is_empty(), "seen must not advance on missing object");
+    assert!(dev_b.note_text(1).is_empty());
+}
+
+/// Regression test: if 8+ consecutive compactions advance `head` mid-poll so every retry sees a
+/// new ETag and a replaced snapshot, `Worker::poll` MUST return `Status::Unreachable` (transient,
+/// retries quickly) rather than falsely claiming `Status::Reached` ("Up to Date"), and MUST
+/// converge cleanly on the next poll once the storm subsides.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_compaction_storm_exhaustion_reports_unreachable_not_reached(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let payload = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    let doc = LoroDoc::new();
+    doc.get_text("text").insert(0, &payload).unwrap();
+    doc.commit();
+    let batch = Batch(vec![(DocKey::Note(1), doc.export(ExportMode::Snapshot).unwrap())]);
+    let batch_bytes = batch.encode();
+
+    let write_snap_head = |bucket: &S3Bucket, seq: u64| {
+        let snap_key = format!("snap/{seq:016x}");
+        let sealed_snap = crate::store::seal_with(&cipher, &batch_bytes, snap_key.as_bytes()).unwrap();
+        bucket.put_raw(format!("{TEST_PREFIX}{snap_key}"), sealed_snap);
+        let mut covers = Seen::new();
+        covers.insert(1, seq);
+        let head = Head {
+            logs: covers.clone(),
+            snapshot: Some(crate::bucket::Snapshot {
+                key: snap_key.clone(),
+                covers,
+            }),
+        };
+        let sealed_head =
+            crate::store::seal_with(&cipher, &serde_json::to_vec(&head).unwrap(), b"head").unwrap();
+        bucket.put_raw(format!("{TEST_PREFIX}head"), sealed_head);
+        snap_key
+    };
+
+    // Start at snapshot gen 1.
+    let mut current_snap = write_snap_head(&bucket, 1);
+
+    // Queue 8 `BeforeGet` hooks so every `GET snap/<gen>` sees its snapshot replaced by `<gen+1>`
+    // right before serving, exhausting `Worker::poll`'s 8-iteration retry loop.
+    for next_gen in 2..=9u64 {
+        let prev = current_snap.clone();
+        let next_key = format!("snap/{next_gen:016x}");
+        let bucket_bg = bucket.clone();
+        let batch_bg = batch_bytes.clone();
+        let prev_full = format!("{TEST_PREFIX}{prev}");
+        let next_full = format!("{TEST_PREFIX}{next_key}");
+        let next_rel = next_key.clone();
+        bucket.inject_fault(ServerFault::BeforeGet {
+            key_prefix: prev_full.clone(),
+            hook: Arc::new(move || {
+                let c = XChaCha20Poly1305::new(&TEST_KEY.into());
+                let sealed_snap =
+                    crate::store::seal_with(&c, &batch_bg, next_rel.as_bytes()).unwrap();
+                bucket_bg.put_raw(next_full.clone(), sealed_snap);
+                let mut covers = Seen::new();
+                covers.insert(1, next_gen);
+                let head = Head {
+                    logs: covers.clone(),
+                    snapshot: Some(crate::bucket::Snapshot {
+                        key: next_rel.clone(),
+                        covers,
+                    }),
+                };
+                let sealed_head =
+                    crate::store::seal_with(&c, &serde_json::to_vec(&head).unwrap(), b"head")
+                        .unwrap();
+                bucket_bg.put_raw(format!("{TEST_PREFIX}head"), sealed_head);
+                bucket_bg.remove_raw(&prev_full);
+            }),
+        });
+        current_snap = next_key;
+    }
+
+    let mut dev_b = Device::new(2, &bucket, seed, 50);
+    let st = dev_b.step();
+    assert_eq!(
+        st,
+        Status::Unreachable,
+        "compaction storm exhausting retries must report Unreachable, not Reached/Failed"
+    );
+    assert!(dev_b.note_text(1).is_empty());
+
+    // Storm is over; next poll must immediately succeed and deliver the snapshot!
+    let st2 = dev_b.step();
+    assert_eq!(st2, Status::Reached);
+    assert_eq!(dev_b.note_text(1), payload);
+}
+
+/// Regression test: if the bucket is wiped externally while Device A holds a cached `head`
+/// (`logs[1] == N`), Device A's next upload must detect the `412`, re-read `Head::default()`,
+/// and write `log/1/1` (NOT `log/1/(N+1)` with missing `1..=N`!) so Device B can sync cleanly.
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_external_bucket_wipe_while_cached_head_no_log_gap(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed, 50);
+    let mut dev_b = Device::new(2, &bucket, seed.wrapping_add(1), 50);
+
+    let initial_batches = tc.draw(gs::integers::<usize>().min_value(2).max_value(5));
+    for i in 0..initial_batches {
+        let doc = dev_a.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let len = text.len_unicode();
+        text.insert(len, &format!("old-{i}\n")).unwrap();
+        doc.commit();
+        dev_a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev_a.step(), Status::Reached);
+    }
+
+    // Externally wipe the entire bucket while `dev_a.worker` still caches `head` with `logs[1] == initial_batches`!
+    bucket.clear_objects();
+
+    // Without polling first, Device A makes a new edit on Note 2 and uploads immediately.
+    let fresh_text = tc.draw(gs::text().alphabet("abcde🚀\n").min_size(1).max_size(30));
+    {
+        let doc = dev_a.notes.get(&2).unwrap();
+        doc.get_text("text").insert(0, &fresh_text).unwrap();
+        doc.commit();
+    }
+    dev_a.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_a.step(), Status::Reached);
+
+    // Check S3 `head`: `logs[1]` MUST be 1 (and `log/1/1` must exist), NOT `initial_batches + 1`!
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let objs = bucket.objects();
+    let head_bytes = open_with(&cipher, &objs[&format!("{TEST_PREFIX}head")].body, b"head").unwrap();
+    let head: Head = serde_json::from_slice(&head_bytes).unwrap();
+    assert_eq!(
+        head.logs.get(&1).copied(),
+        Some(1),
+        "external wipe with cached head must reset upload sequence to 1, got {:?}",
+        head.logs
+    );
+    assert!(
+        objs.contains_key(&format!("{TEST_PREFIX}{}", log_key(1, 1))),
+        "log/1/1 must exist after external wipe"
+    );
+
+    // Device B (fresh peer) must sync cleanly without hitting a 404 gap!
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(2), fresh_text);
+}
+
+/// 5-device real-OS-thread (`bucket::Sync`) concurrent chaos test with aggressive compaction
+/// (`snapshot_after = 3`) and `tokio-netem` slicing, latency, throttling, terminations, and
+/// transient partitions. Verifies:
+/// 1. All 5 devices converge to exact oracle equality across all 3 notes.
+/// 2. No device's `seen` map ever contains its own `device` ID (even after pulling snapshots).
+/// 3. Zero leaked objects remain in the bucket once all threads settle.
+#[hegel::test(test_cases = 5)]
+fn hegel_netem_five_device_concurrent_compaction_race_and_snapshot_seen_invariant(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bucket = S3Bucket::start();
+    let oracle: BTreeMap<u64, LoroDoc> = NOTE_IDS.iter().map(|&id| (id, LoroDoc::new())).collect();
+
+    let devices: Vec<LiveDevice> = (1..=5u64)
+        .map(|id| LiveDevice::new(id, &bucket, seed.wrapping_add(id * 31)))
+        .collect();
+
+    let rounds = tc.draw(gs::integers::<usize>().min_value(8).max_value(16));
+    for r in 0..rounds {
+        let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+        let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(2))];
+        let chunk = tc.draw(
+            gs::text()
+                .alphabet("abcé日本語🚀\n ")
+                .min_size(1)
+                .max_size(14),
+        );
+        {
+            let mut st = devices[di].state.lock().unwrap();
+            devices[di].drain_locked(&mut st);
+            let doc = st.notes.get(&note_id).unwrap();
+            let text = doc.get_text("text");
+            let len = text.len_unicode();
+            let pos = if len == 0 {
+                0
+            } else {
+                tc.draw(gs::integers::<usize>().min_value(0).max_value(len))
+            };
+            text.insert(pos, &format!("[{r}:{chunk}]")).unwrap();
+            doc.commit();
+            let upd = doc.export(ExportMode::all_updates()).unwrap();
+            oracle[&note_id].import(&upd).unwrap();
+
+            let key = DocKey::Note(note_id);
+            let from = st.sent.get(&key).cloned().unwrap_or_default();
+            let to = doc.oplog_vv();
+            if !from.includes_vv(&to) {
+                let bytes = doc.export(ExportMode::updates(&from)).unwrap();
+                st.sent.entry(key).or_default().merge(&to);
+                st.in_flight.push_back(vec![(key, to)]);
+                devices[di]
+                    .sync
+                    .send(Command::Upload(Batch(vec![(key, bytes)])));
+            }
+        }
+
+        // Churn netem conditions across devices.
+        let target = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(5)) {
+            0 => devices[target].link.set_partitioned(true),
+            1 => devices[target].link.set_partitioned(false),
+            2 => devices[target].link.slice_bytes.set(96),
+            3 => {
+                let _ = devices[target].link.terminate_prob.set(0.15);
+            }
+            4 => devices[target].link.delay.set(Duration::from_millis(2)),
+            _ => devices[target].link.heal(),
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    // Heal all 5 links and wait for full convergence across all 5 live sync threads.
+    bucket.clear_faults();
+    for d in &devices {
+        d.link.heal();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        for d in &devices {
+            d.drain();
+        }
+        let all_converged = devices.iter().all(|d| {
+            let st = d.state.lock().unwrap();
+            // Invariant: `seen` must NEVER contain the device's own ID!
+            assert!(
+                !st.seen.contains_key(&d.id),
+                "device {}'s seen map was polluted with its own device id: {:?}",
+                d.id,
+                st.seen
+            );
+            st.in_flight.is_empty()
+                && NOTE_IDS.iter().all(|id| {
+                    st.notes[id].get_text("text").to_string()
+                        == oracle[id].get_text("text").to_string()
+                })
+        });
+        if all_converged {
+            let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+            let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+            if actual == expected {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            for d in &devices {
+                let st = d.state.lock().unwrap();
+                for id in NOTE_IDS {
+                    assert_eq!(
+                        st.notes[&id].get_text("text").to_string(),
+                        oracle[&id].get_text("text").to_string(),
+                        "5-device live sync note {id} diverged on device {}",
+                        d.id
+                    );
+                }
+            }
+            let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+            let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+            assert_eq!(
+                actual, expected,
+                "leaked objects remain after 5-device concurrent compaction chaos"
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+
 
 
 

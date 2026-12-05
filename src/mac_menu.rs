@@ -19,7 +19,10 @@ pub fn retitle_app_menu_item_before(next: &str, title: &str) {
     let Some(next) = menu.itemWithTitle(&NSString::from_str(next)) else {
         return;
     };
-    if let Some(item) = menu.itemAtIndex(menu.indexOfItem(&next) - 1) {
+    let index = menu.indexOfItem(&next);
+    if index > 0
+        && let Some(item) = menu.itemAtIndex(index - 1)
+    {
         item.setTitle(&NSString::from_str(title));
     }
 }

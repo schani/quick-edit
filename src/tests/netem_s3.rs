@@ -177,6 +177,10 @@ impl S3Bucket {
         guard.objects.insert(key, StoredObject { body, etag });
     }
 
+    pub fn remove_raw(&self, key: &str) {
+        self.state.lock().unwrap().objects.remove(key);
+    }
+
     pub fn clear_objects(&self) {
         self.state.lock().unwrap().objects.clear();
     }
