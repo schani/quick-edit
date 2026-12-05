@@ -50,10 +50,10 @@ impl Workspace {
             else {
                 continue;
             };
-            let is_window = match meta_str(&tree, node.id, KIND).as_deref() {
-                Some(WINDOW) => true,
-                Some(TAB) => false,
-                _ => continue,
+            let is_window = match node_kind(&tree, node.id) {
+                Some(NodeKind::Window) => true,
+                Some(NodeKind::Tab) => false,
+                None => continue,
             };
             // Deterministic canonical choice across peers when duplicate TreeIDs exist
             // for the same logical ID (e.g. after a `workspace.qe` corruption rebuild).
@@ -118,54 +118,58 @@ impl Workspace {
             else {
                 continue;
             };
-            if meta_str(&tree, root, KIND).as_deref() == Some(WINDOW) {
-                let mut root_tabs: Vec<TabState> = tree
-                    .children(root)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|&node| meta_str(&tree, node, KIND).as_deref() == Some(TAB))
-                    .filter_map(|node| meta_i64(&tree, node, ID))
-                    .map(|id| id as u64)
-                    .filter(|&tab_id| tab_id != 0 && seen_live_tabs.insert(tab_id))
-                    .map(|tab_id| {
-                        tabs.remove(&tab_id).unwrap_or(TabState {
-                            id: tab_id,
-                            ..TabState::default()
+            match node_kind(&tree, root) {
+                Some(NodeKind::Window) => {
+                    let mut root_tabs: Vec<TabState> = tree
+                        .children(root)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|&node| node_kind(&tree, node) == Some(NodeKind::Tab))
+                        .filter_map(|node| meta_i64(&tree, node, ID))
+                        .map(|id| id as u64)
+                        .filter(|&tab_id| tab_id != 0 && seen_live_tabs.insert(tab_id))
+                        .map(|tab_id| {
+                            tabs.remove(&tab_id).unwrap_or(TabState {
+                                id: tab_id,
+                                ..TabState::default()
+                            })
                         })
-                    })
-                    .collect();
-                if let Some(&idx) = window_indices.get(&id) {
-                    state.windows[idx].tabs.append(&mut root_tabs);
-                    continue;
-                }
-                if root_tabs.is_empty() {
-                    continue;
-                }
-                let idx = state.windows.len();
-                window_indices.insert(id, idx);
-                state.windows.push(match windows.remove(&id) {
-                    Some(window) => WindowState {
-                        tabs: root_tabs,
-                        ..window
-                    },
-                    None => WindowState {
-                        id,
-                        tabs: root_tabs,
-                        active_tab: 0,
-                        open: false,
-                        bounds: None,
-                        last_activated: 0,
-                    },
-                });
-            } else if meta_str(&tree, root, KIND).as_deref() == Some(TAB) {
-                let ts = meta_i64(&tree, root, ARCHIVED_AT).unwrap_or(0) as u64;
-                archived
-                    .entry(id)
-                    .and_modify(|existing| *existing = (*existing).max(ts))
-                    .or_insert_with(|| {
-                        archived_order.push(id);
-                        ts
+                        .collect();
+                    if let Some(&idx) = window_indices.get(&id) {
+                        state.windows[idx].tabs.append(&mut root_tabs);
+                        continue;
+                    }
+                    if root_tabs.is_empty() {
+                        continue;
+                    }
+                    let idx = state.windows.len();
+                    window_indices.insert(id, idx);
+                    state.windows.push(match windows.remove(&id) {
+                        Some(window) => WindowState {
+                            tabs: root_tabs,
+                            ..window
+                        },
+                        None => WindowState {
+                            id,
+                            tabs: root_tabs,
+                            active_tab: 0,
+                            open: false,
+                            bounds: None,
+                            last_activated: 0,
+                        },
                     });
+                }
+                Some(NodeKind::Tab) => {
+                    let ts = meta_i64(&tree, root, ARCHIVED_AT).unwrap_or(0) as u64;
+                    archived
+                        .entry(id)
+                        .and_modify(|existing| *existing = (*existing).max(ts))
+                        .or_insert_with(|| {
+                            archived_order.push(id);
+                            ts
+                        });
+                }
+                None => {}
             }
         }
         for id in archived_order {
@@ -234,14 +238,18 @@ impl Workspace {
         // Delete removed and non-canonical duplicate nodes before aligning child order so
         // deleting/archiving a tab doesn't shift subsequent siblings and emit spurious
         // `mov_to` ops. Tabs before windows, so no node is deleted with its parent first.
-        let mut gone: Vec<TreeID> = tree
-            .get_nodes(false)
-            .into_iter()
-            .map(|n| n.id)
-            .filter(|id| !kept.contains(id))
-            .collect();
-        gone.sort_by_key(|&node| meta_str(&tree, node, KIND).as_deref() == Some(WINDOW));
-        for node in gone {
+        let mut gone_non_windows = Vec::new();
+        let mut gone_windows = Vec::new();
+        for node in tree.get_nodes(false) {
+            if !kept.contains(&node.id) {
+                if node_kind(&tree, node.id) == Some(NodeKind::Window) {
+                    gone_windows.push(node.id);
+                } else {
+                    gone_non_windows.push(node.id);
+                }
+            }
+        }
+        for node in gone_non_windows.into_iter().chain(gone_windows) {
             if tree.is_node_deleted(&node).unwrap_or(true) {
                 continue;
             }
@@ -249,10 +257,16 @@ impl Workspace {
         }
         self.nodes.retain(|_, node| kept.contains(node));
         for (parent, wanted) in windows {
-            if tree.children(parent).unwrap_or_default() != wanted {
+            let mut current = tree.children(parent).unwrap_or_default();
+            if current != wanted {
                 for (index, &node) in wanted.iter().enumerate() {
-                    if tree.children(parent).unwrap_or_default().get(index) != Some(&node) {
+                    if current.get(index) != Some(&node) {
                         tree.mov_to(node, parent, index)?;
+                        if let Some(old_pos) = current.iter().position(|&n| n == node) {
+                            current.remove(old_pos);
+                        }
+                        let pos = index.min(current.len());
+                        current.insert(pos, node);
                     }
                 }
             }
@@ -286,6 +300,12 @@ impl Workspace {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Window,
+    Tab,
+}
+
 fn meta_value(tree: &LoroTree, node: TreeID, key: &str) -> Option<LoroValue> {
     match tree.get_meta(node).ok()?.get(key)? {
         ValueOrContainer::Value(value) => Some(value),
@@ -300,9 +320,10 @@ fn meta_i64(tree: &LoroTree, node: TreeID, key: &str) -> Option<i64> {
     }
 }
 
-fn meta_str(tree: &LoroTree, node: TreeID, key: &str) -> Option<String> {
-    match meta_value(tree, node, key)? {
-        LoroValue::String(value) => Some(value.to_string()),
+fn node_kind(tree: &LoroTree, node: TreeID) -> Option<NodeKind> {
+    match meta_value(tree, node, KIND)? {
+        LoroValue::String(value) if value.as_str() == WINDOW => Some(NodeKind::Window),
+        LoroValue::String(value) if value.as_str() == TAB => Some(NodeKind::Tab),
         _ => None,
     }
 }

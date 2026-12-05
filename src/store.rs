@@ -289,8 +289,16 @@ impl Store {
 
     pub fn write_doc(&self, id: TabId, bytes: &[u8]) -> Result<()> {
         let sealed = self.seal(bytes, &doc_aad(id))?;
-        let _guard = self.doc_moves.write().unwrap();
-        write_atomic(&self.existing_doc_path(id), &sealed)
+        let tmp = write_temp_synced(&self.root.join(format!("doc-{id}.qe")), &sealed)?;
+        let result = {
+            let _guard = self.doc_moves.write().unwrap();
+            fs::rename(&tmp, self.existing_doc_path(id))
+        };
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
     }
 
     /// Every stored document, live and archived (deduplicated if both exist).
@@ -473,21 +481,30 @@ fn set_aside(path: &Path) {
     let _ = fs::rename(path, target);
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_temp_synced(base: &Path, bytes: &[u8]) -> Result<PathBuf> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let write = (|| -> Result<()> {
+    let tmp = base.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let result = (|| -> Result<()> {
         let mut file = File::create(&tmp).with_context(|| format!("creating {tmp:?}"))?;
         file.write_all(bytes)?;
         file.sync_data()?;
-        fs::rename(&tmp, path)?;
         Ok(())
     })();
-    if write.is_err() {
+    if let Err(err) = result {
         let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    write
+    Ok(tmp)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = write_temp_synced(path, bytes)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn default_data_dir() -> Result<PathBuf> {

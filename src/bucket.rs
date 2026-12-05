@@ -100,8 +100,11 @@ impl SyncCode {
                 "sync endpoint must not include a query, fragment, backslash, whitespace, or control characters"
             );
         }
-        let uri: ureq::http::Uri = self.endpoint.parse().context("sync endpoint")?;
-        if uri.authority().is_none_or(|a| a.as_str().contains('@')) {
+        let authority = self
+            .endpoint
+            .split_once("://")
+            .map(|(_, rest)| rest.split('/').next().unwrap_or(rest));
+        if authority.is_none_or(|a| a.is_empty() || a.contains('@')) {
             bail!("sync endpoint must be an http(s) URL without credentials");
         }
         let endpoint = self.endpoint.parse().context("sync endpoint")?;
@@ -360,10 +363,6 @@ impl Sync {
     }
 }
 
-fn is_zero(n: &u64) -> bool {
-    *n == 0
-}
-
 fn fresh_epoch(previous: u64) -> Result<u64> {
     loop {
         let epoch = getrandom::u64()?;
@@ -375,7 +374,7 @@ fn fresh_epoch(previous: u64) -> Result<u64> {
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub(crate) struct Head {
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub(crate) epoch: u64,
     pub(crate) logs: Seen,
     pub(crate) snapshot: Option<Snapshot>,
@@ -384,6 +383,9 @@ pub(crate) struct Head {
 impl Head {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let head: Self = serde_json::from_slice(bytes)?;
+        if head.epoch == 0 {
+            bail!("invalid head epoch");
+        }
         if let Some(snapshot) = &head.snapshot
             && !is_valid_snapshot_key(&snapshot.key)
         {
@@ -428,8 +430,7 @@ pub(crate) fn log_key(device: u64, n: u64) -> String {
 struct PendingSnapshot {
     /// Object key chosen for this snapshot, reused across retries.
     key: String,
-    /// Bucket epoch in which `key` was uploaded (`None` if not yet uploaded, or
-    /// uploaded under legacy `epoch == 0` where we re-upload on retry).
+    /// Bucket epoch in which `key` was uploaded (`None` if not yet uploaded).
     uploaded_epoch: Option<u64>,
     /// Whether an earlier `replace_head` returned an ambiguous error (may have committed).
     attempted: bool,
@@ -454,8 +455,8 @@ enum PendingDelete {
     /// A log covered by a committed snapshot; only safe while `head` stays in `epoch`
     /// and its snapshot still covers `seq`.
     CoveredLog { device: u64, seq: u64, epoch: u64 },
-    /// An uncommitted upload log; only safe while `head` stays in `epoch` and
-    /// `seq > head.device_seq(device)`.
+    /// An uncommitted upload log; only safe while `head` stays in `epoch` (or `epoch == 0`
+    /// when orphaned against an empty bucket) and `seq > head.device_seq(device)`.
     OrphanLog { device: u64, seq: u64, epoch: u64 },
     /// A superseded or uncommitted random snapshot key; never safe if active in `head`.
     Snapshot(String),
@@ -475,7 +476,7 @@ impl PendingDelete {
         match self {
             Self::CoveredLog { device, seq, epoch } => {
                 head_exists
-                    && (head.epoch == 0 || head.epoch == *epoch)
+                    && head.epoch == *epoch
                     && head
                         .snapshot
                         .as_ref()
@@ -485,8 +486,7 @@ impl PendingDelete {
                         >= *seq
             }
             Self::OrphanLog { device, seq, epoch } => {
-                (*epoch == 0 || head.epoch == 0 || head.epoch == *epoch)
-                    && *seq > head.device_seq(*device)
+                (*epoch == 0 || head.epoch == *epoch) && *seq > head.device_seq(*device)
             }
             Self::Snapshot(key) => {
                 head.snapshot.as_ref().map(|s| s.key.as_str()) != Some(key.as_str())
@@ -553,18 +553,8 @@ impl Worker {
         })
     }
 
-    fn has_synced_state(&self) -> bool {
-        self.epoch != 0 || self.uploaded != 0 || !self.seen.is_empty()
-    }
-
-    /// True if `head` belongs to a different bucket epoch than the one we synced with.
-    /// `head.epoch` is only assigned when creating a fresh `head` in an empty bucket,
-    /// so transitioning from a synced legacy `epoch == 0` bucket to a non-zero `head.epoch`
-    /// proves the bucket was wiped and recreated.
     fn epoch_changed(&self, head: &Head) -> bool {
-        head.epoch != 0
-            && ((self.epoch != 0 && head.epoch != self.epoch)
-                || (self.epoch == 0 && self.has_synced_state()))
+        self.epoch != 0 && head.epoch != self.epoch
     }
 
     fn rolled_back_against(&self, head: &Head) -> bool {
@@ -725,14 +715,17 @@ impl Worker {
         Ok(())
     }
 
-    fn queue_log_deletes(&mut self, device: u64, after: u64, up_to: u64, epoch: u64) {
-        if after < up_to {
-            for k in (after + 1)..=up_to {
-                self.to_delete.push_back(PendingDelete::CoveredLog {
-                    device,
-                    seq: k,
-                    epoch,
-                });
+    fn queue_covered_deletes(&mut self, from: &Seen, to: &Seen, epoch: u64) {
+        for (&device, &up_to) in to {
+            let after = from.get(&device).copied().unwrap_or(0);
+            if after < up_to {
+                for seq in (after + 1)..=up_to {
+                    self.to_delete.push_back(PendingDelete::CoveredLog {
+                        device,
+                        seq,
+                        epoch,
+                    });
+                }
             }
         }
     }
@@ -791,7 +784,7 @@ impl Worker {
         let mut uploaded_in_head: Option<(u64, u64)> = None;
         for _ in 0..16 {
             let (mut head, etag) = self.head()?;
-            let wiped = (etag.is_none() && self.has_synced_state())
+            let wiped = (etag.is_none() && self.epoch != 0)
                 || self.epoch_changed(&head)
                 || self.rolled_back_against(&head);
             if wiped {
@@ -809,19 +802,18 @@ impl Worker {
                 return Ok(UploadOutcome::Dropped);
             }
             let prev_head_epoch = head.epoch;
-            if etag.is_none() && head.epoch == 0 {
-                head.epoch = fresh_epoch(self.epoch)?;
+            if etag.is_none() {
+                let avoid = uploaded_in_head.map_or(self.epoch, |(e, _)| e);
+                head.epoch = fresh_epoch(avoid)?;
             }
             let n = head
                 .device_seq(self.device)
                 .checked_add(1)
                 .ok_or_else(|| anyhow!("device batch sequence overflow"))?;
-            // Re-PUT if the bucket was wiped (`etag.is_none()`), moved to a different epoch,
-            // is a legacy `epoch == 0` bucket, or our sequence number changed; otherwise a
-            // wipe between `PUT log/<dev>/1` and `PUT head` would leave a dangling `head`.
-            let need_put =
-                etag.is_none() || head.epoch == 0 || uploaded_in_head != Some((head.epoch, n));
-            if need_put {
+            // Re-PUT if the epoch or sequence number changed; an empty-bucket retry picks
+            // a new random epoch so a wipe between `PUT log/<dev>/1` and `PUT head` always
+            // re-uploads `log/<dev>/1`.
+            if uploaded_in_head != Some((head.epoch, n)) {
                 if let Some(prev) = self.pending_upload_n
                     && prev > n
                 {
@@ -862,18 +854,20 @@ impl Worker {
     }
 
     fn snapshot(&mut self, batch: Vec<u8>, covers: Seen, covers_epoch: u64) -> Result<()> {
+        let covers: Seen = covers
+            .into_iter()
+            .filter(|&(_, n)| n > 0)
+            .collect();
         for _ in 0..16 {
             let (mut head, etag) = self.refresh_head()?;
-            let wrong_epoch =
-                (covers_epoch != 0 && head.epoch != 0 && covers_epoch != head.epoch)
-                    || self.epoch_changed(&head);
+            let wrong_epoch = etag.is_none()
+                || (covers_epoch != 0 && head.epoch != covers_epoch)
+                || self.epoch_changed(&head);
             let rolled_back = self.rolled_back_against(&head)
                 || covers
                     .iter()
                     .any(|(&device, &n)| n > head.device_seq(device));
             if wrong_epoch || rolled_back {
-                // Bucket was wiped or rolled back; never publish a pre-wipe snapshot or
-                // delete post-wipe logs under this head.
                 if let Some(pending) = self.pending_snapshot.take() {
                     self.to_delete.push_back(PendingDelete::Snapshot(pending.key));
                 }
@@ -888,8 +882,6 @@ impl Worker {
             if let Some(prev) = &prev_replaced
                 && old.as_ref().map(|s| s.key.as_str()) != Some(prev.key.as_str())
             {
-                // A previous ambiguous `replace_head` succeeded (or someone else moved past
-                // `prev`); ensure the superseded snapshot is deleted.
                 self.to_delete
                     .push_back(PendingDelete::Snapshot(prev.key.clone()));
             }
@@ -898,19 +890,11 @@ impl Worker {
                 && cur.key == pending.key
             {
                 // Our previous attempt already committed `head` before its response was lost.
-                // Queue only the logs newly covered since the snapshot we replaced.
                 let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
-                for (&device, &n) in &cur.covers {
-                    let prev = prev_covers.get(&device).copied().unwrap_or(0);
-                    self.queue_log_deletes(device, prev, n, head_epoch);
-                }
+                self.queue_covered_deletes(&prev_covers, &cur.covers, head_epoch);
                 return Ok(());
             }
             let old_covers = old.as_ref().map(|s| s.covers.clone()).unwrap_or_default();
-            let covers: Seen = covers
-                .iter()
-                .filter_map(|(&device, &n)| (n > 0).then_some((device, n)))
-                .collect();
             let superseded = covers.is_empty()
                 || old_covers
                     .iter()
@@ -920,21 +904,18 @@ impl Worker {
                         .iter()
                         .all(|(device, n)| old_covers.get(device).copied().unwrap_or(0) >= *n));
             if superseded {
-                // Someone else's newer or equivalent snapshot got there first (or the
-                // bucket has nothing covered by this snapshot).
                 if let Some(pending) = self.pending_snapshot.take() {
                     self.to_delete.push_back(PendingDelete::Snapshot(pending.key));
                     if pending.attempted {
                         // Our earlier ambiguous `replace_head` may have committed before being
-                        // superseded; the superseding snapshot only deleted logs above our
-                        // `covers`, so ensure logs between `prev` and `min(covers, old_covers)`
+                        // superseded; ensure logs between `prev` and `min(covers, old_covers)`
                         // are cleaned up.
                         let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
-                        for (&device, &n) in &covers {
-                            let prev = prev_covers.get(&device).copied().unwrap_or(0);
-                            let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
-                            self.queue_log_deletes(device, prev, up_to, head_epoch);
-                        }
+                        let overlap: Seen = covers
+                            .iter()
+                            .map(|(&d, &n)| (d, n.min(old_covers.get(&d).copied().unwrap_or(0))))
+                            .collect();
+                        self.queue_covered_deletes(&prev_covers, &overlap, head_epoch);
                     }
                 }
                 return Ok(());
@@ -952,9 +933,9 @@ impl Worker {
                 }),
             };
             let key = pending.key.clone();
-            if head.epoch == 0 || pending.uploaded_epoch != Some(head.epoch) {
+            if pending.uploaded_epoch != Some(head.epoch) {
                 self.remote.put(&key, &batch, Cond::None)?;
-                pending.uploaded_epoch = (head.epoch != 0).then_some(head.epoch);
+                pending.uploaded_epoch = Some(head.epoch);
             }
             head.snapshot = Some(Snapshot {
                 key,
@@ -970,10 +951,7 @@ impl Worker {
                 continue;
             }
             self.pending_snapshot = None;
-            for (&device, &n) in &covers {
-                let prev = old_covers.get(&device).copied().unwrap_or(0);
-                self.queue_log_deletes(device, prev, n, head_epoch);
-            }
+            self.queue_covered_deletes(&old_covers, &covers, head_epoch);
             if let Some(old) = old {
                 self.to_delete.push_back(PendingDelete::Snapshot(old.key));
             }
@@ -994,7 +972,7 @@ impl Worker {
                 },
                 Got::Missing => {
                     self.head = None;
-                    if self.has_synced_state() {
+                    if self.epoch != 0 {
                         self.seen.clear();
                         self.epoch = 0;
                         self.uploaded = 0;
@@ -1018,13 +996,7 @@ impl Worker {
                 }
             };
             let mut seen = self.seen.clone();
-            // `head` is strictly monotonic within an epoch. Detect external bucket wipe /
-            // rollback either via a changed `epoch` (even when sequence numbers caught up to
-            // pre-wipe values) or via any device's sequence (peer or own) moving backwards,
-            // and clear ALL cursors when detected.
-            let epoch_changed = self.epoch_changed(&head);
-            let rolled_back = self.rolled_back_against(&head);
-            let wiped = epoch_changed || rolled_back;
+            let wiped = self.epoch_changed(&head) || self.rolled_back_against(&head);
             if wiped {
                 seen.clear();
             }
@@ -1082,16 +1054,9 @@ impl Worker {
                 last_missing_etag = Some(etag);
                 continue;
             }
-            let new_epoch = if head.epoch != 0 {
-                head.epoch
-            } else if wiped {
-                0
-            } else {
-                self.epoch
-            };
-            if !batches.is_empty() || seen != self.seen || new_epoch != self.epoch || wiped {
+            if !batches.is_empty() || seen != self.seen || head.epoch != self.epoch || wiped {
                 self.seen = seen.clone();
-                self.epoch = new_epoch;
+                self.epoch = head.epoch;
                 if wiped {
                     self.uploaded = 0;
                     self.snapshot_wanted = false;
@@ -1102,7 +1067,7 @@ impl Worker {
                 let _ = self.events.unbounded_send(Event::Remote {
                     batches,
                     seen,
-                    epoch: new_epoch,
+                    epoch: head.epoch,
                     generation: self.generation,
                 });
             }

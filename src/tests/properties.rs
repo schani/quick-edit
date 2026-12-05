@@ -4480,6 +4480,130 @@ fn hegel_window_chrome_helpers_invariants(tc: TestCase) {
     assert_eq!(resize_edge(pos, shadow, win_size, Tiling::tiled()), None);
 }
 
+/// Property test: `Head::decode` must reject `epoch == 0` (both explicit `"epoch":0` and missing
+/// `"epoch"` JSON) while accepting any non-zero `u64` epoch.
+#[hegel::test(test_cases = 50)]
+fn hegel_head_decode_rejects_zero_epoch_and_accepts_nonzero(tc: TestCase) {
+    let epoch = tc.draw(gs::integers::<u64>().min_value(1));
+    let device = tc.draw(gs::integers::<u64>().min_value(1));
+    let seq = tc.draw(gs::integers::<u64>().min_value(1));
+
+    // Omitted `"epoch"` defaults to 0 and must be rejected.
+    let missing_epoch = format!(r#"{{"logs":{{"{device}":{seq}}},"snapshot":null}}"#);
+    assert!(
+        crate::bucket::Head::decode(missing_epoch.as_bytes()).is_err(),
+        "Head::decode must reject missing epoch field"
+    );
+
+    // Explicit `"epoch": 0` must be rejected.
+    let zero_epoch = format!(r#"{{"epoch":0,"logs":{{"{device}":{seq}}},"snapshot":null}}"#);
+    assert!(
+        crate::bucket::Head::decode(zero_epoch.as_bytes()).is_err(),
+        "Head::decode must reject epoch == 0"
+    );
+
+    // Non-zero epoch must decode cleanly and round-trip.
+    let valid = crate::bucket::Head {
+        epoch,
+        logs: std::collections::BTreeMap::from([(device, seq)]),
+        snapshot: None,
+    };
+    let encoded = serde_json::to_vec(&valid).unwrap();
+    let decoded = crate::bucket::Head::decode(&encoded).unwrap();
+    assert_eq!(decoded.epoch, epoch);
+    assert_eq!(decoded.logs.get(&device).copied(), Some(seq));
+}
+
+/// Property test: `build_snapshot_batch` (run off the UI thread during compaction) must keep
+/// `open_entries` intact without duplicating open IDs from disk, include all closed live and
+/// archived notes with history, skip blank closed notes, and propagate errors on corrupt notes.
+#[hegel::test(test_cases = 30)]
+fn hegel_build_snapshot_batch_merges_open_closed_archived_and_rejects_corrupt(tc: TestCase) {
+    let open_mem_text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(32));
+    let open_disk_text = tc.draw(gs::text().alphabet("ghijkl\n").min_size(1).max_size(32));
+    let closed_live_text = tc.draw(gs::text().alphabet("mnopqr🎉\n").min_size(1).max_size(32));
+    let closed_arch_text = tc.draw(gs::text().alphabet("stuvwx\n").min_size(1).max_size(32));
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-snap-batch-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x55; 32]).unwrap();
+
+    let make_snap = |peer: u64, text: &str| {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(peer).unwrap();
+        if !text.is_empty() {
+            doc.get_text("text").insert(0, text).unwrap();
+            doc.commit();
+        }
+        doc.export(ExportMode::Snapshot).unwrap()
+    };
+
+    // Note 1 (open): stale copy on disk, fresher copy passed in `open_entries`.
+    store.write_doc(1, &make_snap(10, &open_disk_text)).unwrap();
+    let open_snap = make_snap(11, &open_mem_text);
+    // Note 2 (closed, live, non-empty).
+    store
+        .write_doc(2, &make_snap(20, &closed_live_text))
+        .unwrap();
+    // Note 3 (closed, archived, non-empty).
+    store
+        .write_doc(3, &make_snap(30, &closed_arch_text))
+        .unwrap();
+    store.archive_doc(3).unwrap();
+    // Note 4 (closed, blank LoroDoc with empty oplog_vv -> must be skipped).
+    store.write_doc(4, &make_snap(40, "")).unwrap();
+
+    let ws = Workspace::load(None).unwrap();
+    let ws_snap = ws.snapshot().unwrap();
+    let open_ids = std::collections::HashSet::from([1u64]);
+    let open_entries = vec![
+        (crate::bucket::DocKey::Workspace, ws_snap.clone()),
+        (crate::bucket::DocKey::Note(1), open_snap),
+    ];
+
+    let batch = crate::model::build_snapshot_batch(&store, &open_ids, open_entries).unwrap();
+    let mut seen_keys = std::collections::HashMap::new();
+    for (key, bytes) in batch.0 {
+        assert!(
+            seen_keys.insert(key, bytes).is_none(),
+            "duplicate DocKey {key:?} in snapshot batch"
+        );
+    }
+
+    assert_eq!(seen_keys.len(), 4, "expected Workspace + Notes 1, 2, 3");
+    assert!(seen_keys.contains_key(&crate::bucket::DocKey::Workspace));
+    assert!(!seen_keys.contains_key(&crate::bucket::DocKey::Note(4)));
+
+    for (id, expected) in [
+        (1u64, &open_mem_text),
+        (2u64, &closed_live_text),
+        (3u64, &closed_arch_text),
+    ] {
+        let doc = LoroDoc::new();
+        doc.import(&seen_keys[&crate::bucket::DocKey::Note(id)])
+            .unwrap();
+        assert_eq!(doc.get_text("text").to_string(), *expected);
+    }
+
+    // Corrupt closed note on disk must make `build_snapshot_batch` fail instead of silently
+    // omitting it from the compaction snapshot.
+    store.write_doc(5, b"corrupt-loro-payload").unwrap();
+    let err = crate::model::build_snapshot_batch(
+        &store,
+        &open_ids,
+        vec![(crate::bucket::DocKey::Workspace, ws_snap)],
+    );
+    assert!(
+        err.is_err(),
+        "corrupt closed note must fail build_snapshot_batch"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

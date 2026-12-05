@@ -53,6 +53,7 @@ pub struct Session {
     generation: u64,
     upload_task: Option<Task<()>>,
     scan_task: Option<Task<()>>,
+    snapshot_task: Option<Task<()>>,
     /// How the last attempt to reach the bucket went, once there was one.
     reached: Option<Status>,
     /// What `status` returned last.
@@ -107,6 +108,7 @@ impl Session {
         self.generation = generation;
         self.remote_apply_failed = false;
         self.scan_task = None;
+        self.snapshot_task = None;
     }
 }
 
@@ -151,7 +153,7 @@ impl Model {
             .store
             .read_sync_state()
             .and_then(|bytes| serde_json::from_slice::<SyncState>(&bytes).ok())
-            .filter(|state| state.bucket == bucket && state.device != 0);
+            .filter(|state| state.bucket == bucket && state.device != 0 && state.epoch != 0);
         let mut state = saved.unwrap_or_else(|| SyncState {
             bucket,
             device: new_id(),
@@ -192,6 +194,7 @@ impl Model {
             generation: 0,
             upload_task: None,
             scan_task: None,
+            snapshot_task: None,
             reached: None,
             shown: SyncStatus::Connecting,
             remote_apply_failed: false,
@@ -200,7 +203,7 @@ impl Model {
         // Whatever the bucket doesn't have yet — open docs immediately, and closed stored
         // notes on a background thread so startup doesn't decrypt every note on the UI thread.
         self.queue_all_docs(cx);
-        self.refresh_titles(&HashSet::new(), cx);
+        self.refresh_titles(&HashSet::new(), &HashMap::new(), cx);
         self.menus_changed(cx);
         Ok(())
     }
@@ -343,24 +346,11 @@ impl Model {
         match event {
             Event::Uploaded { seq, epoch } => {
                 let batch = session.in_flight.pop_front().unwrap_or_default();
-                let prev_epoch = session.state.epoch;
-                let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
-                    || (prev_epoch == 0
-                        && epoch != 0
-                        && (session.state.uploaded > 0 || !session.state.seen.is_empty()))
-                    || seq <= session.state.uploaded;
-                if wiped {
-                    session.reset_for_wipe(epoch, seq, session.generation);
-                    self.queue_all_docs(cx);
-                } else {
-                    for (key, vv) in batch {
-                        session.known.entry(key).or_default().merge(&vv);
-                    }
-                    session.state.uploaded = seq;
-                    if session.state.epoch == 0 && epoch != 0 {
-                        session.state.epoch = epoch;
-                    }
+                for (key, vv) in batch {
+                    session.known.entry(key).or_default().merge(&vv);
                 }
+                session.state.uploaded = seq;
+                session.state.epoch = epoch;
                 self.save_sync_state();
                 self.sync_status_changed();
             }
@@ -458,18 +448,19 @@ impl Model {
             }
         }
         let notes_seen: HashSet<u64> = notes.keys().copied().collect();
+        let mut closed_titles: HashMap<u64, String> = HashMap::new();
         for (id, updates) in notes {
             let result = match self.docs.get(&id) {
                 Some(doc) => doc.update(cx, |doc, cx| doc.apply_remote(&updates, cx)),
-                None => {
-                    let result = self
-                        .apply_to_stored_note(id, &updates)
-                        .map(|(range, has_pending)| (range, has_pending, false));
-                    if result.is_ok() && !self.store.doc_is_empty(id) {
-                        self.fresh_tabs.remove(&id);
-                    }
-                    result
-                }
+                None => apply_to_stored_note_with_title(&self.store, id, &updates).map(
+                    |(range, has_pending, has_history, title)| {
+                        if has_history {
+                            self.fresh_tabs.remove(&id);
+                        }
+                        closed_titles.insert(id, title);
+                        (range, has_pending, false)
+                    },
+                ),
             };
             match result {
                 Ok((range, has_pending, saved_local)) => {
@@ -516,12 +507,17 @@ impl Model {
                 log::error!("archiving doc {id}: {err:#}");
             }
         }
-        self.refresh_titles(&notes_seen, cx);
+        self.refresh_titles(&notes_seen, &closed_titles, cx);
         all_ok
     }
 
     /// Updates the menus' titles of closed notes that changed or are new here.
-    fn refresh_titles(&mut self, changed: &HashSet<u64>, cx: &mut App) {
+    fn refresh_titles(
+        &mut self,
+        changed: &HashSet<u64>,
+        known_titles: &HashMap<u64, String>,
+        cx: &mut App,
+    ) {
         let stale: Vec<u64> = self
             .state
             .windows
@@ -533,10 +529,15 @@ impl Model {
             .collect();
         let mut renamed = false;
         for id in stale {
-            let Ok(doc) = self.loro_doc(DocKey::Note(id), cx) else {
-                continue;
+            let title = match known_titles.get(&id) {
+                Some(title) => title.clone(),
+                None => {
+                    let Ok(doc) = self.loro_doc(DocKey::Note(id), cx) else {
+                        continue;
+                    };
+                    title_of(&doc.get_text(TEXT).to_string())
+                }
             };
-            let title = title_of(&doc.get_text(TEXT).to_string());
             if let Some(tab) = self.tab_mut(id)
                 && tab.title != title
             {
@@ -547,14 +548,6 @@ impl Model {
         if renamed {
             self.menus_changed(cx);
         }
-    }
-
-    fn apply_to_stored_note(
-        &self,
-        id: u64,
-        updates: &[Vec<u8>],
-    ) -> Result<(VersionRange, bool)> {
-        apply_to_stored_note(&self.store, id, updates)
     }
 
     fn apply_remote_workspace(&mut self, updates: &[Vec<u8>], cx: &mut App) -> Result<bool> {
@@ -632,47 +625,106 @@ impl Model {
     }
 
     /// Sends everything there is, so the bucket can drop the batches it includes.
+    /// Open docs are snapshotted on the UI thread; closed stored notes are decrypted and
+    /// exported on a background thread so compaction never blocks the UI.
     fn send_snapshot(&mut self, cx: &mut App) {
-        if let Some(session) = &self.sync
-            && session.remote_apply_failed
-        {
-            session.sync.send(Command::CancelSnapshot);
-            return;
-        }
-        let batch = (|| -> Result<Batch> {
-            let mut ids: HashSet<u64> = self.store.doc_ids()?.into_iter().collect();
-            ids.extend(self.docs.keys().copied());
-            let mut batch = Batch::default();
-            let keys = std::iter::once(DocKey::Workspace).chain(ids.into_iter().map(DocKey::Note));
-            for key in keys {
-                let doc = self.loro_doc(key, cx)?;
-                if matches!(key, DocKey::Note(_)) && doc.oplog_vv().is_empty() {
-                    continue;
-                }
-                batch.0.push((key, doc.export(ExportMode::Snapshot)?));
-            }
-            Ok(batch)
-        })();
         let Some(session) = &self.sync else {
             return;
         };
-        match batch {
-            Ok(batch) => {
-                let mut covers = session.state.seen.clone();
-                covers.insert(session.state.device, session.state.uploaded);
-                session.sync.send(Command::Snapshot {
-                    batch,
-                    covers,
-                    epoch: session.state.epoch,
-                    generation: session.generation,
-                });
+        if session.remote_apply_failed {
+            session.sync.send(Command::CancelSnapshot);
+            return;
+        }
+        let open_ids: HashSet<u64> = self.docs.keys().copied().collect();
+        let open_entries = (|| -> Result<Vec<(DocKey, Vec<u8>)>> {
+            let mut entries = Vec::with_capacity(open_ids.len() + 1);
+            entries.push((DocKey::Workspace, self.workspace.snapshot()?));
+            for &id in &open_ids {
+                let doc = self.loro_doc(DocKey::Note(id), cx)?;
+                if !doc.oplog_vv().is_empty() {
+                    entries.push((DocKey::Note(id), doc.export(ExportMode::Snapshot)?));
+                }
             }
+            Ok(entries)
+        })();
+        let open_entries = match open_entries {
+            Ok(entries) => entries,
             Err(err) => {
                 log::error!("sync: building snapshot: {err:#}");
-                session.sync.send(Command::CancelSnapshot);
+                if let Some(session) = &self.sync {
+                    session.sync.send(Command::CancelSnapshot);
+                }
+                return;
             }
+        };
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        let mut covers = session.state.seen.clone();
+        covers.insert(session.state.device, session.state.uploaded);
+        let epoch = session.state.epoch;
+        let generation = session.generation;
+        let store = self.store.clone();
+        session.snapshot_task = Some(cx.spawn(async move |cx| {
+            let result = cx
+                .background_spawn(async move {
+                    build_snapshot_batch(&store, &open_ids, open_entries)
+                })
+                .await;
+            cx.update(|cx| {
+                Model::update(cx, |model, _| {
+                    let Some(session) = &mut model.sync else {
+                        return;
+                    };
+                    session.snapshot_task = None;
+                    if session.generation != generation {
+                        return;
+                    }
+                    if session.remote_apply_failed {
+                        session.sync.send(Command::CancelSnapshot);
+                        return;
+                    }
+                    match result {
+                        Ok(batch) => {
+                            session.sync.send(Command::Snapshot {
+                                batch,
+                                covers,
+                                epoch,
+                                generation,
+                            });
+                        }
+                        Err(err) => {
+                            log::error!("sync: building snapshot: {err:#}");
+                            session.sync.send(Command::CancelSnapshot);
+                        }
+                    }
+                });
+            });
+        }));
+    }
+}
+
+/// Completes a compaction snapshot on a background thread by reading, decrypting, and
+/// exporting all closed stored notes not already included in `open_entries`.
+pub(crate) fn build_snapshot_batch(
+    store: &crate::store::Store,
+    open_ids: &HashSet<u64>,
+    mut entries: Vec<(DocKey, Vec<u8>)>,
+) -> Result<Batch> {
+    for id in store.doc_ids()? {
+        if open_ids.contains(&id) {
+            continue;
+        }
+        let Some(bytes) = store.read_doc(id)? else {
+            continue;
+        };
+        let doc = LoroDoc::new();
+        doc.import(&bytes)?;
+        if !doc.oplog_vv().is_empty() {
+            entries.push((DocKey::Note(id), doc.export(ExportMode::Snapshot)?));
         }
     }
+    Ok(Batch(entries))
 }
 
 /// Advances `vv` by the ranges in `range` that connect contiguously to `vv`
@@ -730,11 +782,21 @@ pub(crate) fn find_unsynced_notes(
     Ok(unsynced)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_to_stored_note(
     store: &crate::store::Store,
     id: u64,
     updates: &[Vec<u8>],
 ) -> Result<(VersionRange, bool)> {
+    let (range, has_pending, _, _) = apply_to_stored_note_with_title(store, id, updates)?;
+    Ok((range, has_pending))
+}
+
+fn apply_to_stored_note_with_title(
+    store: &crate::store::Store,
+    id: u64,
+    updates: &[Vec<u8>],
+) -> Result<(VersionRange, bool, bool, String)> {
     let doc = LoroDoc::new();
     if let Some(bytes) = store.read_doc(id)? {
         doc.import(&bytes)?;
@@ -744,10 +806,12 @@ pub(crate) fn apply_to_stored_note(
     if let Some(pending) = &status.pending {
         log::warn!("sync: note {id} has pending causal updates: {pending:?}");
     }
-    if !doc.oplog_vv().is_empty() {
+    let has_history = !doc.oplog_vv().is_empty();
+    if has_history {
         store.write_doc(id, &doc.export(ExportMode::Snapshot)?)?;
     }
-    Ok((status.success, has_pending))
+    let title = title_of(&doc.get_text(TEXT).to_string());
+    Ok((status.success, has_pending, has_history, title))
 }
 
 /// Keeps `docs/` and `archive/` aligned with the live window tabs and archive list:

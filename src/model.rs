@@ -6,7 +6,8 @@ mod sync;
 pub use sync::SyncStatus;
 #[cfg(test)]
 pub(crate) use sync::{
-    apply_to_stored_note, find_unsynced_notes, reconcile_doc_dirs, record_received_range,
+    apply_to_stored_note, build_snapshot_batch, find_unsynced_notes, reconcile_doc_dirs,
+    record_received_range,
 };
 
 use std::{
@@ -998,31 +999,38 @@ impl Model {
             return;
         };
         let tab_ids: Vec<TabId> = window.tabs.iter().map(|t| t.id).collect();
-        let tab_info: Vec<(TabId, bool, bool)> = tab_ids
-            .iter()
-            .map(|&id| match self.docs.get(&id) {
-                Some(doc) => {
-                    let doc = doc.read(cx);
-                    match doc.text(cx) {
-                        Some(text) => (id, text.is_empty(), doc.has_history()),
-                        None => {
-                            let (empty, history) = stored_doc_status(&self.store, id);
-                            (id, empty, history)
-                        }
+        let mut discard = true;
+        let mut empty_tabs = Vec::with_capacity(tab_ids.len());
+        let mut unloaded = Vec::new();
+        for &id in &tab_ids {
+            if let Some(doc) = self.docs.get(&id) {
+                let doc = doc.read(cx);
+                if let Some(text) = doc.text(cx) {
+                    if !text.is_empty() {
+                        discard = false;
+                        break;
                     }
+                    empty_tabs.push((id, doc.has_history()));
+                    continue;
                 }
-                None => {
-                    let (empty, history) = stored_doc_status(&self.store, id);
-                    (id, empty, history)
+            }
+            unloaded.push(id);
+        }
+        if discard {
+            for id in unloaded {
+                let (empty, has_history) = stored_doc_status(&self.store, id);
+                if !empty {
+                    discard = false;
+                    break;
                 }
-            })
-            .collect();
-        let discard = tab_info.iter().all(|&(_, empty, _)| empty);
+                empty_tabs.push((id, has_history));
+            }
+        }
         for id in &tab_ids {
             self.docs.remove(id);
         }
         if discard {
-            for (id, _, has_history) in tab_info {
+            for (id, has_history) in empty_tabs {
                 self.fresh_tabs.remove(&id);
                 if has_history {
                     log_err(self.store.archive_doc(id), "archiving cleared doc");
