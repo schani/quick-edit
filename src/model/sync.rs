@@ -433,17 +433,14 @@ impl Model {
     }
 
     /// Records that the bucket has the updates in `range` for `key`, which came from it.
-    fn note_received(&mut self, key: DocKey, range: &VersionRange) {
+    fn note_received(&mut self, key: DocKey, range: &VersionRange, cx: &mut App) {
         let Some(session) = &mut self.sync else {
             return;
         };
-        for map in [&mut session.known, &mut session.sent] {
-            let vv = map.entry(key).or_default();
-            for (&peer, &(_, end)) in range.iter() {
-                if vv.get(&peer).is_none_or(|&counter| counter < end) {
-                    vv.insert(peer, end);
-                }
-            }
+        record_received_range(session.known.entry(key).or_default(), range);
+        let sent_gap = record_received_range(session.sent.entry(key).or_default(), range);
+        if sent_gap {
+            self.sync_changed(key, cx);
         }
     }
 
@@ -476,7 +473,7 @@ impl Model {
             };
             match result {
                 Ok((range, has_pending, saved_local)) => {
-                    self.note_received(DocKey::Note(id), &range);
+                    self.note_received(DocKey::Note(id), &range, cx);
                     if saved_local {
                         self.sync_changed(DocKey::Note(id), cx);
                     }
@@ -587,7 +584,7 @@ impl Model {
                 return Err(err);
             }
         };
-        self.note_received(DocKey::Workspace, &range);
+        self.note_received(DocKey::Workspace, &range, cx);
         let local = std::mem::take(&mut self.state);
         self.state = self.workspace.project(local);
         self.state.normalize();
@@ -676,6 +673,26 @@ impl Model {
             }
         }
     }
+}
+
+/// Advances `vv` by the ranges in `range` that connect contiguously to `vv`
+/// (`start <= current < end`). Returns `true` if any non-empty range had a causal
+/// gap (`start > current`), indicating the bucket is missing `[current..start)`
+/// that this device already has locally and should upload to heal the bucket.
+pub(crate) fn record_received_range(vv: &mut VersionVector, range: &VersionRange) -> bool {
+    let mut has_gap = false;
+    for (&peer, &(start, end)) in range.iter() {
+        if start < 0 || end <= start {
+            continue;
+        }
+        let current = vv.get(&peer).copied().unwrap_or(0);
+        if start > current {
+            has_gap = true;
+        } else if current < end {
+            vv.insert(peer, end);
+        }
+    }
+    has_gap
 }
 
 /// Scans closed stored notes on disk and returns those with operations not yet in `sent`.

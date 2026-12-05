@@ -4073,5 +4073,118 @@ fn hegel_transient_error_classification_separates_permanent_ureq_and_http_errors
     );
 }
 
+/// Property test: `record_received_range` must advance `vv` for contiguous or overlapping
+/// ranges (`start <= current < end`) without signaling a gap, and must refuse to jump past
+/// a causal gap (`start > current`, returning `has_gap = true`) so a device holding `[0..start)`
+/// locally still exports `[current..end)` to repair a bucket that only received `[start..end)`.
+#[hegel::test(test_cases = 50)]
+fn hegel_record_received_range_preserves_causal_gaps_and_heals_missing_prefixes(tc: TestCase) {
+    let prefix_a = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+    let delta_a = tc.draw(gs::text().alphabet("ghijkl456 \n").min_size(1).max_size(24));
+    let peer2_text = tc.draw(gs::text().alphabet("mnopqr789 \n").min_size(1).max_size(24));
+
+    // Peer 1 creates prefix `[0..N)` and then incremental delta `[N..N+M)`.
+    let peer1 = LoroDoc::new();
+    peer1.set_peer_id(1).unwrap();
+    peer1.get_text("text").insert(0, &prefix_a).unwrap();
+    peer1.commit();
+    let vv_after_prefix = peer1.oplog_vv();
+    let prefix_bytes = peer1.export(ExportMode::Snapshot).unwrap();
+
+    let cur_len = peer1.get_text("text").len_unicode();
+    peer1.get_text("text").insert(cur_len, &delta_a).unwrap();
+    peer1.commit();
+    let delta_only_bytes = peer1.export(ExportMode::updates(&vv_after_prefix)).unwrap();
+
+    // Peer 2 creates independent contiguous history `[0..K)`.
+    let peer2 = LoroDoc::new();
+    peer2.set_peer_id(2).unwrap();
+    peer2.get_text("text").insert(0, &peer2_text).unwrap();
+    peer2.commit();
+    let peer2_bytes = peer2.export(ExportMode::Snapshot).unwrap();
+
+    // 1. Contiguous import on a fresh peer: `vv` advances cleanly, `has_gap == false`,
+    //    and `vv.includes_vv(&doc.oplog_vv())` holds (no echo re-uploads).
+    let fresh = LoroDoc::new();
+    fresh.set_peer_id(10).unwrap();
+    let mut fresh_vv = loro::VersionVector::new();
+    let st1 = fresh.import_batch(&[prefix_bytes.clone()]).unwrap();
+    assert!(st1.pending.is_none());
+    assert!(
+        !crate::model::record_received_range(&mut fresh_vv, &st1.success),
+        "contiguous initial prefix must not report a gap"
+    );
+    assert!(fresh_vv.includes_vv(&fresh.oplog_vv()));
+
+    let st2 = fresh.import_batch(&[delta_only_bytes.clone()]).unwrap();
+    assert!(st2.pending.is_none());
+    assert!(
+        !crate::model::record_received_range(&mut fresh_vv, &st2.success),
+        "contiguous incremental delta must not report a gap"
+    );
+    assert!(fresh_vv.includes_vv(&fresh.oplog_vv()));
+
+    // Overlapping full snapshot re-import is an idempotent no-op with `has_gap == false`.
+    let full_snap = peer1.export(ExportMode::Snapshot).unwrap();
+    let st_overlap = fresh.import_batch(&[full_snap]).unwrap();
+    assert!(st_overlap.pending.is_none());
+    assert!(
+        !crate::model::record_received_range(&mut fresh_vv, &st_overlap.success),
+        "overlapping snapshot must not report a gap"
+    );
+    assert!(fresh_vv.includes_vv(&fresh.oplog_vv()));
+
+    // 2. Causal gap scenario: Device A already has `[0..N)` locally, its `known`/`sent`
+    //    was cleared (e.g. after a bucket wipe), and a batch arrives containing BOTH
+    //    Peer 1's gapped delta `[N..N+M)` AND Peer 2's contiguous history `[0..K)`.
+    let dev_a = LoroDoc::new();
+    dev_a.set_peer_id(20).unwrap();
+    dev_a.import(&prefix_bytes).unwrap();
+    let mut dev_a_vv = loro::VersionVector::new();
+
+    let st_mixed = dev_a
+        .import_batch(&[delta_only_bytes.clone(), peer2_bytes.clone()])
+        .unwrap();
+    assert!(
+        st_mixed.pending.is_none(),
+        "dev_a already has prefix [0..N), so delta [N..N+M) imports cleanly"
+    );
+    assert!(
+        crate::model::record_received_range(&mut dev_a_vv, &st_mixed.success),
+        "non-contiguous range [N..N+M) on cleared vv must signal a causal gap"
+    );
+
+    // Peer 2 (contiguous from 0) advanced, while Peer 1 (gapped at N > 0) stayed at 0.
+    assert_eq!(dev_a_vv.get(&1).copied().unwrap_or(0), 0);
+    assert_eq!(
+        dev_a_vv.get(&2).copied().unwrap_or(0),
+        peer2.oplog_vv().get(&2).copied().unwrap_or(0)
+    );
+    assert!(
+        !dev_a_vv.includes_vv(&dev_a.oplog_vv()),
+        "dev_a must still see unsent ops for peer 1 so it repairs the bucket"
+    );
+
+    // Exporting `updates(&dev_a_vv)` repairs the bucket for a brand-new Device C that only
+    // received `[N..N+M)` + `peer2_bytes` plus Device A's repair export.
+    let repair_bytes = dev_a.export(ExportMode::updates(&dev_a_vv)).unwrap();
+    let dev_c = LoroDoc::new();
+    dev_c.set_peer_id(30).unwrap();
+    let st_c = dev_c
+        .import_batch(&[delta_only_bytes, peer2_bytes, repair_bytes])
+        .unwrap();
+    assert!(
+        st_c.pending.is_none(),
+        "new joiner must have zero causally pending updates after repair; pending={:?}",
+        st_c.pending
+    );
+    assert_eq!(
+        dev_c.get_text("text").to_string(),
+        dev_a.get_text("text").to_string()
+    );
+    assert_eq!(dev_c.oplog_vv(), dev_a.oplog_vv());
+}
+
+
 
 

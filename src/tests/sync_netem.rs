@@ -145,6 +145,9 @@ impl Device {
                     let batch = self.in_flight.pop_front().unwrap_or_default();
                     let prev_epoch = self.epoch;
                     let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
+                        || (prev_epoch == 0
+                            && epoch != 0
+                            && (self.uploaded > 0 || !self.seen.is_empty()))
                         || seq <= self.uploaded;
                     if wiped {
                         self.epoch = epoch;
@@ -211,13 +214,11 @@ impl Device {
     }
 
     fn note_received(&mut self, key: DocKey, range: &VersionRange) {
-        for map in [&mut self.known, &mut self.sent] {
-            let vv = map.entry(key).or_default();
-            for (&peer, &(_, end)) in range.iter() {
-                if vv.get(&peer).is_none_or(|&counter| counter < end) {
-                    vv.insert(peer, end);
-                }
-            }
+        crate::model::record_received_range(self.known.entry(key).or_default(), range);
+        let sent_gap =
+            crate::model::record_received_range(self.sent.entry(key).or_default(), range);
+        if sent_gap {
+            self.enqueue_upload(key);
         }
     }
 
@@ -8224,6 +8225,411 @@ fn hegel_netem_put_snap_drop_after_commit_with_competing_snapshot_or_wipe(tc: Te
         "bucket must have zero leaked objects after PUT snap DropAfterCommit in scenario {scenario}"
     );
 }
+
+/// Regression test for `Model::note_received` / `record_received_range`:
+/// When a device already holds causal prefix `[0..N)` locally and receives a non-contiguous
+/// incremental delta `[N..N+M)` after a bucket wipe (or with a cleared `known`/`sent` cursor)
+/// — e.g. from a legacy/stale peer that missed the wipe — `LoroDoc::import_batch` integrates
+/// `[N..N+M)` cleanly (`status.pending == None`). `note_received` must NOT jump `known`/`sent`
+/// from `0` to `N+M` across the gap; it must leave the gapped peer at `0` and trigger a repair
+/// upload so any brand-new joiner receives the complete history `[0..N+M)` with zero pending ops.
+#[hegel::test(test_cases = 18)]
+fn hegel_netem_post_wipe_partial_delta_from_legacy_peer_healed_for_new_joiner(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let scenario = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let text_prefix = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+    let text_delta = tc.draw(gs::text().alphabet("ghijkl456 \n").min_size(1).max_size(24));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0x9A01, 50);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0x9A02, 50);
+
+    // Phase 1: Device A writes prefix `[0..N)` on Note 1 and syncs with Device B.
+    dev_a.notes[&1]
+        .get_text("text")
+        .insert(0, &text_prefix)
+        .unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_prefix);
+
+    // Phase 2: Peer B writes its own prefix `[0..N)` and syncs it to A, then appends `text_delta`
+    // locally so its next export `[N..N+M)` is strictly non-contiguous and causally depends on `[0..N)`.
+    let b_vv_before_second = {
+        let len = dev_b.notes[&1].get_text("text").len_unicode();
+        dev_b.notes[&1]
+            .get_text("text")
+            .insert(len, &text_prefix)
+            .unwrap();
+        dev_b.notes[&1].commit();
+        dev_b.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev_b.step(), Status::Reached);
+        assert_eq!(dev_a.step(), Status::Reached);
+        dev_b.notes[&1].oplog_vv()
+    };
+    let expected_prefix = dev_a.note_text(1);
+    assert_eq!(dev_b.note_text(1), expected_prefix);
+
+    // Peer B now appends `text_delta`, producing a strictly non-contiguous delta `[N..N+M)`
+    // that causally depends on Peer B's `[0..N)` prefix!
+    let len = dev_b.notes[&1].get_text("text").len_unicode();
+    dev_b.notes[&1]
+        .get_text("text")
+        .insert(len, &text_delta)
+        .unwrap();
+    dev_b.notes[&1].commit();
+    let expected_full = dev_b.note_text(1);
+    let delta_only = dev_b.notes[&1]
+        .export(ExportMode::updates(&b_vv_before_second))
+        .expect("export delta-only updates");
+    let delta_batch = Batch(vec![(DocKey::Note(1), delta_only)]).encode();
+
+    // Sanity check: a fresh doc importing ONLY `delta_batch` cannot integrate it (pending!).
+    {
+        let probe = LoroDoc::new();
+        let probe_batch = Batch::decode(&delta_batch).unwrap();
+        let st = probe.import_batch(&[probe_batch.0[0].1.clone()]).unwrap();
+        assert!(
+            st.pending.is_some(),
+            "delta-only update must have missing causal dependencies on a fresh doc"
+        );
+    }
+
+    // Phase 3: Inject the gapped bucket state for scenario 0, 1, or 2.
+    match scenario {
+        0 | 1 => {
+            // External bucket wipe (new non-zero epoch for scenario 0, legacy epoch 0 for scenario 1)
+            // followed by a legacy/stale peer writing ONLY its incremental delta `[N..N+M)`.
+            let new_epoch = if scenario == 0 {
+                let mut e = seed ^ 0x55AA_1234_5678_9ABC;
+                if e == 0 || e == dev_a.epoch {
+                    e = dev_a.epoch.wrapping_add(1).max(1);
+                }
+                e
+            } else {
+                0
+            };
+            bucket.clear_objects();
+            let log_rel = log_key(2, 1);
+            bucket.put_raw(
+                format!("{TEST_PREFIX}{log_rel}"),
+                seal_with(&cipher, &delta_batch, log_rel.as_bytes()).unwrap(),
+            );
+            let mut logs = Seen::new();
+            logs.insert(2, 1);
+            let head = Head {
+                epoch: new_epoch,
+                logs,
+                snapshot: None,
+            };
+            bucket.put_raw(
+                format!("{TEST_PREFIX}head"),
+                seal_with(&cipher, &serde_json::to_vec(&head).unwrap(), b"head").unwrap(),
+            );
+        }
+        _ => {
+            // Non-wipe causal gap: Device A's `known`/`sent` was cleared (e.g. partial `sync.qe`
+            // loss) while keeping the same bucket epoch; replace old logs with empty batches so
+            // the bucket only contains B's delta `[N..N+M)` at `log/2/2` and `wiped == false`.
+            dev_a.known.clear();
+            dev_a.sent.clear();
+            let empty_batch = Batch::default().encode();
+            for (dev, seq) in [(1u64, 1u64), (2u64, 1u64)] {
+                let rel = log_key(dev, seq);
+                bucket.put_raw(
+                    format!("{TEST_PREFIX}{rel}"),
+                    seal_with(&cipher, &empty_batch, rel.as_bytes()).unwrap(),
+                );
+            }
+            let log_rel = log_key(2, 2);
+            bucket.put_raw(
+                format!("{TEST_PREFIX}{log_rel}"),
+                seal_with(&cipher, &delta_batch, log_rel.as_bytes()).unwrap(),
+            );
+            let mut logs = Seen::new();
+            logs.insert(1, 1);
+            logs.insert(2, 2);
+            let head = Head {
+                epoch: dev_a.epoch,
+                logs,
+                snapshot: None,
+            };
+            bucket.put_raw(
+                format!("{TEST_PREFIX}head"),
+                seal_with(&cipher, &serde_json::to_vec(&head).unwrap(), b"head").unwrap(),
+            );
+        }
+    }
+
+    // Phase 4: Device A polls the gapped delta, integrates it locally, refuses to mask the
+    // missing causal prefix `[0..N)` in `known`/`sent`, and uploads the full history to heal
+    // the bucket.
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.note_text(1), expected_full);
+    assert_eq!(dev_a.step(), Status::Reached);
+
+    // Phase 5: Brand-new Device C joins the bucket from scratch and must converge cleanly
+    // with ZERO causally pending updates and exact full text!
+    let mut dev_c = Device::new(3, &bucket, seed ^ 0x9A03, 50);
+    assert_eq!(dev_c.step(), Status::Reached);
+    assert_eq!(
+        dev_c.note_text(1),
+        expected_full,
+        "new joiner C must receive full healed text (scenario={scenario})"
+    );
+    assert_eq!(
+        dev_c.notes[&1].oplog_vv(),
+        dev_a.notes[&1].oplog_vv(),
+        "new joiner C must converge to the exact oplog_vv with zero pending updates (scenario={scenario})"
+    );
+
+    let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual_objs, expected_objs, "bucket must have zero leaked objects");
+}
+
+/// Tests both branches of `Worker::poll`'s `missing_key` / `last_missing_etag` retry loop:
+///   1. Same-ETag missing log or snapshot -> fails on the 2nd iteration with `Status::Failed`
+///      (`"missing ... referenced by head"`), never looping as `Unreachable` or advancing `seen`.
+///   2. 8 consecutive changing-ETag compaction storms (`BeforeGet` rewriting `head` with a fresh
+///      ETag and removing the just-read key on every attempt) -> exhausts all 8 iterations with
+///      transient `Status::Unreachable` (never `Status::Failed`, never emitting a partial cut),
+///      then converges cleanly once the storm stops.
+#[hegel::test(test_cases = 14)]
+fn hegel_netem_poll_compaction_storm_exhaustion_is_transient_while_stale_missing_is_failed(
+    tc: TestCase,
+) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let missing_snapshot = tc.draw(gs::booleans());
+    let text_a = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Part 1: Genuinely missing log or snapshot under an unchanged `head` ETag -> `Status::Failed`.
+    {
+        let bucket = S3Bucket::start();
+        let snapshot_after = if missing_snapshot { 1 } else { 50 };
+        let mut dev_a = Device::new(1, &bucket, seed ^ 0xF101, snapshot_after);
+        let mut dev_b = Device::new(2, &bucket, seed ^ 0xF102, 50);
+
+        dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+        dev_a.notes[&1].commit();
+        dev_a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev_a.step(), Status::Reached);
+        if missing_snapshot {
+            assert_eq!(dev_a.step(), Status::Reached); // commits snapshot & deletes log/1/1
+        }
+
+        let target_full_key = if missing_snapshot {
+            bucket
+                .objects()
+                .keys()
+                .find(|k| k.starts_with(&format!("{TEST_PREFIX}snap/")))
+                .cloned()
+                .expect("snapshot object must exist")
+        } else {
+            format!("{TEST_PREFIX}{}", log_key(1, 1))
+        };
+        bucket.remove_raw(&target_full_key);
+
+        match dev_b.step() {
+            Status::Failed(msg) => assert!(
+                msg.contains("missing") && msg.contains("referenced by head"),
+                "same-ETag missing object must fail with clear error; got: {msg}"
+            ),
+            other => panic!(
+                "same-ETag missing object (missing_snapshot={missing_snapshot}) must return Status::Failed; got {other:?}"
+            ),
+        }
+        assert!(dev_b.seen.is_empty());
+        assert!(dev_b.note_text(1).is_empty());
+    }
+
+    // Part 2: 8-iteration changing-ETag compaction storm -> transient `Status::Unreachable`,
+    // then full convergence on the next poll once the storm settles.
+    {
+        let bucket = S3Bucket::start();
+        let mut dev_a = Device::new(1, &bucket, seed ^ 0xF201, 1);
+        let mut dev_b = Device::new(2, &bucket, seed ^ 0xF202, 50);
+
+        dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+        dev_a.notes[&1].commit();
+        dev_a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev_a.step(), Status::Reached);
+        assert_eq!(dev_a.step(), Status::Reached); // commits real snapshot
+
+        let head_obj = bucket.objects()[&format!("{TEST_PREFIX}head")].clone();
+        let real_head: Head =
+            serde_json::from_slice(&open_with(&cipher, &head_obj.body, b"head").unwrap()).unwrap();
+        let real_snap = real_head.snapshot.clone().expect("real snapshot in head");
+        let real_snap_plain = open_with(
+            &cipher,
+            &bucket.objects()[&format!("{TEST_PREFIX}{}", real_snap.key)].body,
+            real_snap.key.as_bytes(),
+        )
+        .unwrap();
+
+        // Replace bucket contents with a chain of 8 moving snapshot keys (`snap/storm0`..`storm7`)
+        // ending at the real valid `snap/storm8`. Each `BeforeGet` removes `storm{i}` and advances
+        // `head` to a brand-new ETag pointing at `storm{i+1}`, exhausting all 8 poll retries.
+        bucket.clear_objects();
+        let final_key = "snap/storm8".to_string();
+        bucket.put_raw(
+            format!("{TEST_PREFIX}{final_key}"),
+            seal_with(&cipher, &real_snap_plain, final_key.as_bytes()).unwrap(),
+        );
+        let initial_head = Head {
+            epoch: real_head.epoch,
+            logs: real_head.logs.clone(),
+            snapshot: Some(crate::bucket::Snapshot {
+                key: "snap/storm0".into(),
+                covers: real_snap.covers.clone(),
+            }),
+        };
+        bucket.put_raw(
+            format!("{TEST_PREFIX}head"),
+            seal_with(&cipher, &serde_json::to_vec(&initial_head).unwrap(), b"head").unwrap(),
+        );
+
+        for i in 0..8usize {
+            let cur_full = format!("{TEST_PREFIX}snap/storm{i}");
+            let next_key = format!("snap/storm{}", i + 1);
+            let next_head = Head {
+                epoch: real_head.epoch,
+                logs: real_head.logs.clone(),
+                snapshot: Some(crate::bucket::Snapshot {
+                    key: next_key,
+                    covers: real_snap.covers.clone(),
+                }),
+            };
+            let next_head_sealed =
+                seal_with(&cipher, &serde_json::to_vec(&next_head).unwrap(), b"head").unwrap();
+            let bucket_hook = bucket.clone();
+            bucket.inject_fault(ServerFault::BeforeGet {
+                key_prefix: cur_full,
+                hook: Arc::new(move || {
+                    bucket_hook.put_raw(format!("{TEST_PREFIX}head"), next_head_sealed.clone());
+                }),
+            });
+        }
+
+        // First poll exhausts all 8 iterations seeing 8 distinct head ETags -> `Status::Unreachable`.
+        assert_eq!(
+            dev_b.step(),
+            Status::Unreachable,
+            "8-iteration changing-ETag compaction storm must be transient Unreachable"
+        );
+        assert!(dev_b.seen.is_empty());
+        assert!(dev_b.note_text(1).is_empty());
+
+        // Storm settled at `snap/storm8`: next poll succeeds and converges cleanly!
+        assert_eq!(dev_b.step(), Status::Reached);
+        assert_eq!(dev_b.note_text(1), text_a);
+
+        let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+        let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+        assert_eq!(actual_objs, expected_objs, "bucket must have zero leaked objects");
+    }
+}
+
+/// Tests 16-iteration CAS contention exhaustion (`412 Precondition Failed` x 16 on `PUT head`)
+/// for BOTH `Worker::upload` and `Worker::snapshot`:
+///   - Both must report transient `Status::Unreachable` (never `Status::Failed`).
+///   - `Worker::snapshot` must reuse its single `PendingSnapshot` key across all 16 CAS retries
+///     instead of leaking 16 orphaned `snap/*` objects.
+///   - Recovery (both uncontested and after a competing peer's superseding snapshot wins CAS)
+///     must converge cleanly with zero leaked bucket objects.
+#[hegel::test(test_cases = 14)]
+fn hegel_netem_upload_and_snapshot_cas_contention_exhaustion_recovers_without_leaks(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let competing_snapshot = tc.draw(gs::booleans());
+    let text_a = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl456 \n").min_size(1).max_size(24));
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xCA01, 1);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0xCA02, 1);
+
+    // Phase 1: Exhaust all 16 CAS retries in `Worker::upload` with 16 x HTTP 412 on `PUT head`.
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    for _ in 0..16 {
+        bucket.inject_fault(ServerFault::HttpStatus {
+            method: Some("PUT"),
+            key_prefix: format!("{TEST_PREFIX}head"),
+            status: 412,
+        });
+    }
+    assert_eq!(
+        dev_a.step(),
+        Status::Unreachable,
+        "16-iteration CAS exhaustion in upload must report transient Unreachable"
+    );
+    assert_eq!(dev_a.uploaded, 0);
+
+    // Faults drained: retry commits batch 1 and queues `Command::Snapshot` (snapshot_after == 1).
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.uploaded, 1);
+    assert_eq!(dev_a.worker.pending_len(), 1);
+
+    // Phase 2: Exhaust all 16 CAS retries in `Worker::snapshot` with 16 x HTTP 412 on `PUT head`.
+    for _ in 0..16 {
+        bucket.inject_fault(ServerFault::HttpStatus {
+            method: Some("PUT"),
+            key_prefix: format!("{TEST_PREFIX}head"),
+            status: 412,
+        });
+    }
+    assert_eq!(
+        dev_a.step(),
+        Status::Unreachable,
+        "16-iteration CAS exhaustion in snapshot must report transient Unreachable"
+    );
+    let snap_count_after_storm = bucket
+        .objects()
+        .keys()
+        .filter(|k| k.starts_with(&format!("{TEST_PREFIX}snap/")))
+        .count();
+    assert_eq!(
+        snap_count_after_storm, 1,
+        "snapshot retry loop must reuse its single PendingSnapshot key across all 16 CAS retries"
+    );
+
+    // Optional competing snapshot from Device B before Device A retries.
+    if competing_snapshot {
+        assert_eq!(dev_b.step(), Status::Reached);
+        assert_eq!(dev_b.note_text(1), text_a);
+        dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+        dev_b.notes[&2].commit();
+        dev_b.enqueue_upload(DocKey::Note(2));
+        assert_eq!(dev_b.step(), Status::Reached);
+        assert_eq!(dev_b.step(), Status::Reached); // commits B's superseding snapshot
+    }
+
+    // Phase 3: Step both devices to quiescence and assert convergence + zero leaked objects.
+    for _ in 0..6 {
+        assert_eq!(dev_a.step(), Status::Reached);
+        assert_eq!(dev_b.step(), Status::Reached);
+    }
+    assert_eq!(dev_a.note_text(1), text_a);
+    assert_eq!(dev_b.note_text(1), text_a);
+    if competing_snapshot {
+        assert_eq!(dev_a.note_text(2), text_b);
+        assert_eq!(dev_b.note_text(2), text_b);
+    }
+
+    let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_objs, expected_objs,
+        "bucket must have zero leaked objects after CAS exhaustion (competing_snapshot={competing_snapshot})"
+    );
+}
+
 
 
 
