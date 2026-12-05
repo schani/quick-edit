@@ -8,6 +8,8 @@ mod model;
 mod state;
 mod store;
 mod tab_drag;
+#[cfg(test)]
+mod tests;
 mod window_view;
 mod workspace;
 

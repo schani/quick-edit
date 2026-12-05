@@ -286,7 +286,7 @@ impl Doc {
 }
 
 /// A note's title: its first non-empty line, without Markdown heading marks.
-fn title_of(text: &str) -> String {
+pub(crate) fn title_of(text: &str) -> String {
     let line = text
         .lines()
         .map(|l| l.trim().trim_start_matches('#').trim())
@@ -300,7 +300,7 @@ fn title_of(text: &str) -> String {
 }
 
 /// Byte-range edits to `old` that a text diff (in characters) makes.
-fn byte_edits(old: &str, deltas: &[TextDelta]) -> Vec<(std::ops::Range<usize>, String)> {
+pub(crate) fn byte_edits(old: &str, deltas: &[TextDelta]) -> Vec<(std::ops::Range<usize>, String)> {
     let advance = |from: usize, chars: usize| {
         old[from..]
             .char_indices()
@@ -824,7 +824,7 @@ impl Model {
 }
 
 /// Notes used to be stored as plain text.
-fn note_from_text(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn note_from_text(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if bytes.starts_with(b"loro") && LoroDoc::new().import(bytes).is_ok() {
         return Ok(None);
     }
@@ -834,7 +834,7 @@ fn note_from_text(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(Some(note.export(ExportMode::Snapshot)?))
 }
 
-fn count_words(text: &str) -> usize {
+pub(crate) fn count_words(text: &str) -> usize {
     text.split_whitespace().count()
 }
 

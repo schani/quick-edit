@@ -67,6 +67,18 @@ impl SyncCode {
             .try_into()
             .map_err(|_| anyhow!("the sync key isn't 256 bits"))
     }
+
+    #[cfg(test)]
+    pub fn for_test(endpoint: String, bucket: String, prefix: String, key: [u8; 32]) -> Self {
+        Self {
+            endpoint,
+            bucket,
+            prefix,
+            key_id: "test-key".into(),
+            secret: "test-secret".into(),
+            key: URL_SAFE_NO_PAD.encode(key),
+        }
+    }
 }
 
 /// Which document an update belongs to.
@@ -77,11 +89,11 @@ pub enum DocKey {
 }
 
 /// Updates (or snapshots) for any number of documents.
-#[derive(Default)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Batch(pub Vec<(DocKey, Vec<u8>)>);
 
 impl Batch {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for (key, bytes) in &self.0 {
             let (tag, id) = match key {
@@ -96,7 +108,7 @@ impl Batch {
         out
     }
 
-    fn decode(mut bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(mut bytes: &[u8]) -> Result<Self> {
         let mut entries = Vec::new();
         while let [tag, rest @ ..] = bytes {
             let (id, rest) = take_u64(rest)?;
@@ -153,7 +165,7 @@ pub enum Event {
 }
 
 /// How the last attempt to reach the bucket went.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Status {
     Reached,
     /// No answer, or a failure on the bucket's side, which may pass by itself.
@@ -173,7 +185,56 @@ impl Sync {
         seen: Seen,
         events: UnboundedSender<Event>,
     ) -> Result<Self> {
-        let remote = Remote::new(code)?;
+        Self::start_inner(
+            code,
+            device,
+            seen,
+            events,
+            SNAPSHOT_AFTER,
+            FOREGROUND_POLL,
+            BACKGROUND_POLL,
+            RETRY,
+            Duration::from_secs(30),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_test(
+        code: &SyncCode,
+        device: u64,
+        seen: Seen,
+        events: UnboundedSender<Event>,
+        snapshot_after: u64,
+        poll: Duration,
+        retry: Duration,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Self::start_inner(
+            code,
+            device,
+            seen,
+            events,
+            snapshot_after,
+            poll,
+            poll,
+            retry,
+            timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        code: &SyncCode,
+        device: u64,
+        seen: Seen,
+        events: UnboundedSender<Event>,
+        snapshot_after: u64,
+        foreground_poll: Duration,
+        background_poll: Duration,
+        retry: Duration,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let remote = Remote::new_with_timeout(code, timeout)?;
         let (commands, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("sync".into())
@@ -185,9 +246,12 @@ impl Sync {
                     head: None,
                     events,
                     pending: VecDeque::new(),
+                    to_delete: VecDeque::new(),
+                    pending_snapshot_key: None,
                     snapshot_wanted: false,
+                    snapshot_after,
                 }
-                .run(receiver)
+                .run(receiver, foreground_poll, background_poll, retry)
             })?;
         Ok(Self { commands })
     }
@@ -197,23 +261,23 @@ impl Sync {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct Head {
-    logs: Seen,
-    snapshot: Option<Snapshot>,
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub(crate) struct Head {
+    pub(crate) logs: Seen,
+    pub(crate) snapshot: Option<Snapshot>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Snapshot {
-    key: String,
-    covers: Seen,
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct Snapshot {
+    pub(crate) key: String,
+    pub(crate) covers: Seen,
 }
 
-fn log_key(device: u64, n: u64) -> String {
+pub(crate) fn log_key(device: u64, n: u64) -> String {
     format!("log/{device:016x}/{n}")
 }
 
-struct Worker {
+pub(crate) struct Worker {
     remote: Remote,
     device: u64,
     seen: Seen,
@@ -221,11 +285,60 @@ struct Worker {
     head: Option<(Head, String)>,
     events: UnboundedSender<Event>,
     pending: VecDeque<Command>,
+    /// Superseded logs and snapshots waiting to be deleted from the bucket.
+    to_delete: VecDeque<String>,
+    /// Key chosen for the snapshot at the front of `pending`, reused across retries.
+    pending_snapshot_key: Option<String>,
     snapshot_wanted: bool,
+    snapshot_after: u64,
 }
 
 impl Worker {
-    fn run(mut self, commands: mpsc::Receiver<Command>) {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        code: &SyncCode,
+        device: u64,
+        seen: Seen,
+        events: UnboundedSender<Event>,
+        snapshot_after: u64,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Ok(Self {
+            remote: Remote::new_with_timeout(code, timeout)?,
+            device,
+            seen,
+            head: None,
+            events,
+            pending: VecDeque::new(),
+            to_delete: VecDeque::new(),
+            pending_snapshot_key: None,
+            snapshot_wanted: false,
+            snapshot_after,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_command(&mut self, command: Command) {
+        self.pending.push_back(command);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_once(&mut self, status: &mut Option<Status>) -> Status {
+        self.step(status)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len() + self.to_delete.len()
+    }
+
+    fn run(
+        mut self,
+        commands: mpsc::Receiver<Command>,
+        foreground_poll: Duration,
+        background_poll: Duration,
+        retry: Duration,
+    ) {
         let mut active = true;
         let mut status = None;
         let mut wait = Duration::ZERO;
@@ -240,42 +353,64 @@ impl Worker {
                 }
                 next = commands.recv_timeout(Duration::ZERO);
             }
-            let result = self.flush().and_then(|()| self.poll());
-            let now = match &result {
-                Ok(()) => Status::Reached,
-                Err(err) if transient(err) => Status::Unreachable,
-                Err(err) => Status::Failed(format!("{err:#}")),
-            };
-            if status.as_ref() != Some(&now) {
-                if let Err(err) = &result {
-                    log::warn!("sync: {err:#}");
-                }
-                status = Some(now.clone());
-                let _ = self.events.unbounded_send(Event::Status(now.clone()));
-            }
+            let now = self.step(&mut status);
             wait = match (now, active) {
-                (Status::Reached, true) => FOREGROUND_POLL,
-                (Status::Reached, false) => BACKGROUND_POLL,
-                _ => RETRY,
+                (Status::Reached, true) => foreground_poll,
+                (Status::Reached, false) => background_poll,
+                _ => retry,
             };
         }
     }
 
+    fn step(&mut self, status: &mut Option<Status>) -> Status {
+        let result = self.flush().and_then(|()| self.poll());
+        let now = match &result {
+            Ok(()) => Status::Reached,
+            Err(err) if transient(err) => Status::Unreachable,
+            Err(err) => Status::Failed(format!("{err:#}")),
+        };
+        if status.as_ref() != Some(&now) {
+            if let Err(err) = &result {
+                log::warn!("sync: {err:#}");
+            }
+            *status = Some(now.clone());
+            let _ = self.events.unbounded_send(Event::Status(now.clone()));
+        }
+        now
+    }
+
     /// Sends queued uploads and snapshots, oldest first.
     fn flush(&mut self) -> Result<()> {
+        self.drain_deletes()?;
         while let Some(command) = self.pending.front() {
             match command {
                 Command::Upload(batch) => {
-                    let seq = self.upload(batch.encode())?;
+                    let (seq, want_snapshot) = self.upload(batch.encode())?;
+                    // Notify Uploaded before WantSnapshot so the model records `seq`
+                    // in its `covers` map when building the snapshot.
                     let _ = self.events.unbounded_send(Event::Uploaded { seq });
+                    if want_snapshot {
+                        self.snapshot_wanted = true;
+                        let _ = self.events.unbounded_send(Event::WantSnapshot);
+                    }
                 }
                 Command::Snapshot { batch, covers } => {
                     self.snapshot(batch.encode(), covers.clone())?;
+                    self.pending_snapshot_key = None;
                     self.snapshot_wanted = false;
                 }
                 Command::Active(_) => {}
             }
             self.pending.pop_front();
+            self.drain_deletes()?;
+        }
+        Ok(())
+    }
+
+    fn drain_deletes(&mut self) -> Result<()> {
+        while let Some(key) = self.to_delete.front() {
+            self.remote.delete(key)?;
+            self.to_delete.pop_front();
         }
         Ok(())
     }
@@ -312,7 +447,7 @@ impl Worker {
         }
     }
 
-    fn upload(&mut self, batch: Vec<u8>) -> Result<u64> {
+    fn upload(&mut self, batch: Vec<u8>) -> Result<(u64, bool)> {
         let (head, _) = self.head()?;
         // Only this device advances its entry, so even a stale head has it right.
         let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
@@ -330,28 +465,46 @@ impl Worker {
                 })
                 .sum();
             if self.replace_head(head, etag)? {
-                if backlog >= SNAPSHOT_AFTER && !self.snapshot_wanted {
-                    self.snapshot_wanted = true;
-                    let _ = self.events.unbounded_send(Event::WantSnapshot);
-                }
-                return Ok(n);
+                let want_snapshot = backlog >= self.snapshot_after && !self.snapshot_wanted;
+                return Ok((n, want_snapshot));
             }
         }
     }
 
     fn snapshot(&mut self, batch: Vec<u8>, covers: Seen) -> Result<()> {
-        let key = format!("snap/{:016x}", getrandom::u64()?);
+        let key = match &self.pending_snapshot_key {
+            Some(existing) => existing.clone(),
+            None => {
+                let fresh = format!("snap/{:016x}", getrandom::u64()?);
+                self.pending_snapshot_key = Some(fresh.clone());
+                fresh
+            }
+        };
         self.remote.put(&key, &batch, Cond::None)?;
         loop {
             let (mut head, etag) = self.head()?;
             let old = head.snapshot.clone();
+            if old.as_ref().is_some_and(|s| s.key == key) {
+                // Our previous attempt already committed `head` before its response was lost.
+                // Ensure all covered logs are queued for deletion (DELETE is idempotent).
+                for (&device, &n) in &covers {
+                    for k in 1..=n {
+                        self.to_delete.push_back(log_key(device, k));
+                    }
+                }
+                return Ok(());
+            }
             let old_covers = old.as_ref().map(|s| s.covers.clone()).unwrap_or_default();
-            if old_covers
+            let superseded = old_covers
                 .iter()
                 .any(|(device, n)| covers.get(device).is_none_or(|c| c < n))
-            {
-                // Someone else's newer snapshot got there first.
-                self.remote.delete(&key)?;
+                || (old.is_some()
+                    && covers
+                        .iter()
+                        .all(|(device, n)| old_covers.get(device).is_some_and(|c| c >= n)));
+            if superseded {
+                // Someone else's newer or equivalent snapshot got there first.
+                self.to_delete.push_back(key);
                 return Ok(());
             }
             head.snapshot = Some(Snapshot {
@@ -364,11 +517,11 @@ impl Worker {
             for (&device, &n) in &covers {
                 let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
                 for k in from..=n {
-                    self.remote.delete(&log_key(device, k))?;
+                    self.to_delete.push_back(log_key(device, k));
                 }
             }
             if let Some(old) = old {
-                self.remote.delete(&old.key)?;
+                self.to_delete.push_back(old.key);
             }
             return Ok(());
         }
@@ -378,8 +531,14 @@ impl Worker {
     fn poll(&mut self) -> Result<()> {
         let cached = self.head.as_ref().map(|(_, etag)| etag.clone());
         let head: Head = match self.remote.get("head", cached.as_deref())? {
-            Got::NotModified => return Ok(()),
-            Got::Missing => return Ok(()),
+            Got::NotModified => match &self.head {
+                Some((head, _)) => head.clone(),
+                None => return Ok(()),
+            },
+            Got::Missing => {
+                self.head = None;
+                return Ok(());
+            }
             Got::Found(bytes, etag) => {
                 let head: Head = serde_json::from_slice(&bytes)?;
                 self.head = Some((head.clone(), etag));
@@ -391,6 +550,7 @@ impl Worker {
         let behind = |seen: &Seen, device: &u64, n: &u64| {
             *device != self.device && seen.get(device).copied().unwrap_or(0) < *n
         };
+        let mut stale = false;
         if let Some(snapshot) = &head.snapshot
             && snapshot.covers.iter().any(|(d, n)| behind(&seen, d, n))
         {
@@ -403,21 +563,26 @@ impl Worker {
                     }
                 }
                 // Replaced meanwhile; the next poll reads the new head.
-                _ => self.head = None,
+                _ => {
+                    self.head = None;
+                    stale = true;
+                }
             }
         }
-        'devices: for (&device, &n) in &head.logs {
-            while behind(&seen, &device, &n) {
-                let k = seen.get(&device).copied().unwrap_or(0) + 1;
-                match self.remote.get(&log_key(device, k), None)? {
-                    Got::Found(bytes, _) => {
-                        batches.push(Batch::decode(&bytes)?);
-                        seen.insert(device, k);
-                    }
-                    // Compacted into a snapshot meanwhile.
-                    _ => {
-                        self.head = None;
-                        break 'devices;
+        if !stale {
+            'devices: for (&device, &n) in &head.logs {
+                while behind(&seen, &device, &n) {
+                    let k = seen.get(&device).copied().unwrap_or(0) + 1;
+                    match self.remote.get(&log_key(device, k), None)? {
+                        Got::Found(bytes, _) => {
+                            batches.push(Batch::decode(&bytes)?);
+                            seen.insert(device, k);
+                        }
+                        // Compacted into a snapshot meanwhile.
+                        _ => {
+                            self.head = None;
+                            break 'devices;
+                        }
                     }
                 }
             }
@@ -452,7 +617,7 @@ struct Remote {
 }
 
 impl Remote {
-    fn new(code: &SyncCode) -> Result<Self> {
+    fn new_with_timeout(code: &SyncCode, timeout: Duration) -> Result<Self> {
         let endpoint = code.endpoint.parse().context("sync endpoint")?;
         Ok(Self {
             bucket: Bucket::new(endpoint, UrlStyle::Path, code.bucket.clone(), "auto")?,
@@ -461,7 +626,7 @@ impl Remote {
             cipher: XChaCha20Poly1305::new(&code.key()?.into()),
             agent: ureq::Agent::config_builder()
                 .http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(30)))
+                .timeout_global(Some(timeout))
                 .build()
                 .into(),
         })
@@ -517,6 +682,7 @@ impl Remote {
         match response.status().as_u16() {
             200 => Ok(Some(etag(&response)?)),
             412 => Ok(None),
+            409 if !matches!(cond, Cond::None) => Ok(None),
             status => Err(HttpStatus(status)).context(format!("writing {key}")),
         }
     }
