@@ -120,7 +120,7 @@ impl Model {
 
     /// Starts syncing with the bucket in `code`.
     fn start_sync(&mut self, code: SyncCode, cx: &mut App) -> Result<()> {
-        let bucket = format!("{}/{}/{}", code.endpoint, code.bucket, code.prefix);
+        let bucket = code.bucket_id()?;
         let saved = self
             .store
             .read_sync_state()
@@ -220,7 +220,7 @@ impl Model {
             match doc.export(ExportMode::updates(&from)) {
                 Ok(bytes) => {
                     batch.0.push((key, bytes));
-                    session.sent.insert(key, to.clone());
+                    session.sent.entry(key).or_default().merge(&to);
                     versions.push((key, to));
                 }
                 Err(err) => log::error!("sync: exporting {key:?}: {err:#}"),

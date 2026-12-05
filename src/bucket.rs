@@ -16,7 +16,10 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
 use futures::channel::mpsc::UnboundedSender;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle, actions};
 use serde::{Deserialize, Serialize};
@@ -81,6 +84,25 @@ impl SyncCode {
             bail!("sync bucket is empty");
         }
         Ok(bucket)
+    }
+
+    pub fn bucket_id(&self) -> Result<String> {
+        let cipher = XChaCha20Poly1305::new(&self.key()?.into());
+        let mut aad = Vec::from(b"quickedit-bucket-id-v1".as_slice());
+        for field in [&self.endpoint, &self.bucket, &self.prefix] {
+            aad.extend((field.len() as u64).to_le_bytes());
+            aad.extend(field.as_bytes());
+        }
+        let tag = cipher
+            .encrypt(
+                XNonce::from_slice(&[0u8; 24]),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow!("computing bucket id failed"))?;
+        Ok(URL_SAFE_NO_PAD.encode(tag))
     }
 
     #[cfg(test)]

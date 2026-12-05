@@ -1644,6 +1644,234 @@ fn workspace_rebuild_corruption_deduplicates_and_converges(tc: TestCase) {
     assert_eq!(canon(&final1), canon(&final2));
 }
 
+/// Verifies `SyncCode::bucket_id` deterministically binds `(endpoint, bucket, prefix, key)`:
+/// rotating the key or moving boundaries between endpoint/bucket/prefix MUST produce a
+/// distinct ID so `SyncState` is never reused across rotated keys or colliding prefixes.
+#[hegel::test(test_cases = 50)]
+fn sync_code_bucket_id_binds_all_fields_and_key(tc: TestCase) {
+    let key1: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let mut key2: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    if key2 == key1 {
+        key2[0] ^= 1;
+    }
+    let host = tc.draw(gs::text().alphabet("abcdefghijklmnopqrstuvwxyz0123456789").min_size(1).max_size(10));
+    let bucket1 = tc.draw(gs::text().alphabet("abcdefghijklmnopqrstuvwxyz0123456789-").min_size(1).max_size(10));
+    let prefix1 = tc.draw(gs::text().alphabet("abcdefghijklmnopqrstuvwxyz0123456789/").max_size(12));
+
+    let endpoint = format!("https://{host}.example.com");
+    let code1 = SyncCode::for_test(endpoint.clone(), bucket1.clone(), prefix1.clone(), key1);
+    let code1_dup = SyncCode::for_test(endpoint.clone(), bucket1.clone(), prefix1.clone(), key1);
+    let id1 = code1.bucket_id().expect("bucket_id");
+    assert_eq!(id1, code1_dup.bucket_id().expect("bucket_id deterministic"));
+
+    // Rotating the key on the exact same endpoint/bucket/prefix MUST produce a new ID.
+    let rotated = SyncCode::for_test(endpoint.clone(), bucket1.clone(), prefix1.clone(), key2);
+    assert_ne!(
+        id1,
+        rotated.bucket_id().expect("rotated bucket_id"),
+        "rotating the sync key must change bucket_id"
+    );
+
+    // Changing prefix or bucket changes bucket_id.
+    let diff_prefix = SyncCode::for_test(
+        endpoint.clone(),
+        bucket1.clone(),
+        format!("{prefix1}x"),
+        key1,
+    );
+    assert_ne!(id1, diff_prefix.bucket_id().expect("diff_prefix bucket_id"));
+
+    // Ambiguous slash boundaries between endpoint, bucket, and prefix must never collide.
+    let a = SyncCode::for_test(
+        format!("https://{host}.example.com/a"),
+        "b".into(),
+        "c".into(),
+        key1,
+    );
+    let b = SyncCode::for_test(
+        format!("https://{host}.example.com"),
+        "a/b".into(),
+        "c".into(),
+        key1,
+    );
+    let c = SyncCode::for_test(
+        format!("https://{host}.example.com"),
+        "a".into(),
+        "b/c".into(),
+        key1,
+    );
+    let id_a = a.bucket_id().expect("id_a");
+    let id_b = b.bucket_id().expect("id_b");
+    let id_c = c.bucket_id().expect("id_c");
+    assert_ne!(id_a, id_b);
+    assert_ne!(id_b, id_c);
+    assert_ne!(id_a, id_c);
+}
+
+/// Regression test: legacy plain-text notes containing `\r\n` or bare `\r` converted via
+/// `note_from_text` must normalize line endings to match Zed's `text::Buffer` so subsequent
+/// `mirror_buffer_edits` calls stay in exact lockstep (and return `true` iff edits existed).
+#[hegel::test(test_cases = 50)]
+fn note_from_text_normalizes_crlf_and_stays_locked_with_text_buffer(tc: TestCase) {
+    let raw = tc.draw(
+        gs::text()
+            .alphabet("abcé日本語🚀\r\n ")
+            .min_size(1)
+            .max_size(80),
+    );
+    let converted = note_from_text(raw.as_bytes())
+        .expect("note_from_text")
+        .expect("plain text should convert");
+    let note = LoroDoc::new();
+    note.import(&converted).expect("import converted note");
+    let initial = note.get_text("text").to_string();
+    assert!(
+        !initial.contains('\r'),
+        "note_from_text must normalize CR/CRLF line endings, got {initial:?}"
+    );
+
+    let mut buffer = text::Buffer::new(
+        text::ReplicaId::LOCAL,
+        text::BufferId::new(1).unwrap(),
+        initial.clone(),
+    );
+    let edits = buffer.subscribe();
+    assert_eq!(buffer.text(), initial);
+
+    // Calling mirror_buffer_edits with no edits must return Ok(false).
+    assert!(
+        !crate::model::mirror_buffer_edits(&buffer, &edits, &note).unwrap(),
+        "mirror_buffer_edits should report false when no edits exist"
+    );
+
+    // Apply random edits including CRLF insertions and verify exact lockstep.
+    let rounds = tc.draw(gs::integers::<usize>().min_value(1).max_value(10));
+    for _ in 0..rounds {
+        let cur = buffer.text();
+        let boundaries: Vec<usize> = cur
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(cur.len()))
+            .collect();
+        let a = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(boundaries.len() - 1),
+        );
+        let b = tc.draw(
+            gs::integers::<usize>()
+                .min_value(a)
+                .max_value(boundaries.len() - 1),
+        );
+        let ins = tc.draw(gs::text().alphabet("xy🚀\r\n").max_size(10));
+        let start = boundaries[a];
+        let end = boundaries[b];
+        if start == end && ins.is_empty() {
+            continue;
+        }
+        buffer.edit([(start..end, ins)]);
+        let applied = crate::model::mirror_buffer_edits(&buffer, &edits, &note)
+            .expect("mirror_buffer_edits");
+        assert!(applied, "mirror_buffer_edits should report true after edit");
+        assert!(
+            !crate::model::mirror_buffer_edits(&buffer, &edits, &note).unwrap(),
+            "second call with no new edits must report false"
+        );
+        assert_eq!(
+            note.get_text("text").to_string(),
+            buffer.text(),
+            "LoroDoc drifted from text::Buffer after CRLF note_from_text + edit"
+        );
+    }
+}
+
+/// Multi-threaded concurrency stress test for `Store::save_state`: 8 threads concurrently
+/// race `save_state` calls with paired `(state, workspace)` snapshots; every call must
+/// succeed without `.tmp` collisions or corruption, and the final on-disk `state.qe` and
+/// `workspace.qe` must both decrypt cleanly and match the same write generation.
+#[test]
+fn store_concurrent_save_state_ordering_and_integrity() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "quick-edit-concurrent-store-{}",
+        getrandom::u64().unwrap()
+    ));
+    let key = [0x6D; 32];
+    let store = crate::store::Store::open_for_test(tmp.clone(), key).expect("open_for_test");
+
+    let threads = 8usize;
+    let iters = 20usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let counter = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let store = store.clone();
+        let barrier = barrier.clone();
+        let counter = counter.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..iters {
+                let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let win_id = (t as u64 + 1) * 1000 + i as u64 + 1;
+                let tab_id = win_id * 10 + 1;
+                let st = State {
+                    activation_counter: seq,
+                    windows: vec![WindowState {
+                        id: win_id,
+                        tabs: vec![TabState {
+                            id: tab_id,
+                            title: format!("seq-{seq}"),
+                            ..Default::default()
+                        }],
+                        active_tab: tab_id,
+                        open: true,
+                        bounds: None,
+                        last_activated: seq,
+                    }],
+                    archived: Vec::new(),
+                    last_save_dir: None,
+                };
+                let mut ws = Workspace::load(None).unwrap();
+                ws.update(&st).unwrap();
+                let st_bytes = serde_json::to_vec(&st).unwrap();
+                let ws_bytes = ws.snapshot().unwrap();
+                store
+                    .save_state(&st_bytes, &ws_bytes)
+                    .expect("concurrent save_state must never fail");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("writer thread panicked");
+    }
+
+    let loaded_state = store.load_state().expect("load_state after concurrent writes");
+    let ws_bytes = store
+        .read_workspace()
+        .expect("workspace.qe must be intact after concurrent writes");
+    let ws = Workspace::load(Some(&ws_bytes)).expect("Workspace::load");
+    let projected = ws.project(State::default());
+
+    assert_eq!(loaded_state.windows.len(), 1);
+    assert_eq!(projected.windows.len(), 1);
+    assert_eq!(
+        loaded_state.windows[0].id, projected.windows[0].id,
+        "state.qe and workspace.qe tore across different concurrent writes!"
+    );
+    assert_eq!(
+        loaded_state.windows[0].tabs[0].id, projected.windows[0].tabs[0].id,
+        "tab id mismatch between state.qe and workspace.qe!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
 
 
 

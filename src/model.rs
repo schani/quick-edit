@@ -107,7 +107,19 @@ impl Doc {
 
     fn set_loaded(&mut self, text: String, cx: &mut Context<Self>) {
         self.word_count = count_words(&text);
+        let had_cr = text.contains('\r');
         let buffer = cx.new(|cx| Buffer::local(text, cx));
+        if had_cr {
+            // `text::Buffer` normalizes `\r\n` and `\r` to `\n`; align the Loro text
+            // immediately so future `mirror_buffer_edits` byte offsets stay exact.
+            let normalized = buffer.read(cx).text();
+            let _ = self
+                .note
+                .get_text(TEXT)
+                .update(&normalized, Default::default());
+            self.note.commit();
+            self.dirty = true;
+        }
         self.edits = Some(buffer.update(cx, |buffer, _| buffer.subscribe()));
         self._buffer_subscription = Some(cx.subscribe(&buffer, |this, _, event, cx| {
             if let BufferEvent::Edited { .. } = event {
@@ -161,8 +173,11 @@ impl Doc {
     }
 
     fn edited(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = self.mirror_edits(cx) {
-            log::error!("recording edits to doc {}: {err:#}", self.id);
+        match self.mirror_edits(cx) {
+            // `apply_remote` already consumed its own buffer edits and saved.
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(err) => log::error!("recording edits to doc {}: {err:#}", self.id),
         }
         if !self.dirty {
             self.dirty = true;
@@ -196,7 +211,8 @@ impl Doc {
         if let Some(err) = &self.load_error {
             return Err(anyhow!("not loaded: {err}"));
         }
-        self.mirror_edits(cx)?;
+        let had_local_edits = self.mirror_edits(cx)?;
+        let notify_sync = self.dirty || had_local_edits;
         let before = self.note.state_frontiers();
         let status = self.note.import_batch(updates)?;
         let text = self.note.get_text(TEXT);
@@ -212,7 +228,9 @@ impl Doc {
                 })
                 .collect::<Vec<_>>();
             buffer.update(cx, |buffer, cx| {
-                buffer.edit(edits, None, cx);
+                if !edits.is_empty() {
+                    buffer.edit(edits, None, cx);
+                }
                 let new = text.to_string();
                 if buffer.text() != new {
                     log::error!("doc {}: remote edits didn't line up; replacing", self.id);
@@ -226,20 +244,25 @@ impl Doc {
             self.update_title(cx);
         }
         self.dirty = true;
-        self.save(cx);
+        self.persist(notify_sync, cx);
         Ok(status.success)
     }
 
     /// Applies the buffer's edits since the last call to the note.
-    fn mirror_edits(&mut self, cx: &App) -> Result<()> {
+    /// Returns whether any edits were applied.
+    fn mirror_edits(&mut self, cx: &App) -> Result<bool> {
         let (Some(buffer), Some(edits)) = (&self.buffer, &self.edits) else {
-            return Ok(());
+            return Ok(false);
         };
         mirror_buffer_edits(buffer.read(cx), edits, &self.note)
     }
 
     /// Persists pending edits now.
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        self.persist(true, cx);
+    }
+
+    fn persist(&mut self, emit_saved: bool, cx: &mut Context<Self>) {
         self.pending_save = None;
         if self.dirty {
             self.dirty = false;
@@ -264,7 +287,11 @@ impl Doc {
                     .and_then(|bytes| self.store.write_doc(self.id, &bytes))
             };
             match result {
-                Ok(()) => cx.emit(DocEvent::Saved),
+                Ok(()) => {
+                    if emit_saved {
+                        cx.emit(DocEvent::Saved);
+                    }
+                }
                 Err(err) => {
                     log::error!("saving doc {}: {err:#}", self.id);
                     self.dirty = true;
@@ -313,14 +340,19 @@ pub(crate) fn byte_edits(old: &str, deltas: &[TextDelta]) -> Vec<(std::ops::Rang
 }
 
 /// Applies `edits` recorded on `buffer` into `note`'s text container.
+/// Returns whether any edits were applied.
 pub(crate) fn mirror_buffer_edits(
     buffer: &text::Buffer,
     edits: &text::Subscription<usize>,
     note: &LoroDoc,
-) -> Result<()> {
+) -> Result<bool> {
+    let edits = edits.consume().into_inner();
+    if edits.is_empty() {
+        return Ok(false);
+    }
     let text = note.get_text(TEXT);
     // Edits are in order and don't overlap, so each one starts at its new offset.
-    for edit in edits.consume().into_inner() {
+    for edit in edits {
         if !edit.old.is_empty() {
             text.delete_utf8(edit.new.start, edit.old.len())?;
         }
@@ -330,7 +362,7 @@ pub(crate) fn mirror_buffer_edits(
         }
     }
     note.commit();
-    Ok(())
+    Ok(true)
 }
 
 pub struct Model {
@@ -847,8 +879,10 @@ pub(crate) fn note_from_text(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if bytes.starts_with(b"loro") && LoroDoc::new().import(bytes).is_ok() {
         return Ok(None);
     }
+    let mut text = std::str::from_utf8(bytes)?.to_string();
+    text::LineEnding::normalize(&mut text);
     let note = LoroDoc::new();
-    note.get_text(TEXT).insert(0, std::str::from_utf8(bytes)?)?;
+    note.get_text(TEXT).insert(0, &text)?;
     note.commit();
     Ok(Some(note.export(ExportMode::Snapshot)?))
 }

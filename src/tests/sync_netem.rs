@@ -3027,5 +3027,395 @@ fn hegel_netem_large_multi_chunk_notes_and_snapshots(tc: TestCase) {
     );
 }
 
+/// Tests HTTP `304 Not Modified` cached-head resumption after a mid-poll failure over `tokio-netem`:
+/// 1. Device A uploads `N` batches (`log/A/1..=N`).
+/// 2. Device B polls: `GET head` succeeds (caching `head` + ETag), then an injected fault
+///    (`503`, `429`, or `TruncateGetBody`) interrupts downloading `log/A/k` mid-poll.
+/// 3. On the next poll, `GET head` with `If-None-Match` receives `304 Not Modified` from S3.
+/// 4. Device B MUST still download the remaining `log/A/k..=N` from its cached `head` and
+///    converge to exact oracle equality.
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_304_not_modified_resumes_interrupted_poll(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed, 50);
+    let mut dev_b = Device::new(2, &bucket, seed.wrapping_add(1), 50);
+
+    let oracle = LoroDoc::new();
+    let batch_count = tc.draw(gs::integers::<usize>().min_value(2).max_value(5));
+    for i in 0..batch_count {
+        let chunk = tc.draw(
+            gs::text()
+                .alphabet("abcé日本語🚀\n ")
+                .min_size(1)
+                .max_size(24),
+        );
+        let doc = dev_a.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let len = text.len_unicode();
+        text.insert(len, &format!("[{i}:{chunk}]")).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        oracle.import(&upd).unwrap();
+        dev_a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev_a.step(), Status::Reached);
+    }
+
+    // Interrupt Device B mid-poll while downloading one of Device A's log batches (after `GET head`
+    // has already succeeded and cached the ETag!).
+    let fail_k = tc.draw(gs::integers::<usize>().min_value(1).max_value(batch_count)) as u64;
+    let target_key = format!("{TEST_PREFIX}{}", log_key(1, fail_k));
+    match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+        0 => bucket.inject_fault(ServerFault::HttpStatus {
+            method: Some("GET"),
+            key_prefix: target_key,
+            status: 503,
+        }),
+        1 => bucket.inject_fault(ServerFault::HttpStatus {
+            method: Some("GET"),
+            key_prefix: target_key,
+            status: 429,
+        }),
+        _ => bucket.inject_fault(ServerFault::TruncateGetBody {
+            key_prefix: target_key,
+        }),
+    }
+
+    dev_b.link.slice_bytes.set(64);
+    let first = dev_b.step();
+    assert_eq!(
+        first,
+        Status::Unreachable,
+        "interrupted mid-poll fetch must report Unreachable"
+    );
+    assert!(
+        dev_b.note_text(1).is_empty(),
+        "interrupted poll must not emit partial batches"
+    );
+
+    // Next poll hits the unchanged `head` -> S3 MUST serve `304 Not Modified`, and Worker MUST
+    // still fetch `log/1/1..=N` using the cached `head` and converge!
+    let nm_before = bucket.not_modified_count();
+    let second = dev_b.step();
+    assert_eq!(second, Status::Reached);
+    assert!(
+        bucket.not_modified_count() > nm_before,
+        "expected S3 to serve HTTP 304 Not Modified on cached head retry"
+    );
+    assert_eq!(
+        dev_b.note_text(1),
+        oracle.get_text("text").to_string(),
+        "Device B failed to resume interrupted poll after 304 Not Modified"
+    );
+}
+
+/// Tests validly-encrypted (passes XChaCha20-Poly1305 AEAD!) but structurally corrupt bucket
+/// objects over real `tokio-netem` TCP links:
+/// - mode 0: corrupt JSON in `head`
+/// - mode 1: truncated `Batch` framing in `log/<d>/1`
+/// - mode 2: unknown document tag (`99`) in `Batch` in `log/<d>/1`
+/// - mode 3: truncated `Batch` framing in `snap/<id>`
+/// - mode 4: corrupt Loro bytes inside a valid `Batch` in `log/<d>/1` (model-layer rejection)
+/// Verifies no panics, `Status::Failed` (not `Reached`/`Unreachable`) for framing/JSON errors,
+/// untouched local state, and untouched on-disk notes on corrupt Loro payloads.
+#[hegel::test(test_cases = 20)]
+fn hegel_netem_corrupt_bucket_payloads_fail_cleanly(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(4));
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    let seal_obj = |rel_key: &str, plaintext: &[u8]| {
+        let sealed = crate::store::seal_with(&cipher, plaintext, rel_key.as_bytes()).unwrap();
+        bucket.put_raw(format!("{TEST_PREFIX}{rel_key}"), sealed);
+    };
+
+    let mut dev = Device::new(2, &bucket, seed, 50);
+    // Give Device 2 an existing local note so we can prove corrupt remote payloads never clobber it.
+    let local_text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+    {
+        let doc = dev.notes.get(&1).unwrap();
+        doc.get_text("text").insert(0, &local_text).unwrap();
+        doc.commit();
+    }
+
+    match mode {
+        0 => {
+            // Validly encrypted `head` containing garbage JSON.
+            seal_obj("head", b"{not valid json!!!");
+            let st = dev.step();
+            assert!(
+                matches!(st, Status::Failed(_)),
+                "corrupt head JSON must yield Status::Failed, got {st:?}"
+            );
+            assert!(dev.seen.is_empty());
+            assert_eq!(dev.note_text(1), local_text);
+        }
+        1 => {
+            // Valid `head` pointing to `log/1/1`, which contains truncated Batch bytes.
+            let mut logs = Seen::new();
+            logs.insert(1, 1);
+            let head = Head {
+                logs,
+                snapshot: None,
+            };
+            seal_obj("head", &serde_json::to_vec(&head).unwrap());
+            // Tag 1 + id (8 bytes) + len=100 (8 bytes) + only 3 payload bytes!
+            let mut bad_batch = vec![1u8];
+            bad_batch.extend(1u64.to_le_bytes());
+            bad_batch.extend(100u64.to_le_bytes());
+            bad_batch.extend([1, 2, 3]);
+            seal_obj(&log_key(1, 1), &bad_batch);
+
+            let st = dev.step();
+            assert!(
+                matches!(st, Status::Failed(_)),
+                "truncated log Batch must yield Status::Failed, got {st:?}"
+            );
+            assert!(dev.seen.is_empty());
+            assert_eq!(dev.note_text(1), local_text);
+        }
+        2 => {
+            // Valid `head` pointing to `log/1/1`, which contains an unknown DocKey tag (99).
+            let mut logs = Seen::new();
+            logs.insert(1, 1);
+            let head = Head {
+                logs,
+                snapshot: None,
+            };
+            seal_obj("head", &serde_json::to_vec(&head).unwrap());
+            let mut bad_batch = vec![99u8];
+            bad_batch.extend(1u64.to_le_bytes());
+            bad_batch.extend(2u64.to_le_bytes());
+            bad_batch.extend([0xAA, 0xBB]);
+            seal_obj(&log_key(1, 1), &bad_batch);
+
+            let st = dev.step();
+            assert!(
+                matches!(st, Status::Failed(_)),
+                "unknown DocKey tag in Batch must yield Status::Failed, got {st:?}"
+            );
+            assert!(dev.seen.is_empty());
+            assert_eq!(dev.note_text(1), local_text);
+        }
+        3 => {
+            // Valid `head` pointing to a snapshot containing truncated Batch bytes.
+            let mut covers = Seen::new();
+            covers.insert(1, 1);
+            let head = Head {
+                logs: covers.clone(),
+                snapshot: Some(crate::bucket::Snapshot {
+                    key: "snap/000000000000dead".into(),
+                    covers,
+                }),
+            };
+            seal_obj("head", &serde_json::to_vec(&head).unwrap());
+            seal_obj("snap/000000000000dead", &[0u8, 1, 2, 3]); // truncated header
+
+            let st = dev.step();
+            assert!(
+                matches!(st, Status::Failed(_)),
+                "truncated snapshot Batch must yield Status::Failed, got {st:?}"
+            );
+            assert!(dev.seen.is_empty());
+            assert_eq!(dev.note_text(1), local_text);
+        }
+        _ => {
+            // Valid `head` + valid `Batch` framing, but corrupt Loro bytes for Note 1.
+            let mut logs = Seen::new();
+            logs.insert(1, 1);
+            let head = Head {
+                logs,
+                snapshot: None,
+            };
+            seal_obj("head", &serde_json::to_vec(&head).unwrap());
+            let batch = Batch(vec![(DocKey::Note(1), b"not-valid-loro-bytes".to_vec())]);
+            seal_obj(&log_key(1, 1), &batch.encode());
+
+            // Worker decodes the batch framing and emits Event::Remote; verify real
+            // `apply_to_stored_note` rejects the corrupt Loro bytes cleanly without touching disk!
+            let tmp = std::env::temp_dir().join(format!(
+                "quick-edit-corrupt-loro-{}",
+                getrandom::u64().unwrap()
+            ));
+            let store = crate::store::Store::open_for_test(tmp.clone(), [0x77; 32]).unwrap();
+            let existing = LoroDoc::new();
+            existing.get_text("text").insert(0, &local_text).unwrap();
+            existing.commit();
+            store
+                .write_doc(1, &existing.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+
+            let link = bucket.new_netem_link(seed.wrapping_add(9));
+            let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+            let (tx, mut rx) = mpsc::unbounded();
+            let mut worker =
+                Worker::new_for_test(&code, 2, Seen::new(), tx, 50, Duration::from_secs(2))
+                    .unwrap();
+            let mut wstatus = None;
+            assert_eq!(worker.step_once(&mut wstatus), Status::Reached);
+
+            let mut received_updates = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let Event::Remote { batches, .. } = ev {
+                    for (k, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                        if k == DocKey::Note(1) {
+                            received_updates.push(bytes);
+                        }
+                    }
+                }
+            }
+            assert_eq!(received_updates.len(), 1);
+            assert!(
+                crate::model::apply_to_stored_note(&store, 1, &received_updates).is_err(),
+                "corrupt Loro bytes must return Err from apply_to_stored_note"
+            );
+            // Existing on-disk note must remain completely intact!
+            let still_there = LoroDoc::new();
+            still_there
+                .import(&store.read_doc(1).unwrap().unwrap())
+                .unwrap();
+            assert_eq!(still_there.get_text("text").to_string(), local_text);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+}
+
+/// End-to-end key rotation over `tokio-netem`:
+/// Devices A & B sync notes under `key1` on `(endpoint, bucket, prefix)`.
+/// Then the bucket is rotated to `key2` on the EXACT same `(endpoint, bucket, prefix)`.
+/// Because `SyncCode::bucket_id()` binds the encryption key, both devices detect the new
+/// bucket identity, reset their `SyncState` (`seen`/`uploaded`/`known`), re-upload their
+/// local notes under `key2`, and converge completely under `key2` with `tokio-netem` faults!
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_key_rotation_same_prefix_resyncs_cleanly(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let key1: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let mut key2: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    if key2 == key1 {
+        key2[0] ^= 0xFF;
+    }
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new_with_config(1, &bucket, TEST_PREFIX, key1, seed, 3);
+    let mut dev_b = Device::new_with_config(2, &bucket, TEST_PREFIX, key1, seed.wrapping_add(1), 3);
+
+    let text_a1 = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(25));
+    let text_b1 = tc.draw(gs::text().alphabet("xyz日本語\n").min_size(1).max_size(25));
+    {
+        let doc = dev_a.notes.get(&1).unwrap();
+        doc.get_text("text").insert(0, &text_a1).unwrap();
+        doc.commit();
+    }
+    dev_a.enqueue_upload(DocKey::Note(1));
+    {
+        let doc = dev_b.notes.get(&2).unwrap();
+        doc.get_text("text").insert(0, &text_b1).unwrap();
+        doc.commit();
+    }
+    dev_b.enqueue_upload(DocKey::Note(2));
+
+    for _ in 0..10 {
+        let _ = dev_a.step();
+        let _ = dev_b.step();
+    }
+    assert_eq!(dev_b.note_text(1), text_a1);
+    assert_eq!(dev_a.note_text(2), text_b1);
+
+    // Rotate key on the exact same (endpoint, bucket, prefix)!
+    let old_code_a = dev_a.link.sync_code(TEST_BUCKET, TEST_PREFIX, key1);
+    let new_code_a = dev_a.link.sync_code(TEST_BUCKET, TEST_PREFIX, key2);
+    assert_ne!(
+        old_code_a.bucket_id().unwrap(),
+        new_code_a.bucket_id().unwrap(),
+        "key rotation on same endpoint/bucket/prefix must produce a distinct bucket_id"
+    );
+
+    // Wipe bucket for the new key & make an offline edit on Device A before switching keys.
+    bucket.clear_objects();
+    let text_a2 = tc.draw(gs::text().alphabet("12345é").min_size(1).max_size(15));
+    {
+        let doc = dev_a.notes.get(&3).unwrap();
+        doc.get_text("text").insert(0, &text_a2).unwrap();
+        doc.commit();
+    }
+
+    // Simulate `Model::start_sync` resetting `SyncState` when `saved.bucket != code.bucket_id()`.
+    let rebind_key = |dev: &mut Device, new_device_id: u64| {
+        dev.id = new_device_id;
+        dev.key = key2;
+        dev.seen.clear();
+        dev.uploaded = 0;
+        dev.known.clear();
+        dev.sent.clear();
+        dev.in_flight.clear();
+        dev.worker_status = None;
+        let code = dev.link.sync_code(TEST_BUCKET, TEST_PREFIX, key2);
+        let (tx, rx) = mpsc::unbounded();
+        dev.worker = Worker::new_for_test(
+            &code,
+            dev.id,
+            Seen::new(),
+            tx,
+            3,
+            Duration::from_millis(1200),
+        )
+        .unwrap();
+        dev.events = rx;
+        // Just like `Model::start_sync`, enqueue all local docs for upload to the new bucket.
+        for id in NOTE_IDS {
+            dev.enqueue_upload(DocKey::Note(id));
+        }
+    };
+
+    rebind_key(&mut dev_a, 101);
+    rebind_key(&mut dev_b, 102);
+
+    // Also add a new edit on Device B under key2 while applying netem slicing + transient 503.
+    let text_b2 = tc.draw(gs::text().alphabet("ghijk").min_size(1).max_size(15));
+    {
+        let doc = dev_b.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let len = text.len_unicode();
+        text.insert(len, &text_b2).unwrap();
+        doc.commit();
+    }
+    dev_b.enqueue_upload(DocKey::Note(1));
+    dev_a.link.slice_bytes.set(96);
+    dev_b.link.slice_bytes.set(96);
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: None,
+        key_prefix: TEST_PREFIX.into(),
+        status: 503,
+    });
+
+    for _ in 0..30 {
+        let sa = dev_a.step();
+        let sb = dev_b.step();
+        if sa == Status::Reached
+            && sb == Status::Reached
+            && dev_a.worker.pending_len() == 0
+            && dev_b.worker.pending_len() == 0
+            && NOTE_IDS.iter().all(|id| dev_a.note_text(*id) == dev_b.note_text(*id))
+        {
+            break;
+        }
+    }
+
+    let expected_note1 = format!("{text_a1}{text_b2}");
+    assert_eq!(dev_a.note_text(1), expected_note1);
+    assert_eq!(dev_b.note_text(1), expected_note1);
+    assert_eq!(dev_a.note_text(2), text_b1);
+    assert_eq!(dev_b.note_text(2), text_b1);
+    assert_eq!(dev_a.note_text(3), text_a2);
+    assert_eq!(dev_b.note_text(3), text_a2);
+
+    // Every object in the rotated bucket MUST decrypt under `key2` (and NOT `key1`) with no leaks!
+    let expected_keys = verify_prefix_objects(&bucket, TEST_PREFIX, key2, Some(key1));
+    let actual_keys: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual_keys, expected_keys);
+}
+
+
 
 

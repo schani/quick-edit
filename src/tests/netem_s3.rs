@@ -89,6 +89,7 @@ struct BucketState {
 pub struct S3Bucket {
     state: Arc<Mutex<BucketState>>,
     requests: Arc<AtomicU64>,
+    not_modified: Arc<AtomicU64>,
     addr: SocketAddr,
     _shutdown: Arc<ShutdownGuard>,
 }
@@ -108,10 +109,12 @@ impl S3Bucket {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(BucketState::default()));
         let requests = Arc::new(AtomicU64::new(0));
+        let not_modified = Arc::new(AtomicU64::new(0));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let state_bg = state.clone();
         let reqs_bg = requests.clone();
+        let nm_bg = not_modified.clone();
         let addr = runtime().block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -131,8 +134,9 @@ impl S3Bucket {
                             };
                             let state = state_bg.clone();
                             let reqs = reqs_bg.clone();
+                            let nm = nm_bg.clone();
                             tokio::spawn(async move {
-                                let _ = handle_s3_conn(stream, state, reqs).await;
+                                let _ = handle_s3_conn(stream, state, reqs, nm).await;
                             });
                         }
                     }
@@ -144,6 +148,7 @@ impl S3Bucket {
         Self {
             state,
             requests,
+            not_modified,
             addr,
             _shutdown: Arc::new(ShutdownGuard { tx: shutdown_tx }),
         }
@@ -165,8 +170,23 @@ impl S3Bucket {
         self.state.lock().unwrap().objects.clone()
     }
 
+    pub fn put_raw(&self, key: String, body: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        guard.etag_seq += 1;
+        let etag = format!("\"v{}\"", guard.etag_seq);
+        guard.objects.insert(key, StoredObject { body, etag });
+    }
+
+    pub fn clear_objects(&self) {
+        self.state.lock().unwrap().objects.clear();
+    }
+
     pub fn request_count(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
+    }
+
+    pub fn not_modified_count(&self) -> u64 {
+        self.not_modified.load(Ordering::Relaxed)
     }
 
     /// Creates a per-device `tokio-netem` TCP proxy pointing at this S3 bucket.
@@ -339,6 +359,7 @@ async fn handle_s3_conn(
     stream: TcpStream,
     state: Arc<Mutex<BucketState>>,
     requests: Arc<AtomicU64>,
+    not_modified: Arc<AtomicU64>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
@@ -430,6 +451,7 @@ async fn handle_s3_conn(
                 None => write_response(&mut stream, 404, None, &[]).await,
                 Some(mut obj) => {
                     if if_none_match.as_deref() == Some(obj.etag.as_str()) {
+                        not_modified.fetch_add(1, Ordering::Relaxed);
                         return write_response(&mut stream, 304, Some(&obj.etag), &[]).await;
                     }
                     match fault {
