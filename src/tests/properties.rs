@@ -4999,3 +4999,191 @@ fn hegel_workspace_update_arbitrary_permutations_and_idempotency(tc: TestCase) {
         check_projection_and_idempotency(&mut ws, &state);
     }
 }
+
+#[hegel::test(test_cases = 60)]
+fn hegel_suggested_filename_and_sync_status_label_invariants(tc: TestCase) {
+    let raw = tc.draw(
+        gs::text()
+            .alphabet("abcXYZ0123 ./\\:\0\n\r\t\x1b\x07…mdMDé🦀")
+            .min_size(0)
+            .max_size(120),
+    );
+    let name = crate::window_view::suggested_filename(&raw);
+    assert!(
+        name.to_ascii_lowercase().ends_with(".md"),
+        "suggested_filename must end with .md: {name:?} from {raw:?}"
+    );
+    assert!(
+        name.len() > 3,
+        "suggested_filename must have a non-empty stem: {name:?} from {raw:?}"
+    );
+    assert!(
+        !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control()),
+        "suggested_filename leaked unsafe or control char: {name:?} from {raw:?}"
+    );
+    assert!(
+        !name.starts_with('.') && !name.starts_with(char::is_whitespace),
+        "suggested_filename must not start with dot or whitespace: {name:?}"
+    );
+    assert_eq!(
+        crate::window_view::suggested_filename(&name),
+        name,
+        "suggested_filename must be idempotent: {name:?}"
+    );
+
+    let pending = tc.draw(gs::integers::<usize>().min_value(0).max_value(10));
+    for status in [
+        crate::model::SyncStatus::Connecting,
+        crate::model::SyncStatus::UpToDate,
+        crate::model::SyncStatus::Uploading(pending.max(1)),
+        crate::model::SyncStatus::Offline(pending),
+        crate::model::SyncStatus::Failed(raw.clone()),
+    ] {
+        let label = crate::window_view::sync_status_label(&status);
+        assert!(
+            !label.chars().any(char::is_control),
+            "sync_status_label leaked control char: {label:?}"
+        );
+        if matches!(status, crate::model::SyncStatus::Failed(_)) {
+            let suffix = label
+                .strip_prefix("Can't sync: ")
+                .expect("Failed label prefix");
+            assert!(
+                suffix.chars().count() <= 61,
+                "Failed label suffix exceeded 60 chars + ellipsis: {suffix:?}"
+            );
+            assert!(
+                !suffix.contains("  "),
+                "Failed label must collapse whitespace: {suffix:?}"
+            );
+        }
+    }
+}
+
+#[hegel::test(test_cases = 50)]
+fn hegel_state_normalize_idempotency_and_invariants(tc: TestCase) {
+    use crate::state::{BoundsMode, SavedBounds};
+
+    let mut state = State {
+        activation_counter: tc.draw(gs::integers::<u64>().min_value(0).max_value(50)),
+        windows: Vec::new(),
+        archived: Vec::new(),
+        last_save_dir: None,
+    };
+
+    let num_windows = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+    for _ in 0..num_windows {
+        let win_id = tc.draw(gs::integers::<u64>().min_value(0).max_value(4));
+        let num_tabs = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
+        let mut tabs = Vec::with_capacity(num_tabs);
+        for _ in 0..num_tabs {
+            let tab_id = tc.draw(gs::integers::<u64>().min_value(0).max_value(6));
+            let offset_kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+            let scroll_offset = match offset_kind {
+                0 => (0.0, 0.0),
+                1 => (f64::NAN, f64::INFINITY),
+                2 => (f64::NEG_INFINITY, 12.5),
+                _ => (4.0, -3.0),
+            };
+            tabs.push(TabState {
+                id: tab_id,
+                title: format!("t-{tab_id}"),
+                selection: (0, 0),
+                scroll_row: 0,
+                scroll_offset,
+            });
+        }
+        let bounds_kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+        let bounds = match bounds_kind {
+            0 => None,
+            1 => Some(SavedBounds {
+                mode: BoundsMode::Windowed,
+                x: 100.,
+                y: 100.,
+                width: 600.,
+                height: 400.,
+            }),
+            2 => Some(SavedBounds {
+                mode: BoundsMode::Maximized,
+                x: f32::NAN,
+                y: 0.,
+                width: 600.,
+                height: 400.,
+            }),
+            _ => Some(SavedBounds {
+                mode: BoundsMode::Fullscreen,
+                x: 10.,
+                y: 10.,
+                width: 50.,
+                height: 30.,
+            }),
+        };
+        state.windows.push(WindowState {
+            id: win_id,
+            tabs,
+            active_tab: tc.draw(gs::integers::<u64>().min_value(0).max_value(8)),
+            open: tc.draw(gs::booleans()),
+            bounds,
+            last_activated: tc.draw(gs::integers::<u64>().min_value(0).max_value(100)),
+        });
+    }
+
+    let num_archived = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+    for _ in 0..num_archived {
+        state.archived.push(ArchivedTab {
+            id: tc.draw(gs::integers::<u64>().min_value(0).max_value(8)),
+            archived_at: tc.draw(gs::integers::<u64>().min_value(0).max_value(1000)),
+        });
+    }
+
+    state.normalize();
+
+    let mut seen_windows = std::collections::HashSet::new();
+    let mut seen_tabs = std::collections::HashSet::new();
+    for w in &state.windows {
+        assert_ne!(w.id, 0, "normalized window id must be non-zero");
+        assert!(seen_windows.insert(w.id), "duplicate window id {}", w.id);
+        assert!(!w.tabs.is_empty(), "normalized window must have >= 1 tab");
+        assert!(
+            w.tabs.iter().any(|t| t.id == w.active_tab),
+            "active_tab {} missing from window {}",
+            w.active_tab,
+            w.id
+        );
+        assert!(
+            state.activation_counter >= w.last_activated,
+            "activation_counter must be >= last_activated"
+        );
+        if let Some(bounds) = w.bounds {
+            assert!(bounds.is_valid(), "invalid bounds survived normalize()");
+        }
+        for t in &w.tabs {
+            assert_ne!(t.id, 0, "normalized tab id must be non-zero");
+            assert!(seen_tabs.insert(t.id), "duplicate live tab id {}", t.id);
+            assert!(t.scroll_offset.0.is_finite() && t.scroll_offset.1.is_finite());
+        }
+    }
+    let mut seen_archived = std::collections::HashSet::new();
+    for a in &state.archived {
+        assert_ne!(a.id, 0, "normalized archived id must be non-zero");
+        assert!(
+            !seen_tabs.contains(&a.id),
+            "tab {} is both live and archived",
+            a.id
+        );
+        assert!(
+            seen_archived.insert(a.id),
+            "duplicate archived tab id {}",
+            a.id
+        );
+    }
+
+    // Strict idempotency: a second normalize() must leave the serialized State byte-identical.
+    let before = serde_json::to_vec(&state).expect("serialize normalized state");
+    state.normalize();
+    let after = serde_json::to_vec(&state).expect("re-serialize normalized state");
+    assert_eq!(before, after, "State::normalize must be strictly idempotent");
+}
+
