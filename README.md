@@ -50,6 +50,9 @@ script/bundle            # builds and signs target/release/QuickEdit.app
 open target/release/QuickEdit.app
 ```
 
+`make run` rebuilds and relaunches; `make install` installs `QuickEdit.app` into
+`~/Applications` (override with `APP_DIR`).
+
 `script/bundle` signs with your first "Apple Development" identity (override with
 `QUICK_EDIT_SIGN_IDENTITY`). A stable signature matters: Keychain access grants are tied
 to it, so an ad-hoc signed build asks for Keychain access again after every rebuild.

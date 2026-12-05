@@ -5,6 +5,7 @@ APP_ID := app.quickedit.QuickEdit
 
 ifeq ($(UNAME),Darwin)
 APP := target/release/QuickEdit.app
+APP_DIR ?= $(HOME)/Applications
 
 build:
 	script/bundle
@@ -16,6 +17,11 @@ run: build
 	@for i in $$(seq 100); do pgrep -xq QuickEdit || break; sleep 0.1; done
 	@! pgrep -xq QuickEdit || { echo "QuickEdit didn't quit" >&2; exit 1; }
 	open $(APP)
+
+install: build
+	@mkdir -p "$(APP_DIR)"
+	rm -rf "$(APP_DIR)/QuickEdit.app"
+	ditto $(APP) "$(APP_DIR)/QuickEdit.app"
 else
 BIN := target/release/quick-edit
 PREFIX ?= $(HOME)/.local
