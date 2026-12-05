@@ -1628,3 +1628,697 @@ fn hegel_concurrent_sync_threads_under_netem(tc: TestCase) {
         .run_concurrent(tc);
     harness.verify_convergence();
 }
+
+/// Verifies that HTTP 408 Request Timeout and 429 Too Many Requests from an S3 gateway
+/// are treated as transient (`Status::Unreachable`), not permanent (`Status::Failed`),
+/// and that syncing recovers cleanly once cleared.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_http_408_and_429_are_transient_and_recover(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let status_code = if tc.draw(gs::booleans()) { 408 } else { 429 };
+    let text_a = tc.draw(gs::text().alphabet("abc123🚀").min_size(1).max_size(12));
+    let text_b = tc.draw(gs::text().alphabet("def456✨").min_size(1).max_size(12));
+
+    let mut cluster = Cluster::new(2, seed, 5);
+    {
+        let dev1 = &mut cluster.devices[0];
+        dev1.notes.get(&1).unwrap().get_text("text").insert(0, &text_a).unwrap();
+        dev1.notes.get(&1).unwrap().commit();
+        let upd = dev1.notes.get(&1).unwrap().export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+    }
+
+    cluster.bucket.inject_fault(ServerFault::HttpStatus {
+        method: None,
+        key_prefix: TEST_PREFIX.into(),
+        status: status_code,
+    });
+    let st = cluster.devices[0].step();
+    assert_eq!(
+        st,
+        Status::Unreachable,
+        "HTTP {status_code} should be classified as transient Status::Unreachable, got {st:?}"
+    );
+
+    // Clear fault and verify second device also uploads & both converge cleanly.
+    {
+        let dev2 = &mut cluster.devices[1];
+        dev2.notes.get(&2).unwrap().get_text("text").insert(0, &text_b).unwrap();
+        dev2.notes.get(&2).unwrap().commit();
+        let upd = dev2.notes.get(&2).unwrap().export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&2).unwrap().import(&upd).unwrap();
+        dev2.enqueue_upload(DocKey::Note(2));
+    }
+    cluster.heal_and_verify_convergence();
+}
+
+/// Persistent on-disk device backed by a real encrypted `Store` + `Worker` + `NetemLink`,
+/// capable of crashing and restarting from disk mid-sync (including with stale `sync.qe`!).
+struct PersistentDevice {
+    id: u64,
+    dir: std::path::PathBuf,
+    store: crate::store::Store,
+    link: NetemLink,
+    code: crate::bucket::SyncCode,
+    worker: Worker,
+    events: UnboundedReceiver<Event>,
+    status: Option<Status>,
+    workspace: Workspace,
+    ws_state: State,
+    seen: Seen,
+    uploaded: u64,
+    known: HashMap<DocKey, VersionVector>,
+    sent: HashMap<DocKey, VersionVector>,
+    in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
+    prev_sync_state: Option<Vec<u8>>,
+    snapshot_after: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedSync {
+    seen: Seen,
+    uploaded: u64,
+    known: Vec<(DocKey, Vec<u8>)>,
+}
+
+impl PersistentDevice {
+    fn new(id: u64, bucket: &S3Bucket, seed: u64, snapshot_after: u64) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "quick-edit-crash-netem-{}-{}-{}",
+            std::process::id(),
+            id,
+            getrandom::u64().unwrap()
+        ));
+        let store = crate::store::Store::open_for_test(dir.clone(), TEST_KEY).unwrap();
+        let link = bucket.new_netem_link(seed);
+        let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+        let (tx, rx) = mpsc::unbounded();
+        let worker =
+            Worker::new_for_test(&code, id, Seen::new(), tx, snapshot_after, Duration::from_secs(2))
+                .unwrap();
+        let workspace = Workspace::load(None).unwrap();
+        workspace.doc().set_peer_id(id * 1000).unwrap();
+        Self {
+            id,
+            dir,
+            store,
+            link,
+            code,
+            worker,
+            events: rx,
+            status: None,
+            workspace,
+            ws_state: State::default(),
+            seen: Seen::new(),
+            uploaded: 0,
+            known: HashMap::new(),
+            sent: HashMap::new(),
+            in_flight: VecDeque::new(),
+            prev_sync_state: None,
+            snapshot_after,
+        }
+    }
+
+    fn save_sync_state(&mut self) {
+        self.prev_sync_state = self.store.read_sync_state();
+        let persisted = PersistedSync {
+            seen: self.seen.clone(),
+            uploaded: self.uploaded,
+            known: self
+                .known
+                .iter()
+                .map(|(k, vv)| (*k, vv.encode()))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&persisted).unwrap();
+        self.store.write_sync_state(&bytes).unwrap();
+    }
+
+    fn save_workspace(&mut self) {
+        self.workspace.update(&self.ws_state).unwrap();
+        let state_bytes = serde_json::to_vec(&self.ws_state).unwrap();
+        let ws_bytes = self.workspace.snapshot().unwrap();
+        self.store.save_state(&state_bytes, &ws_bytes).unwrap();
+    }
+
+    fn loro_doc(&self, key: DocKey) -> LoroDoc {
+        match key {
+            DocKey::Workspace => self.workspace.doc().clone(),
+            DocKey::Note(id) => {
+                let doc = LoroDoc::new();
+                doc.set_peer_id(self.id * 100 + id).unwrap();
+                if let Some(bytes) = self.store.read_doc(id).unwrap() {
+                    doc.import(&bytes).unwrap();
+                }
+                doc
+            }
+        }
+    }
+
+    fn enqueue_upload(&mut self, key: DocKey) {
+        let doc = self.loro_doc(key);
+        let from = self.sent.get(&key).cloned().unwrap_or_default();
+        let to = doc.oplog_vv();
+        if from.includes_vv(&to) {
+            return;
+        }
+        let bytes = doc.export(ExportMode::updates(&from)).unwrap();
+        self.sent.insert(key, to.clone());
+        self.in_flight.push_back(vec![(key, to)]);
+        self.worker.push_command(Command::Upload(Batch(vec![(key, bytes)])));
+    }
+
+    fn step(&mut self) -> Status {
+        let status = self.worker.step_once(&mut self.status);
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Uploaded { seq } => {
+                    for (key, vv) in self.in_flight.pop_front().unwrap_or_default() {
+                        self.known.entry(key).or_default().merge(&vv);
+                    }
+                    self.uploaded = seq;
+                    self.save_sync_state();
+                }
+                Event::Remote { batches, seen } => {
+                    let mut ws_updates = Vec::new();
+                    let mut notes: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                    for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                        match key {
+                            DocKey::Workspace => ws_updates.push(bytes),
+                            DocKey::Note(id) => notes.entry(id).or_default().push(bytes),
+                        }
+                    }
+                    for (id, updates) in notes {
+                        let range =
+                            crate::model::apply_to_stored_note(&self.store, id, &updates).unwrap();
+                        self.note_received(DocKey::Note(id), &range);
+                    }
+                    if !ws_updates.is_empty() {
+                        self.workspace.update(&self.ws_state).unwrap();
+                        let range = self.workspace.import(&ws_updates).unwrap();
+                        self.note_received(DocKey::Workspace, &range);
+                        let local = std::mem::take(&mut self.ws_state);
+                        self.ws_state = self.workspace.project(local);
+                        self.ws_state.normalize();
+                        for tab in &self.ws_state.archived {
+                            self.store.archive_doc(tab.id).unwrap();
+                        }
+                        for w in &self.ws_state.windows {
+                            for t in &w.tabs {
+                                self.store.unarchive_doc(t.id).unwrap();
+                            }
+                        }
+                        self.save_workspace();
+                    }
+                    self.seen = seen;
+                    self.save_sync_state();
+                }
+                Event::WantSnapshot => {
+                    let mut batch = Batch::default();
+                    let ws_doc = self.workspace.doc();
+                    batch
+                        .0
+                        .push((DocKey::Workspace, ws_doc.export(ExportMode::Snapshot).unwrap()));
+                    for id in self.store.doc_ids().unwrap() {
+                        let doc = self.loro_doc(DocKey::Note(id));
+                        if !doc.oplog_vv().is_empty() {
+                            batch
+                                .0
+                                .push((DocKey::Note(id), doc.export(ExportMode::Snapshot).unwrap()));
+                        }
+                    }
+                    let mut covers = self.seen.clone();
+                    covers.insert(self.id, self.uploaded);
+                    self.worker
+                        .push_command(Command::Snapshot { batch, covers });
+                }
+                Event::Status(_) => {}
+            }
+        }
+        status
+    }
+
+    fn note_received(&mut self, key: DocKey, range: &loro::VersionRange) {
+        for map in [&mut self.known, &mut self.sent] {
+            let vv = map.entry(key).or_default();
+            for (&peer, &(_, end)) in range.iter() {
+                if vv.get(&peer).is_none_or(|&c| c < end) {
+                    vv.insert(peer, end);
+                }
+            }
+        }
+    }
+
+    /// Simulates a sudden crash and restart from encrypted disk (`Store`).
+    /// `mode`:
+    /// - 0: clean restart from disk
+    /// - 1: roll `sync.qe` back by 1 step (crash before `sync.qe` flush)
+    /// - 2: corrupt `sync.qe` (forces fresh `device_id` rejoin from existing bucket + disk!)
+    fn crash_and_restart(&mut self, mode: u8, next_device_id: &mut u64) {
+        match mode {
+            1 => {
+                if let Some(prev) = &self.prev_sync_state {
+                    self.store.write_sync_state(prev).unwrap();
+                }
+            }
+            2 => {
+                let _ = std::fs::write(self.dir.join("sync.qe"), b"corrupt-sync-state");
+            }
+            _ => {}
+        }
+        let store = crate::store::Store::open_for_test(self.dir.clone(), TEST_KEY).unwrap();
+        let state = store.load_state().unwrap();
+        let (mut workspace, mut ws_state, rebuilt) = match store.read_workspace() {
+            Some(bytes) => {
+                let ws = Workspace::load(Some(&bytes)).unwrap();
+                let st = ws.project(state);
+                (ws, st, false)
+            }
+            None => (Workspace::load(None).unwrap(), state, true),
+        };
+        workspace.doc().set_peer_id(self.id * 1000).unwrap();
+        ws_state.normalize();
+        if rebuilt {
+            workspace.update(&ws_state).unwrap();
+        }
+        let (device_id, seen, uploaded, known) = match store
+            .read_sync_state()
+            .and_then(|b| serde_json::from_slice::<PersistedSync>(&b).ok())
+        {
+            Some(s) => {
+                let known = s
+                    .known
+                    .into_iter()
+                    .filter_map(|(k, v)| Some((k, VersionVector::decode(&v).ok()?)))
+                    .collect();
+                (self.id, s.seen, s.uploaded, known)
+            }
+            None => {
+                *next_device_id += 1;
+                (*next_device_id, Seen::new(), 0, HashMap::new())
+            }
+        };
+        self.id = device_id;
+        let (tx, rx) = mpsc::unbounded();
+        let worker = Worker::new_for_test(
+            &self.code,
+            self.id,
+            seen.clone(),
+            tx,
+            self.snapshot_after,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        self.store = store;
+        self.worker = worker;
+        self.events = rx;
+        self.status = None;
+        self.workspace = workspace;
+        self.ws_state = ws_state;
+        self.seen = seen;
+        self.uploaded = uploaded;
+        self.sent = known.clone();
+        self.known = known;
+        self.in_flight.clear();
+
+        // Mirror `Model::start_sync`: re-enqueue Workspace and all stored notes.
+        let mut keys = vec![DocKey::Workspace];
+        keys.extend(self.store.doc_ids().unwrap().into_iter().map(DocKey::Note));
+        for key in keys {
+            self.enqueue_upload(key);
+        }
+    }
+}
+
+impl Drop for PersistentDevice {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct CrashNetemCluster {
+    bucket: S3Bucket,
+    devices: Vec<PersistentDevice>,
+    oracle_notes: BTreeMap<u64, LoroDoc>,
+    oracle_workspace: Workspace,
+    next_id: u64,
+    next_device_id: u64,
+}
+
+fn canonical_ws(state: &State) -> (Vec<(u64, Vec<u64>)>, BTreeSet<(u64, u64)>) {
+    let mut windows: Vec<(u64, Vec<u64>)> = state
+        .windows
+        .iter()
+        .map(|w| (w.id, w.tabs.iter().map(|t| t.id).collect()))
+        .collect();
+    windows.sort_by_key(|(id, _)| *id);
+    let archived: BTreeSet<(u64, u64)> = state
+        .archived
+        .iter()
+        .map(|a| (a.id, a.archived_at))
+        .collect();
+    (windows, archived)
+}
+
+impl CrashNetemCluster {
+    fn new(seed: u64) -> Self {
+        let bucket = S3Bucket::start();
+        let mut seed_ws = Workspace::load(None).unwrap();
+        seed_ws.doc().set_peer_id(999).unwrap();
+        let init_state = State {
+            windows: vec![WindowState {
+                id: 50,
+                tabs: NOTE_IDS
+                    .iter()
+                    .map(|&id| TabState {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect(),
+                active_tab: NOTE_IDS[0],
+                open: true,
+                bounds: None,
+                last_activated: 1,
+            }],
+            ..Default::default()
+        };
+        seed_ws.update(&init_state).unwrap();
+        let ws_snap = seed_ws.snapshot().unwrap();
+
+        let devices = (0..3)
+            .map(|i| {
+                let mut dev = PersistentDevice::new(
+                    (i + 1) as u64,
+                    &bucket,
+                    seed.wrapping_add((i as u64).wrapping_mul(1337)),
+                    3,
+                );
+                dev.workspace = Workspace::load(Some(&ws_snap)).unwrap();
+                dev.workspace.doc().set_peer_id(dev.id * 1000).unwrap();
+                dev.ws_state = dev.workspace.project(State::default());
+                dev.ws_state.normalize();
+                dev.save_workspace();
+                dev
+            })
+            .collect();
+        let mut oracle_notes = BTreeMap::new();
+        for id in NOTE_IDS {
+            oracle_notes.insert(id, LoroDoc::new());
+        }
+        Self {
+            bucket,
+            devices,
+            oracle_notes,
+            oracle_workspace: seed_ws,
+            next_id: 100,
+            next_device_id: 10,
+        }
+    }
+
+    fn heal_and_verify(&mut self) {
+        self.bucket.clear_faults();
+        for d in &self.devices {
+            d.link.heal();
+        }
+        for _ in 0..80 {
+            let mut all_done = true;
+            for d in &mut self.devices {
+                let st = d.step();
+                if st != Status::Reached || d.worker.pending_len() > 0 {
+                    all_done = false;
+                }
+            }
+            if all_done {
+                let oracle_ws = canonical_ws(&self.oracle_workspace.project(State::default()));
+                let notes_ok = NOTE_IDS.iter().all(|id| {
+                    let expected = self.oracle_notes[id].get_text("text").to_string();
+                    self.devices
+                        .iter()
+                        .all(|d| d.loro_doc(DocKey::Note(*id)).get_text("text").to_string() == expected)
+                });
+                let ws_ok = self
+                    .devices
+                    .iter()
+                    .all(|d| canonical_ws(&d.ws_state) == oracle_ws);
+                if notes_ok && ws_ok {
+                    break;
+                }
+            }
+        }
+        for id in NOTE_IDS {
+            let expected = self.oracle_notes[&id].get_text("text").to_string();
+            for d in &self.devices {
+                let actual = d.loro_doc(DocKey::Note(id)).get_text("text").to_string();
+                assert_eq!(actual, expected, "crash/restart divergence on note {id}, device {}", d.id);
+            }
+        }
+        let oracle_ws = canonical_ws(&self.oracle_workspace.project(State::default()));
+        for d in &self.devices {
+            assert_eq!(
+                canonical_ws(&d.ws_state),
+                oracle_ws,
+                "crash/restart divergence on workspace, device {}",
+                d.id
+            );
+            // Verify Store docs/ vs archive/ placement invariant on every device.
+            for w in &d.ws_state.windows {
+                for t in &w.tabs {
+                    assert!(
+                        !d.dir.join("archive").join(format!("{}.qe", t.id)).exists(),
+                        "live tab {} still in archive/ on device {}",
+                        t.id,
+                        d.id
+                    );
+                }
+            }
+            for a in &d.ws_state.archived {
+                assert!(
+                    !d.dir.join("docs").join(format!("{}.qe", a.id)).exists(),
+                    "archived tab {} still in docs/ on device {}",
+                    a.id,
+                    d.id
+                );
+            }
+        }
+    }
+}
+
+/// Full Hegel + `tokio-netem` state machine combining encrypted on-disk `Store`,
+/// crash/restart (with stale `sync.qe`), extreme 3-byte TCP fragmentation, wire corruption,
+/// and `DropAfterCommit` across `head`, `log/`, and `snap/`.
+#[hegel::test(test_cases = 20)]
+fn hegel_netem_crash_restart_and_extreme_fragmentation_state_machine(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let cluster = Arc::new(Mutex::new(CrashNetemCluster::new(seed)));
+
+    struct Machine(Arc<Mutex<CrashNetemCluster>>);
+
+    #[hegel::state_machine]
+    impl Machine {
+        #[rule(weight = 4)]
+        fn edit_note(&mut self, tc: TestCase) {
+            let mut c = self.0.lock().unwrap();
+            let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
+            let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(NOTE_IDS.len() - 1))];
+            let s = tc.draw(gs::text().alphabet("abc01🚀\n").min_size(1).max_size(6));
+            let upd = {
+                let d = &mut c.devices[di];
+                let doc = d.loro_doc(DocKey::Note(note_id));
+                let text = doc.get_text("text");
+                let len = text.to_string().chars().count();
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+                text.insert(pos, &s).unwrap();
+                doc.commit();
+                d.store
+                    .write_doc(note_id, &doc.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                let upd = doc.export(ExportMode::all_updates()).unwrap();
+                d.enqueue_upload(DocKey::Note(note_id));
+                upd
+            };
+            c.oracle_notes.get(&note_id).unwrap().import(&upd).unwrap();
+        }
+
+        #[rule(weight = 3)]
+        fn edit_workspace(&mut self, tc: TestCase) {
+            let mut c = self.0.lock().unwrap();
+            let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
+            c.next_id += 2;
+            let wid = c.next_id - 1;
+            let fresh_tid = c.next_id;
+            let op = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+            let upd = {
+                let d = &mut c.devices[di];
+                match op {
+                    0 => {
+                        d.ws_state.windows.push(WindowState {
+                            id: wid,
+                            tabs: vec![TabState {
+                                id: fresh_tid,
+                                ..Default::default()
+                            }],
+                            active_tab: fresh_tid,
+                            open: true,
+                            bounds: None,
+                            last_activated: 0,
+                        });
+                    }
+                    1 if !d.ws_state.windows.is_empty() => {
+                        let wi = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(d.ws_state.windows.len() - 1),
+                        );
+                        d.ws_state.windows[wi].tabs.push(TabState {
+                            id: fresh_tid,
+                            ..Default::default()
+                        });
+                    }
+                    2 if !d.ws_state.windows.is_empty() => {
+                        let wi = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(d.ws_state.windows.len() - 1),
+                        );
+                        if d.ws_state.windows[wi].tabs.len() >= 2 {
+                            let ti = tc.draw(
+                                gs::integers::<usize>()
+                                    .min_value(0)
+                                    .max_value(d.ws_state.windows[wi].tabs.len() - 1),
+                            );
+                            let tab = d.ws_state.windows[wi].tabs.remove(ti);
+                            d.store.archive_doc(tab.id).unwrap();
+                            d.ws_state.archived.push(crate::state::ArchivedTab {
+                                id: tab.id,
+                                archived_at: 1000 + tab.id,
+                            });
+                        }
+                    }
+                    _ if !d.ws_state.archived.is_empty() && !d.ws_state.windows.is_empty() => {
+                        let ai = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(d.ws_state.archived.len() - 1),
+                        );
+                        let wi = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(d.ws_state.windows.len() - 1),
+                        );
+                        let arch = d.ws_state.archived.remove(ai);
+                        d.store.unarchive_doc(arch.id).unwrap();
+                        d.ws_state.windows[wi].tabs.push(TabState {
+                            id: arch.id,
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
+                }
+                d.save_workspace();
+                let upd = d.workspace.doc().export(ExportMode::all_updates()).unwrap();
+                d.enqueue_upload(DocKey::Workspace);
+                upd
+            };
+            c.oracle_workspace.import(&[upd]).unwrap();
+        }
+
+        #[rule(weight = 6)]
+        fn step_device(&mut self, tc: TestCase) {
+            let mut c = self.0.lock().unwrap();
+            let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
+            let _ = c.devices[di].step();
+        }
+
+        #[rule(weight = 2)]
+        fn crash_and_restart(&mut self, tc: TestCase) {
+            let mut c = self.0.lock().unwrap();
+            let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
+            let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+            let mut next_dev = c.next_device_id;
+            c.devices[di].crash_and_restart(mode, &mut next_dev);
+            c.next_device_id = next_dev;
+        }
+
+        #[rule(weight = 3)]
+        fn inject_extreme_netem_or_s3_fault(&mut self, tc: TestCase) {
+            let c = self.0.lock().unwrap();
+            let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
+            let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(7));
+            match kind {
+                0 => {
+                    // Extreme 3-byte TCP slicing!
+                    c.devices[di].link.slice_bytes.set(3);
+                    c.devices[di].link.delay.set(Duration::from_millis(1));
+                }
+                1 => {
+                    c.devices[di].link.slice_bytes.set(0);
+                    c.devices[di].link.delay.set(Duration::ZERO);
+                }
+                2 => {
+                    let p = tc.draw(gs::booleans());
+                    c.devices[di].link.set_partitioned(p);
+                }
+                3 => {
+                    let _ = c.devices[di]
+                        .link
+                        .terminate_prob
+                        .set(if tc.draw(gs::booleans()) { 0.35 } else { 0.0 });
+                }
+                4 => {
+                    let _ = c.devices[di]
+                        .link
+                        .corrupt_prob
+                        .set(if tc.draw(gs::booleans()) { 0.15 } else { 0.0 });
+                }
+                5 => {
+                    let target = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                        0 => format!("{TEST_PREFIX}head"),
+                        1 => format!("{TEST_PREFIX}log/"),
+                        _ => format!("{TEST_PREFIX}snap/"),
+                    };
+                    c.bucket.inject_fault(ServerFault::DropAfterCommit {
+                        key_prefix: target,
+                    });
+                }
+                6 => {
+                    let status = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+                        0 => 408,
+                        1 => 429,
+                        2 => 502,
+                        _ => 503,
+                    };
+                    c.bucket.inject_fault(ServerFault::HttpStatus {
+                        method: None,
+                        key_prefix: TEST_PREFIX.into(),
+                        status,
+                    });
+                }
+                _ => {
+                    c.bucket.inject_fault(ServerFault::HttpStatus {
+                        method: Some("PUT"),
+                        key_prefix: format!("{TEST_PREFIX}head"),
+                        status: 409,
+                    });
+                }
+            }
+        }
+
+        #[invariant(always_run)]
+        fn bucket_always_encrypted(&self, _: TestCase) {
+            let c = self.0.lock().unwrap();
+            let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+            for (k, obj) in c.bucket.objects() {
+                assert!(obj.body.starts_with(b"QE1\0"), "{k} not encrypted");
+                let rel = k.strip_prefix(TEST_PREFIX).unwrap_or(k.as_str());
+                open_with(&cipher, &obj.body, rel.as_bytes()).expect("decrypt bucket obj");
+            }
+        }
+    }
+
+    hegel::stateful::machine(Machine(cluster.clone()))
+        .steps(22)
+        .run(tc);
+    cluster.lock().unwrap().heal_and_verify();
+}
+

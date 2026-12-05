@@ -767,7 +767,7 @@ fn transient(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
         e.is::<ureq::Error>()
             || e.downcast_ref::<HttpStatus>()
-                .is_some_and(|s| s.0 >= 500 || s.0 == 429)
+                .is_some_and(|s| s.0 >= 500 || s.0 == 408 || s.0 == 429)
     })
 }
 

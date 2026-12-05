@@ -1448,7 +1448,7 @@ fn sync_failed(cx: &App) -> bool {
 }
 
 /// Turns a note's title into a safe `.md` filename for the Save As dialog.
-fn suggested_filename(title: &str) -> String {
+pub(crate) fn suggested_filename(title: &str) -> String {
     let stem: String = title
         .trim_end_matches('…')
         .chars()
@@ -1458,15 +1458,18 @@ fn suggested_filename(title: &str) -> String {
             c => c,
         })
         .collect();
-    let stem = stem.trim().trim_matches('.').trim();
+    let stem = stem.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if stem.is_empty() {
         return "Untitled.md".into();
     }
-    if stem
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+    if let Some((base, ext)) = stem.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("md")
     {
-        stem.to_string()
+        let base = base.trim_matches(|c: char| c.is_whitespace() || c == '.');
+        if base.is_empty() {
+            return "Untitled.md".into();
+        }
+        format!("{base}.{ext}")
     } else {
         format!("{stem}.md")
     }

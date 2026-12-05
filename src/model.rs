@@ -235,20 +235,7 @@ impl Doc {
         let (Some(buffer), Some(edits)) = (&self.buffer, &self.edits) else {
             return Ok(());
         };
-        let buffer = buffer.read(cx);
-        let text = self.note.get_text(TEXT);
-        // Edits are in order and don't overlap, so each one starts at its new offset.
-        for edit in edits.consume().into_inner() {
-            if !edit.old.is_empty() {
-                text.delete_utf8(edit.new.start, edit.old.len())?;
-            }
-            if !edit.new.is_empty() {
-                let inserted: String = buffer.text_for_range(edit.new.clone()).collect();
-                text.insert_utf8(edit.new.start, &inserted)?;
-            }
-        }
-        self.note.commit();
-        Ok(())
+        mirror_buffer_edits(buffer.read(cx), edits, &self.note)
     }
 
     /// Persists pending edits now.
@@ -323,6 +310,27 @@ pub(crate) fn byte_edits(old: &str, deltas: &[TextDelta]) -> Vec<(std::ops::Rang
         }
     }
     edits
+}
+
+/// Applies `edits` recorded on `buffer` into `note`'s text container.
+pub(crate) fn mirror_buffer_edits(
+    buffer: &text::Buffer,
+    edits: &text::Subscription<usize>,
+    note: &LoroDoc,
+) -> Result<()> {
+    let text = note.get_text(TEXT);
+    // Edits are in order and don't overlap, so each one starts at its new offset.
+    for edit in edits.consume().into_inner() {
+        if !edit.old.is_empty() {
+            text.delete_utf8(edit.new.start, edit.old.len())?;
+        }
+        if !edit.new.is_empty() {
+            let inserted: String = buffer.text_for_range(edit.new.clone()).collect();
+            text.insert_utf8(edit.new.start, &inserted)?;
+        }
+    }
+    note.commit();
+    Ok(())
 }
 
 pub struct Model {

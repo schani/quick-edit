@@ -1195,4 +1195,273 @@ fn workspace_rearchive_updates_archived_at(tc: TestCase) {
     );
 }
 
+/// End-to-end Hegel test exercising REAL Zed `text::Buffer` + `text::Subscription<usize>` +
+/// `mirror_buffer_edits` + `LoroDoc::diff` + `byte_edits` + `text::Buffer::edit` across two
+/// concurrently editing peers with Unicode, emoji, CJK, CRLF, and multi-cursor edits.
+/// Asserts that `byte_edits` ALWAYS keeps the real `text::Buffer` in exact lockstep with
+/// `LoroDoc` without ever needing `set_text` fallback.
+#[hegel::test(test_cases = 40)]
+fn real_text_buffer_mirror_and_byte_edits_convergence(tc: TestCase) {
+    struct Peer {
+        buffer: text::Buffer,
+        edits: text::Subscription<usize>,
+        note: LoroDoc,
+    }
+    impl Peer {
+        fn new(peer_id: u64) -> Self {
+            let mut buffer = text::Buffer::new(
+                text::ReplicaId::LOCAL,
+                text::BufferId::new(peer_id).unwrap(),
+                "",
+            );
+            let edits = buffer.subscribe();
+            let note = LoroDoc::new();
+            note.set_peer_id(peer_id).unwrap();
+            Self {
+                buffer,
+                edits,
+                note,
+            }
+        }
+
+        fn mirror(&mut self) {
+            crate::model::mirror_buffer_edits(&self.buffer, &self.edits, &self.note)
+                .expect("mirror_buffer_edits failed");
+            assert_eq!(
+                self.note.get_text("text").to_string(),
+                self.buffer.text(),
+                "LoroDoc drifted from real text::Buffer after mirror_buffer_edits"
+            );
+        }
+
+        fn apply_remote(&mut self, updates: &[Vec<u8>]) {
+            self.mirror();
+            let before = self.note.state_frontiers();
+            self.note.import_batch(updates).expect("import_batch");
+            let text = self.note.get_text("text");
+            let old = self.buffer.text();
+            let diff = self
+                .note
+                .diff(&before, &self.note.state_frontiers())
+                .expect("diff");
+            let edits: Vec<_> = diff
+                .iter()
+                .filter(|(id, _)| **id == text.id())
+                .flat_map(|(_, diff)| match diff {
+                    Diff::Text(deltas) => byte_edits(&old, deltas),
+                    _ => Vec::new(),
+                })
+                .collect();
+            self.buffer.edit(edits);
+            self.edits.consume();
+            assert_eq!(
+                self.buffer.text(),
+                text.to_string(),
+                "real text::Buffer diverged from LoroDoc after applying byte_edits"
+            );
+        }
+    }
+
+    let mut peers = [Peer::new(1), Peer::new(2)];
+    let steps = tc.draw(gs::integers::<usize>().min_value(1).max_value(25));
+    let alphabet = "abcéü日本語🚀\n\r ";
+
+    for _ in 0..steps {
+        let action = tc.draw(gs::integers::<u8>().min_value(0).max_value(4));
+        match action {
+            0 | 1 => {
+                // Single edit (insert, delete, or replace) on a real `text::Buffer`.
+                let p = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+                let cur = peers[p].buffer.text();
+                let boundaries: Vec<usize> = cur
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(cur.len()))
+                    .collect();
+                let a = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(boundaries.len() - 1),
+                );
+                let b = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(a)
+                        .max_value(boundaries.len() - 1),
+                );
+                let replacement = tc.draw(gs::text().alphabet(alphabet).max_size(12));
+                peers[p]
+                    .buffer
+                    .edit([(boundaries[a]..boundaries[b], replacement)]);
+                // Sometimes defer mirroring so multiple edits coalesce in `Subscription`.
+                if tc.draw(gs::booleans()) {
+                    peers[p].mirror();
+                }
+            }
+            2 => {
+                // Multi-cursor simultaneous non-overlapping edits in a single `buffer.edit`.
+                let p = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+                let cur = peers[p].buffer.text();
+                let boundaries: Vec<usize> = cur
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(cur.len()))
+                    .collect();
+                if boundaries.len() >= 3 {
+                    let mid = boundaries.len() / 2;
+                    let a1 = tc.draw(gs::integers::<usize>().min_value(0).max_value(mid - 1));
+                    let b1 = tc.draw(gs::integers::<usize>().min_value(a1).max_value(mid - 1));
+                    let a2 = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(mid)
+                            .max_value(boundaries.len() - 1),
+                    );
+                    let b2 = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(a2)
+                            .max_value(boundaries.len() - 1),
+                    );
+                    let r1 = tc.draw(gs::text().alphabet(alphabet).max_size(6));
+                    let r2 = tc.draw(gs::text().alphabet(alphabet).max_size(6));
+                    peers[p].buffer.edit([
+                        (boundaries[a1]..boundaries[b1], r1),
+                        (boundaries[a2]..boundaries[b2], r2),
+                    ]);
+                }
+                if tc.draw(gs::booleans()) {
+                    peers[p].mirror();
+                }
+            }
+            3 => {
+                // Sync A -> B.
+                peers[0].mirror();
+                let upd = peers[0].note.export(ExportMode::all_updates()).unwrap();
+                peers[1].apply_remote(&[upd]);
+            }
+            _ => {
+                // Sync B -> A.
+                peers[1].mirror();
+                let upd = peers[1].note.export(ExportMode::all_updates()).unwrap();
+                peers[0].apply_remote(&[upd]);
+            }
+        }
+    }
+
+    // Final bidirectional sync: both real `text::Buffer`s and both `LoroDoc`s must match.
+    peers[0].mirror();
+    peers[1].mirror();
+    let u0 = peers[0].note.export(ExportMode::all_updates()).unwrap();
+    let u1 = peers[1].note.export(ExportMode::all_updates()).unwrap();
+    peers[0].apply_remote(&[u1]);
+    peers[1].apply_remote(&[u0]);
+    assert_eq!(peers[0].buffer.text(), peers[1].buffer.text());
+    assert_eq!(
+        peers[0].note.get_text("text").to_string(),
+        peers[1].note.get_text("text").to_string()
+    );
+}
+
+/// Verifies `suggested_filename` never returns an empty name, a hidden dotfile (e.g. `.md`
+/// or `. .md`), a path separator, or control characters for any arbitrary title string.
+#[hegel::test(test_cases = 100)]
+fn suggested_filename_always_safe_and_non_hidden(tc: TestCase) {
+    let title = tc.draw(gs::one_of([
+        gs::text().max_size(80),
+        gs::text().alphabet(". \t\r\n/\\:\0…mdMDa").max_size(30),
+    ]));
+    let name = crate::window_view::suggested_filename(&title);
+    assert!(!name.is_empty(), "empty filename for title {title:?}");
+    assert!(
+        !name.starts_with('.'),
+        "hidden dotfile {name:?} generated from title {title:?}"
+    );
+    assert!(
+        name.to_ascii_lowercase().ends_with(".md"),
+        "filename {name:?} does not end with .md for title {title:?}"
+    );
+    let stem = &name[..name.len() - 3];
+    assert!(
+        !stem.trim().is_empty(),
+        "empty stem in filename {name:?} for title {title:?}"
+    );
+    assert!(
+        !name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control()),
+        "unsafe character in filename {name:?} for title {title:?}"
+    );
+}
+
+/// Verifies `Store` rejects cross-file AAD substitution (e.g. swapping `docs/1.qe` into
+/// `docs/2.qe` or `state.qe` into `workspace.qe`) and gracefully recovers from corrupted
+/// `state.qe` / `workspace.qe` / `sync.qe` files.
+#[hegel::test(test_cases = 20)]
+fn store_aad_isolation_and_corrupt_file_recovery(tc: TestCase) {
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let id1 = tc.draw(gs::integers::<u64>().min_value(1).max_value(10_000));
+    let id2 = id1 + 1;
+    let body = tc.draw(gs::binary().min_size(1).max_size(128));
+    let garbage = tc.draw(gs::binary().max_size(128));
+    let plain_text = tc.draw(gs::one_of([
+        gs::text().max_size(60),
+        gs::text().alphabet("loro abc\n🚀").max_size(40),
+    ]));
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-store-corrupt-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+
+    // 1. Cross-document AAD substitution MUST fail decryption.
+    store.write_doc(id1, &body).unwrap();
+    let sealed_doc1 = std::fs::read(dir.join("docs").join(format!("{id1}.qe"))).unwrap();
+    std::fs::write(dir.join("docs").join(format!("{id2}.qe")), &sealed_doc1).unwrap();
+    assert!(
+        store.read_doc(id2).is_err(),
+        "copying docs/{id1}.qe over docs/{id2}.qe must fail AAD check"
+    );
+    let _ = std::fs::remove_file(dir.join("docs").join(format!("{id2}.qe")));
+
+    // 2. Swapping sealed doc1 into state.qe / workspace.qe / sync.qe MUST fail & recover.
+    std::fs::write(dir.join("state.qe"), &sealed_doc1).unwrap();
+    let recovered_state = store.load_state().unwrap();
+    assert!(recovered_state.windows.is_empty());
+    assert!(!dir.join("state.qe").exists(), "unreadable state.qe should be set aside");
+
+    std::fs::write(dir.join("workspace.qe"), &sealed_doc1).unwrap();
+    assert!(store.read_workspace().is_none());
+    assert!(
+        !dir.join("workspace.qe").exists(),
+        "unreadable workspace.qe should be set aside"
+    );
+
+    std::fs::write(dir.join("sync.qe"), &sealed_doc1).unwrap();
+    assert!(store.read_sync_state().is_none());
+
+    // 3. Random garbage bytes in state.qe / workspace.qe / sync.qe must not panic.
+    std::fs::write(dir.join("state.qe"), &garbage).unwrap();
+    let _ = store.load_state().unwrap();
+    std::fs::write(dir.join("workspace.qe"), &garbage).unwrap();
+    assert!(store.read_workspace().is_none());
+    std::fs::write(dir.join("sync.qe"), &garbage).unwrap();
+    assert!(store.read_sync_state().is_none());
+
+    // 4. Legacy plain-text migration via `convert_docs` + `note_from_text` is lossless & idempotent.
+    let mig_id = id2 + 100;
+    store.write_doc(mig_id, plain_text.as_bytes()).unwrap();
+    let _ = std::fs::remove_file(dir.join("docs").join(format!("{id1}.qe")));
+    store.convert_docs(note_from_text).unwrap();
+    let migrated = store.read_doc(mig_id).unwrap().unwrap();
+    let doc = LoroDoc::new();
+    doc.import(&migrated).unwrap();
+    assert_eq!(doc.get_text("text").to_string(), plain_text);
+    // Second migration pass must be a no-op.
+    store.convert_docs(note_from_text).unwrap();
+    let doc2 = LoroDoc::new();
+    doc2.import(&store.read_doc(mig_id).unwrap().unwrap()).unwrap();
+    assert_eq!(doc2.get_text("text").to_string(), plain_text);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 
