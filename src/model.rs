@@ -609,7 +609,7 @@ impl Model {
     }
 
     pub fn set_bounds(&mut self, window_id: WindowId, bounds: SavedBounds, cx: &mut App) {
-        if self.quitting {
+        if self.quitting || !bounds.is_valid() {
             return;
         }
         if let Some(window) = self.state.window_mut(window_id)
@@ -675,7 +675,7 @@ impl Model {
             .state
             .windows
             .iter()
-            .filter(|w| w.open)
+            .filter(|w| w.open && w.bounds.is_some_and(|b| b.is_valid()))
             .max_by_key(|w| w.last_activated)?
             .bounds?;
         Some(SavedBounds {

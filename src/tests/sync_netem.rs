@@ -1944,6 +1944,7 @@ impl PersistentDevice {
                             DocKey::Note(id) => notes.entry(id).or_default().push(bytes),
                         }
                     }
+                    let notes_seen: BTreeSet<u64> = notes.keys().copied().collect();
                     for (id, updates) in notes {
                         let range =
                             crate::model::apply_to_stored_note(&self.store, id, &updates).unwrap();
@@ -1966,6 +1967,11 @@ impl PersistentDevice {
                         let state_bytes = serde_json::to_vec(&self.ws_state).unwrap();
                         let ws_bytes = self.workspace.snapshot().unwrap();
                         self.store.save_state(&state_bytes, &ws_bytes).unwrap();
+                    }
+                    for tab in &self.ws_state.archived {
+                        if notes_seen.contains(&tab.id) {
+                            self.store.archive_doc(tab.id).unwrap();
+                        }
                     }
                     self.seen = seen;
                     if wiped {
@@ -2316,6 +2322,9 @@ fn hegel_netem_crash_restart_and_extreme_fragmentation_state_machine(tc: TestCas
             let mut c = self.0.lock().unwrap();
             let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
             let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(NOTE_IDS.len() - 1))];
+            if c.devices[di].ws_state.archived.iter().any(|t| t.id == note_id) {
+                return;
+            }
             let s = tc.draw(gs::text().alphabet("abc01🚀\n").min_size(1).max_size(6));
             let upd = {
                 let d = &mut c.devices[di];
@@ -4833,3 +4842,402 @@ fn hegel_netem_two_device_wipe_same_seq_and_stale_snapshot_epoch(tc: TestCase) {
     let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
     assert_eq!(actual, expected, "leaked objects after same-seq wipe test");
 }
+
+/// Regression test for mid-upload bucket wipe when a device's first upload has `n == 1`:
+/// 1. Device 1 creates `head { epoch: E1, logs: {1: 1} }`.
+/// 2. Device 2 polls and caches `head` (`etag = Some(e1)`, `logs[2] == 0`).
+/// 3. Device 2 begins uploading its first edit (`n = 1`): `PUT log/2/1` succeeds.
+/// 4. Right before `PUT head`, an external wipe deletes BOTH `head` AND `log/2/1` —
+///    and optionally Device 1 immediately recreates `head { epoch: E2, logs: {1: 1} }`
+///    (`etag = Some(e2)`).
+/// 5. Device 2's retry computes `n == 1` again! It MUST still re-PUT `log/2/1` (because
+///    either `etag.is_none()` or `head.epoch` changed from `E1` to `E2`) instead of
+///    publishing a dangling `head` referencing a missing `log/2/1`!
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_mid_upload_wipe_n1_reuploads_log_no_dangling_head(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let recreate_immediately = tc.draw(gs::booleans());
+    let use_aws_404 = tc.draw(gs::booleans());
+    let text_a = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl🎉\n").min_size(1).max_size(30));
+    let text_a2 = tc.draw(gs::text().alphabet("mnopqr✨\n").min_size(1).max_size(30));
+
+    let bucket = S3Bucket::start();
+    if use_aws_404 {
+        bucket.set_if_match_missing_status(404);
+    }
+
+    let mut a = Device::new(1, &bucket, seed ^ 0xA1, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0xB2, 50);
+
+    // Phase 1: Device 1 seeds E1, Device 2 caches E1 (with logs[2] == 0).
+    a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(b.step(), Status::Reached);
+    let epoch1 = b.epoch;
+    assert_ne!(epoch1, 0);
+
+    // Prepare a post-wipe Device 1 batch in case `recreate_immediately` is chosen.
+    let recreated_doc = LoroDoc::new();
+    recreated_doc.set_peer_id(10101).unwrap();
+    recreated_doc.get_text("text").insert(0, &text_a2).unwrap();
+    recreated_doc.commit();
+    let recreated_batch = Batch(vec![(
+        DocKey::Note(1),
+        recreated_doc.export(ExportMode::all_updates()).unwrap(),
+    )])
+    .encode();
+
+    // Phase 2: Right between B's `PUT log/2/1` and `PUT head`, wipe the bucket!
+    let bucket_hook = bucket.clone();
+    bucket.inject_fault(ServerFault::BeforePut {
+        key_prefix: format!("{TEST_PREFIX}head"),
+        hook: Arc::new(move || {
+            bucket_hook.clear_objects();
+            if recreate_immediately {
+                let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+                let key1 = log_key(1, 1);
+                let sealed_log =
+                    crate::store::seal_with(&cipher, &recreated_batch, key1.as_bytes()).unwrap();
+                bucket_hook.put_raw(format!("{TEST_PREFIX}{key1}"), sealed_log);
+
+                let mut logs = Seen::new();
+                logs.insert(1, 1);
+                let new_head = Head {
+                    epoch: epoch1.wrapping_add(1).max(1),
+                    logs,
+                    snapshot: None,
+                };
+                let head_json = serde_json::to_vec(&new_head).unwrap();
+                let sealed_head =
+                    crate::store::seal_with(&cipher, &head_json, b"head").unwrap();
+                bucket_hook.put_raw(format!("{TEST_PREFIX}head"), sealed_head);
+            }
+        }),
+    });
+
+    b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    b.notes[&2].commit();
+    b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(b.step(), Status::Reached);
+    // Drain any full-history re-upload queued after wipe detection.
+    assert_eq!(b.step(), Status::Reached);
+
+    // Every object referenced by `head` (including `log/2/1`!) MUST exist and decrypt cleanly.
+    let head = read_head(&bucket);
+    assert!(
+        head.logs.get(&2).copied().unwrap_or(0) >= 1,
+        "head must include device 2's upload: {head:?}"
+    );
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual, expected,
+        "bucket must have exact referenced objects (no dangling head or leaks)"
+    );
+
+    // A fresh peer MUST pull cleanly (never `Status::Failed("missing log/...")`) and observe B's edits!
+    let mut c = Device::new(3, &bucket, seed ^ 0xC3, 50);
+    assert_eq!(c.step(), Status::Reached);
+    assert_eq!(c.note_text(2), b.note_text(2));
+    assert_eq!(c.note_text(1), b.note_text(1));
+}
+
+/// Regression test: if a device uploads `log/A/(n_pre+1)` against a cached pre-wipe `head`,
+/// and THEN `PUT head` fails transiently (HTTP 503/429/500) so `Worker::upload` returns `Err`,
+/// the next `step()` retry MUST still remember `pending_upload_n == Some(n_pre+1)`, queue
+/// `DELETE log/A/(n_pre+1)` when the post-wipe retry computes `n == 1`, and leave ZERO
+/// orphaned logs in the bucket!
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_upload_wipe_head_503_cleans_up_orphan_across_retry(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n_pre = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let transient_status = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+        0 => 503,
+        1 => 429,
+        _ => 500,
+    };
+    let post_text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed ^ 0xD1, 50);
+
+    for i in 0..n_pre {
+        a.notes[&1]
+            .get_text("text")
+            .insert(0, &format!("pre{i};"))
+            .unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+
+    // Wipe bucket externally while A caches `head { logs: {1: n_pre} }`.
+    bucket.clear_objects();
+
+    // Fail `PUT head` transiently AFTER `PUT log/1/(n_pre+1)` has already landed in the wiped bucket!
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        status: transient_status,
+    });
+
+    a.notes[&1].get_text("text").insert(0, &post_text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Unreachable);
+
+    // Confirm the orphan really landed in the bucket before retry.
+    let orphan_key = format!("{TEST_PREFIX}{}", log_key(1, (n_pre + 1) as u64));
+    assert!(
+        bucket.objects().contains_key(&orphan_key),
+        "expected {orphan_key} to have been uploaded before PUT head failed with {transient_status}"
+    );
+
+    // Retry MUST commit `log/1/1` AND delete the orphan `log/1/(n_pre+1)`!
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(read_head(&bucket).logs.get(&1).copied(), Some(1));
+    assert!(
+        !bucket.objects().contains_key(&orphan_key),
+        "orphan {orphan_key} leaked after transient {transient_status} on PUT head!"
+    );
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected, "bucket must have zero leaked objects");
+
+    // Full-history re-upload completes and a fresh peer receives all pre+post edits.
+    assert_eq!(a.step(), Status::Reached);
+    let mut b = Device::new(2, &bucket, seed ^ 0xD2, 50);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), a.note_text(1));
+}
+
+/// Regression test for legacy `epoch == 0` buckets (written by older builds without an `epoch`
+/// field in `head` JSON):
+/// - Both `Worker::upload` (at `n == 1`) and `Worker::snapshot` MUST re-PUT their payload
+///   if a wipe+legacy-recreation occurs right between `PUT log|snap` and `PUT head`, so
+///   `head` never references a missing log or snapshot.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_legacy_epoch0_mid_upload_and_snapshot_wipe_no_dangling_refs(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let test_snapshot_wipe = tc.draw(gs::booleans());
+    let text_a = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(25));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl🎉\n").min_size(1).max_size(25));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Build a valid batch for device 1 and write a legacy `head` JSON WITHOUT `"epoch"`.
+    let doc1 = LoroDoc::new();
+    doc1.set_peer_id(101).unwrap();
+    doc1.get_text("text").insert(0, &text_a).unwrap();
+    doc1.commit();
+    let batch1 = Batch(vec![(
+        DocKey::Note(1),
+        doc1.export(ExportMode::all_updates()).unwrap(),
+    )])
+    .encode();
+
+    let seed_legacy_bucket = |b: &S3Bucket, payload: &[u8]| {
+        let key1 = log_key(1, 1);
+        let sealed_log = crate::store::seal_with(&cipher, payload, key1.as_bytes()).unwrap();
+        b.put_raw(format!("{TEST_PREFIX}{key1}"), sealed_log);
+        let legacy_head_json = br#"{"logs":{"1":1},"snapshot":null}"#;
+        let sealed_head = crate::store::seal_with(&cipher, legacy_head_json, b"head").unwrap();
+        b.put_raw(format!("{TEST_PREFIX}head"), sealed_head);
+    };
+
+    seed_legacy_bucket(&bucket, &batch1);
+
+    let mut b = Device::new(2, &bucket, seed ^ 0xE2, 50);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), text_a);
+    assert_eq!(b.epoch, 0, "legacy bucket has epoch == 0");
+
+    // Inject a wipe + legacy recreation right before B's `PUT head`!
+    let bucket_hook = bucket.clone();
+    let batch1_hook = batch1.clone();
+    bucket.inject_fault(ServerFault::BeforePut {
+        key_prefix: format!("{TEST_PREFIX}head"),
+        hook: Arc::new(move || {
+            bucket_hook.clear_objects();
+            let c = XChaCha20Poly1305::new(&TEST_KEY.into());
+            let key1 = log_key(1, 1);
+            let sealed_log =
+                crate::store::seal_with(&c, &batch1_hook, key1.as_bytes()).unwrap();
+            bucket_hook.put_raw(format!("{TEST_PREFIX}{key1}"), sealed_log);
+            let legacy_head_json = br#"{"logs":{"1":1},"snapshot":null}"#;
+            let sealed_head = crate::store::seal_with(&c, legacy_head_json, b"head").unwrap();
+            bucket_hook.put_raw(format!("{TEST_PREFIX}head"), sealed_head);
+        }),
+    });
+
+    if test_snapshot_wipe {
+        // B publishes a snapshot covering `{1: 1}`; BeforePut wipes `snap/<key>` right before
+        // `PUT head`. Because `head.epoch == 0`, Worker::snapshot MUST re-PUT `snap/<key>`!
+        b.enqueue_snapshot();
+        assert_eq!(b.step(), Status::Reached);
+        assert!(
+            read_head(&bucket).snapshot.is_some(),
+            "snapshot must have been committed"
+        );
+    } else {
+        // B uploads `log/2/1` (`n == 1`); BeforePut wipes `log/2/1` right before `PUT head`.
+        // Because `head.epoch == 0`, Worker::upload MUST re-PUT `log/2/1`!
+        b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+        b.notes[&2].commit();
+        b.enqueue_upload(DocKey::Note(2));
+        assert_eq!(b.step(), Status::Reached);
+        assert_eq!(read_head(&bucket).logs.get(&2).copied(), Some(1));
+    }
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual, expected,
+        "legacy epoch==0 wipe must leave exact referenced objects with no dangling refs"
+    );
+
+    let mut c = Device::new(3, &bucket, seed ^ 0xE3, 50);
+    assert_eq!(c.step(), Status::Reached);
+    assert_eq!(c.note_text(1), b.note_text(1));
+    assert_eq!(c.note_text(2), b.note_text(2));
+}
+
+/// Verifies the `pending_upload_n` (`prev > n`) invariant across an ambiguous `DropAfterCommit`
+/// on `PUT head`:
+/// - Without a wipe (`wipe_after_drop == false`), the retry observes `n = prev + 1` (`prev < n`)
+///   and MUST NOT delete `log/1/prev` (which is live and referenced by `head`).
+/// - With a wipe (`wipe_after_drop == true`), the retry observes `n = 1` (`prev > n`),
+///   safely issues an idempotent DELETE for `log/1/prev`, and converges with zero leaks.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_upload_drop_after_commit_then_retry_or_wipe_invariant(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let wipe_after_drop = tc.draw(gs::booleans());
+    let text1 = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(25));
+    let text2 = tc.draw(gs::text().alphabet("ghijkl🎉\n").min_size(1).max_size(25));
+
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed ^ 0xF1, 50);
+
+    a.notes[&1].get_text("text").insert(0, &text1).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+
+    // Next upload hits DropAfterCommit on `PUT head`: server commits `{1: 2}`, client sees RST.
+    bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    a.notes[&1].get_text("text").insert(0, &text2).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Unreachable);
+    assert_eq!(read_head(&bucket).logs.get(&1).copied(), Some(2));
+
+    if wipe_after_drop {
+        bucket.clear_objects();
+    }
+
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.step(), Status::Reached);
+
+    let head = read_head(&bucket);
+    if wipe_after_drop {
+        assert!(head.logs.get(&1).copied().unwrap_or(0) >= 1);
+    } else {
+        // `log/1/2` MUST still exist because `head.logs[1] == 3` references `1..=3`!
+        assert_eq!(head.logs.get(&1).copied(), Some(3));
+        assert!(
+            bucket
+                .objects()
+                .contains_key(&format!("{TEST_PREFIX}{}", log_key(1, 2))),
+            "live log/1/2 must NOT be deleted when prev < n after DropAfterCommit"
+        );
+    }
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+
+    let mut b = Device::new(2, &bucket, seed ^ 0xF2, 50);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), a.note_text(1));
+}
+
+/// Regression test caught by Hegel shrinking:
+/// 1. Device 1 archives a blank tab (whose `.qe` file does not exist on disk yet) and syncs.
+/// 2. Device 3 pulls the workspace update first (tab is now in `archived`, with neither
+///    `docs/<id>.qe` nor `archive/<id>.qe` on disk).
+/// 3. Device 2 (which hadn't pulled the archive yet) concurrently edits that tab and uploads
+///    a note-only batch (no workspace update).
+/// 4. Device 3 pulls Device 2's note-only batch: the newly materialized `.qe` file MUST be
+///    placed in `archive/<id>.qe`, NOT left stranded in `docs/<id>.qe`!
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_concurrent_edit_after_blank_archive_lands_in_archive_dir(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+
+    let mut c = CrashNetemCluster::new(seed);
+    // Sync initial workspace across all 3 devices (tab 1 starts blank with no `.qe` file).
+    for _ in 0..3 {
+        for d in &mut c.devices {
+            assert_eq!(d.step(), Status::Reached);
+        }
+    }
+
+    // Device 0 archives blank tab 1 and uploads workspace; Device 2 pulls the archive.
+    {
+        let d0 = &mut c.devices[0];
+        let tab = d0.ws_state.windows[0].tabs.remove(0);
+        assert_eq!(tab.id, 1);
+        d0.store.archive_doc(tab.id).unwrap();
+        d0.ws_state.archived.push(crate::state::ArchivedTab {
+            id: tab.id,
+            archived_at: 1001,
+        });
+        d0.save_workspace();
+        d0.enqueue_upload(DocKey::Workspace);
+        let upd = d0.workspace.doc().export(ExportMode::all_updates()).unwrap();
+        c.oracle_workspace.import(&[upd]).unwrap();
+    }
+    assert_eq!(c.devices[0].step(), Status::Reached);
+    assert_eq!(c.devices[2].step(), Status::Reached);
+    assert!(c.devices[2].ws_state.archived.iter().any(|t| t.id == 1));
+    assert!(!c.devices[2].dir.join("docs/1.qe").exists());
+    assert!(!c.devices[2].dir.join("archive/1.qe").exists());
+
+    // Device 1 (hasn't pulled the archive yet!) concurrently edits note 1 and uploads a note-only batch.
+    {
+        let d1 = &mut c.devices[1];
+        let doc = d1.loro_doc(DocKey::Note(1));
+        doc.get_text("text").insert(0, &text).unwrap();
+        doc.commit();
+        d1.store
+            .write_doc(1, &doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        d1.enqueue_upload(DocKey::Note(1));
+        c.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+    }
+    assert_eq!(c.devices[1].step(), Status::Reached);
+
+    // Device 2 pulls Device 1's note-only batch: file MUST land in `archive/1.qe`, NOT `docs/1.qe`!
+    assert_eq!(c.devices[2].step(), Status::Reached);
+    assert!(
+        !c.devices[2].dir.join("docs/1.qe").exists(),
+        "archived tab 1 must NOT be stranded in docs/ after note-only remote update"
+    );
+    assert!(
+        c.devices[2].dir.join("archive/1.qe").exists(),
+        "archived tab 1 must exist in archive/ after note-only remote update"
+    );
+
+    c.heal_and_verify();
+}
+
+
+

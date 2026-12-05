@@ -300,8 +300,9 @@ impl Sync {
                     events,
                     pending: VecDeque::new(),
                     to_delete: VecDeque::new(),
+                    pending_upload_n: None,
                     pending_snapshot_key: None,
-                    pending_snapshot_uploaded: false,
+                    pending_snapshot_uploaded_epoch: None,
                     pending_replaced_snapshot: None,
                     pending_snapshot_attempted: false,
                     snapshot_wanted: false,
@@ -360,10 +361,14 @@ pub(crate) struct Worker {
     pending: VecDeque<Command>,
     /// Superseded logs and snapshots waiting to be deleted from the bucket.
     to_delete: VecDeque<String>,
+    /// Sequence number of the log object uploaded for the `Command::Upload` at the front
+    /// of `pending`, kept across retries so a post-wipe retry cleans up higher orphans.
+    pending_upload_n: Option<u64>,
     /// Key chosen for the snapshot at the front of `pending`, reused across retries.
     pending_snapshot_key: Option<String>,
-    /// Whether `pending_snapshot_key` has already been uploaded to the bucket.
-    pending_snapshot_uploaded: bool,
+    /// Bucket epoch in which `pending_snapshot_key` was uploaded (`None` if not yet uploaded
+    /// or uploaded under legacy `epoch == 0` where we re-upload on retry).
+    pending_snapshot_uploaded_epoch: Option<u64>,
     /// Previous snapshot observed before a `replace_head` whose outcome was ambiguous.
     pending_replaced_snapshot: Option<Snapshot>,
     /// Whether `replace_head` was previously attempted for the pending snapshot with an ambiguous outcome.
@@ -393,8 +398,9 @@ impl Worker {
             events,
             pending: VecDeque::new(),
             to_delete: VecDeque::new(),
+            pending_upload_n: None,
             pending_snapshot_key: None,
-            pending_snapshot_uploaded: false,
+            pending_snapshot_uploaded_epoch: None,
             pending_replaced_snapshot: None,
             pending_snapshot_attempted: false,
             snapshot_wanted: false,
@@ -471,6 +477,7 @@ impl Worker {
             match command {
                 Command::Upload(batch) => {
                     let (seq, epoch, want_snapshot) = self.upload(batch.encode())?;
+                    self.pending_upload_n = None;
                     // Notify Uploaded before WantSnapshot so the model records `seq`
                     // in its `covers` map when building the snapshot.
                     let _ = self
@@ -488,7 +495,7 @@ impl Worker {
                 } => {
                     self.snapshot(batch.encode(), covers.clone(), *epoch)?;
                     self.pending_snapshot_key = None;
-                    self.pending_snapshot_uploaded = false;
+                    self.pending_snapshot_uploaded_epoch = None;
                     self.pending_replaced_snapshot = None;
                     self.pending_snapshot_attempted = false;
                     self.snapshot_wanted = false;
@@ -563,22 +570,29 @@ impl Worker {
     }
 
     fn upload(&mut self, batch: Vec<u8>) -> Result<(u64, u64, bool)> {
-        let mut uploaded_n = None;
+        let mut uploaded_in_head: Option<(u64, u64)> = None;
         for _ in 0..16 {
             let (mut head, etag) = self.head()?;
             if etag.is_none() && head.epoch == 0 {
                 head.epoch = fresh_epoch(self.epoch)?;
             }
             let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
-            if uploaded_n != Some(n) {
-                if let Some(prev) = uploaded_n
+            // Re-PUT if the bucket was wiped (`etag.is_none()`), moved to a different epoch,
+            // is a legacy `epoch == 0` bucket, or our sequence number changed; otherwise a
+            // wipe between `PUT log/<dev>/1` and `PUT head` would leave a dangling `head`.
+            let need_put =
+                etag.is_none() || head.epoch == 0 || uploaded_in_head != Some((head.epoch, n));
+            if need_put {
+                if let Some(prev) = self.pending_upload_n
                     && prev > n
                 {
                     self.to_delete.push_back(log_key(self.device, prev));
+                    self.pending_upload_n = None;
                 }
                 self.remote
                     .put(&log_key(self.device, n), &batch, Cond::None)?;
-                uploaded_n = Some(n);
+                self.pending_upload_n = Some(n);
+                uploaded_in_head = Some((head.epoch, n));
             }
             head.logs.insert(self.device, n);
             let backlog: u64 = head
@@ -690,13 +704,15 @@ impl Worker {
                 None => {
                     let fresh = format!("snap/{:016x}", getrandom::u64()?);
                     self.pending_snapshot_key = Some(fresh.clone());
-                    self.pending_snapshot_uploaded = false;
+                    self.pending_snapshot_uploaded_epoch = None;
                     fresh
                 }
             };
-            if !self.pending_snapshot_uploaded {
+            let need_put =
+                head.epoch == 0 || self.pending_snapshot_uploaded_epoch != Some(head.epoch);
+            if need_put {
                 self.remote.put(&key, &batch, Cond::None)?;
-                self.pending_snapshot_uploaded = true;
+                self.pending_snapshot_uploaded_epoch = (head.epoch != 0).then_some(head.epoch);
             }
             head.snapshot = Some(Snapshot {
                 key: key.clone(),

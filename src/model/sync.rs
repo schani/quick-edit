@@ -109,6 +109,9 @@ impl Model {
             };
             cx.update(|cx| {
                 Model::update(cx, |model, cx| {
+                    if model.sync.is_some() {
+                        return;
+                    }
                     if let Err(err) = model.start_sync(code, cx) {
                         log::error!("sync: {err:#}");
                     }
@@ -441,6 +444,16 @@ impl Model {
         {
             log::error!("sync: merging windows and tabs: {err:#}");
             all_ok = false;
+        }
+        // A concurrent remote edit for an already-archived tab whose file did not yet exist
+        // on disk writes to `docs/<id>.qe` via `Store::write_doc`; move it to `archive/`
+        // even when this batch carried no workspace updates.
+        for tab in &self.state.archived {
+            if notes_seen.contains(&tab.id)
+                && let Err(err) = self.store.archive_doc(tab.id)
+            {
+                log::error!("archiving doc {}: {err:#}", tab.id);
+            }
         }
         self.refresh_titles(&notes_seen, cx);
         all_ok

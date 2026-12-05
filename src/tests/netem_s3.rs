@@ -69,6 +69,12 @@ pub enum ServerFault {
         key_prefix: String,
         hook: Arc<dyn Fn() + Send + Sync>,
     },
+    /// Before serving a matching `PUT`, run a synchronous hook (e.g., simulating an external
+    /// bucket wipe right between `PUT log/...` and `PUT head`).
+    BeforePut {
+        key_prefix: String,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -443,7 +449,8 @@ async fn handle_s3_conn(
                 key_prefix,
                 ..
             } => m.is_none_or(|expected| expected == method) && key.starts_with(key_prefix),
-            ServerFault::DropAfterCommit { key_prefix } => {
+            ServerFault::DropAfterCommit { key_prefix }
+            | ServerFault::BeforePut { key_prefix, .. } => {
                 method == "PUT" && key.starts_with(key_prefix)
             }
             ServerFault::TruncateGetBody { key_prefix }
@@ -458,7 +465,8 @@ async fn handle_s3_conn(
     if let Some(ServerFault::HttpStatus { status, .. }) = fault {
         return write_response(&mut stream, status, None, &[]).await;
     }
-    if let Some(ServerFault::BeforeGet { hook, .. }) = &fault {
+    if let Some(ServerFault::BeforeGet { hook, .. } | ServerFault::BeforePut { hook, .. }) = &fault
+    {
         let hook = hook.clone();
         let _ = tokio::task::spawn_blocking(move || hook()).await;
     }
