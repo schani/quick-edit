@@ -256,7 +256,8 @@ impl Device {
         }
         if !ws_updates.is_empty() {
             self.workspace.update(&self.ws_state).unwrap();
-            let range = self.workspace.import(&ws_updates).expect("import ws updates");
+            let (range, has_pending) = self.workspace.import(&ws_updates).expect("import ws updates");
+            assert!(!has_pending, "unexpected pending workspace updates");
             self.note_received(DocKey::Workspace, &range);
             let local = std::mem::take(&mut self.ws_state);
             self.ws_state = self.workspace.project(local);
@@ -1984,12 +1985,14 @@ impl PersistentDevice {
                     }
                     let notes_seen: BTreeSet<u64> = notes.keys().copied().collect();
                     for (id, updates) in notes {
-                        let range =
+                        let (range, has_pending) =
                             crate::model::apply_to_stored_note(&self.store, id, &updates).unwrap();
+                        assert!(!has_pending, "unexpected pending note updates");
                         self.note_received(DocKey::Note(id), &range);
                     }
                     if !ws_updates.is_empty() {
-                        let range = self.workspace.import(&ws_updates).unwrap();
+                        let (range, has_pending) = self.workspace.import(&ws_updates).unwrap();
+                        assert!(!has_pending, "unexpected pending workspace updates");
                         self.note_received(DocKey::Workspace, &range);
                         let local = std::mem::take(&mut self.ws_state);
                         self.ws_state = self.workspace.project(local);
@@ -6133,4 +6136,435 @@ fn hegel_netem_post_wipe_never_publishes_causally_incomplete_delta_to_peer(tc: T
         "bucket must have zero orphaned objects after pre-wipe delta drop"
     );
 }
+
+/// Regression test: S3 `404 <Code>NoSuchBucket</Code>` (misspelled or deleted bucket)
+/// must be reported as `Status::Failed` on `GET`, `PUT` (including `PUT If-Match`), and
+/// `DELETE`, rather than looking like an empty bucket (`Got::Missing`), wiping a synced
+/// device's local sync state (`epoch`/`seen`/`uploaded`), or looping on CAS retries.
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_s3_404_no_such_bucket_fails_and_preserves_sync_state(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let queue_local_edit = tc.draw(gs::booleans());
+    let trigger_mid_put_head = tc.draw(gs::booleans());
+    let delay_ms = tc.draw(gs::integers::<u64>().min_value(0).max_value(6));
+    let slice_bytes = tc.draw(gs::integers::<usize>().min_value(0).max_value(128));
+    let text_a = tc.draw(
+        gs::text()
+            .alphabet("abc123 \n🦀")
+            .min_size(1)
+            .max_size(32),
+    );
+    let text_b = tc.draw(
+        gs::text()
+            .alphabet("def456 \n✨")
+            .min_size(1)
+            .max_size(32),
+    );
+    let text_a2 = tc.draw(
+        gs::text()
+            .alphabet("xyz789!")
+            .min_size(1)
+            .max_size(24),
+    );
+
+    let bucket = S3Bucket::start();
+
+    // 1. Fresh device polling a nonexistent bucket must fail, never report Up to Date.
+    bucket.set_no_such_bucket(true);
+    let mut fresh = Device::new(9, &bucket, seed ^ 0x999, 50);
+    if delay_ms > 0 {
+        fresh.link.delay.set(Duration::from_millis(delay_ms));
+    }
+    if slice_bytes > 0 {
+        fresh.link.slice_bytes.set(slice_bytes);
+    }
+    match fresh.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains("does not exist"),
+            "expected NoSuchBucket failure message, got: {msg}"
+        ),
+        other => panic!("fresh device polling nonexistent bucket must fail, got {other:?}"),
+    }
+
+    // 2. Bucket exists: Devices A and B sync normally and establish epoch + seen + uploaded.
+    bucket.set_no_such_bucket(false);
+    let mut a = Device::new(1, &bucket, seed ^ 0x111, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0x222, 50);
+    if delay_ms > 0 {
+        a.link.delay.set(Duration::from_millis(delay_ms));
+    }
+    if slice_bytes > 0 {
+        a.link.slice_bytes.set(slice_bytes);
+    }
+
+    let append_note = |dev: &mut Device, note_id: u64, text: &str| {
+        let t = dev.notes[&note_id].get_text("text");
+        t.insert(t.len_unicode(), text).unwrap();
+        dev.notes[&note_id].commit();
+        dev.enqueue_upload(DocKey::Note(note_id));
+    };
+
+    append_note(&mut a, 1, &text_a);
+    assert_eq!(a.step(), Status::Reached);
+    append_note(&mut b, 2, &text_b);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(a.step(), Status::Reached);
+    assert_ne!(a.epoch, 0);
+    assert_eq!(a.uploaded, 1);
+    assert_eq!(a.note_text(2), text_b);
+
+    let saved_epoch = a.epoch;
+    let saved_seen = a.seen.clone();
+    let saved_uploaded = a.uploaded;
+    let saved_generation = a.generation;
+
+    // 3. Bucket disappears (`404 NoSuchBucket`): either immediately or right before `PUT head`
+    //    (exercising the `Cond::IfMatch` 404 branch!).
+    if trigger_mid_put_head {
+        append_note(&mut a, 1, &text_a2);
+        let bucket_clone = bucket.clone();
+        bucket.inject_fault(ServerFault::BeforePut {
+            key_prefix: format!("{TEST_PREFIX}head"),
+            hook: Arc::new(move || bucket_clone.set_no_such_bucket(true)),
+        });
+    } else {
+        bucket.set_no_such_bucket(true);
+        if queue_local_edit {
+            append_note(&mut a, 1, &text_a2);
+        }
+    }
+
+    match a.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains("does not exist"),
+            "expected NoSuchBucket error on synced device, got: {msg}"
+        ),
+        other => panic!("synced device hitting NoSuchBucket must fail, got {other:?}"),
+    }
+
+    // Sync state MUST be preserved intact — never treated as an empty bucket wipe!
+    assert_eq!(a.epoch, saved_epoch, "NoSuchBucket must not wipe epoch");
+    assert_eq!(a.seen, saved_seen, "NoSuchBucket must not wipe seen");
+    assert_eq!(a.uploaded, saved_uploaded, "NoSuchBucket must not wipe uploaded");
+    assert_eq!(
+        a.generation, saved_generation,
+        "NoSuchBucket must not bump generation"
+    );
+
+    // 4. Bucket is restored: A recovers cleanly, flushes any queued edit, and converges with B.
+    bucket.set_no_such_bucket(false);
+    for _ in 0..4 {
+        let status = a.step();
+        assert_eq!(status, Status::Reached);
+        if a.worker.pending_len() == 0 && a.in_flight.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), a.note_text(1));
+    assert_eq!(a.note_text(2), text_b);
+    if trigger_mid_put_head || queue_local_edit {
+        assert_eq!(b.note_text(1), format!("{text_a}{text_a2}"));
+    }
+}
+
+/// Regression test: if a remote batch contains causally-incomplete Loro updates
+/// (`ImportStatus.pending.is_some()`, e.g. from a legacy peer), `apply_to_stored_note`
+/// and `Workspace::import` must report `has_pending == true` so `Model::apply_remote`
+/// freezes `state.seen` on disk and cancels snapshot compaction. Once the missing base
+/// update arrives and the device restarts from its frozen `sync.qe`, it re-pulls both
+/// logs together and converges with zero data loss!
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_pending_causal_update_freezes_seen_and_blocks_compaction_until_restart(
+    tc: TestCase,
+) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let include_workspace_gap = tc.draw(gs::booleans());
+    let base_text = tc.draw(
+        gs::text()
+            .alphabet("abc123 \n")
+            .min_size(1)
+            .max_size(32),
+    );
+    let child_text = tc.draw(
+        gs::text()
+            .alphabet("xyz789!🦀")
+            .min_size(1)
+            .max_size(32),
+    );
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Build a causally dependent pair of note updates: `base_upd` (vv 0..base) and
+    // `child_upd` (vv base..child) which depends causally on `base_upd`.
+    let note_src = LoroDoc::new();
+    note_src.set_peer_id(101).unwrap();
+    note_src.get_text("text").insert(0, &base_text).unwrap();
+    note_src.commit();
+    let base_vv = note_src.oplog_vv();
+    let base_note_upd = note_src.export(ExportMode::all_updates()).unwrap();
+
+    let base_len = note_src.get_text("text").len_unicode();
+    note_src
+        .get_text("text")
+        .insert(base_len, &child_text)
+        .unwrap();
+    note_src.commit();
+    let child_note_upd = note_src.export(ExportMode::updates(&base_vv)).unwrap();
+    let expected_note = note_src.get_text("text").to_string();
+
+    // Optionally also build a causally dependent pair of Workspace updates.
+    let (base_ws_upd, child_ws_upd, expected_tabs) = if include_workspace_gap {
+        let mut ws_src = Workspace::load(None).unwrap();
+        let mut st = State::default();
+        st.windows.push(WindowState {
+            id: 10,
+            tabs: vec![TabState {
+                id: 1,
+                ..TabState::default()
+            }],
+            active_tab: 0,
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        });
+        ws_src.update(&st).unwrap();
+        let ws_base_vv = ws_src.doc().oplog_vv();
+        let ws_base = ws_src.doc().export(ExportMode::all_updates()).unwrap();
+
+        st.windows[0].tabs.push(TabState {
+            id: 2,
+            ..TabState::default()
+        });
+        ws_src.update(&st).unwrap();
+        let ws_child = ws_src
+            .doc()
+            .export(ExportMode::updates(&ws_base_vv))
+            .unwrap();
+        (Some(ws_base), Some(ws_child), vec![1u64, 2u64])
+    } else {
+        (None, None, Vec::new())
+    };
+
+    // Legacy peer 1 publishes ONLY the causally-incomplete `child` updates in `log/1/1`.
+    let mut batch1 = Batch::default();
+    batch1.0.push((DocKey::Note(1), child_note_upd));
+    if let Some(ws_child) = child_ws_upd {
+        batch1.0.push((DocKey::Workspace, ws_child));
+    }
+    let key1 = log_key(1, 1);
+    let sealed1 = seal_with(&cipher, &batch1.encode(), key1.as_bytes()).unwrap();
+    bucket.put_raw(format!("{TEST_PREFIX}{key1}"), sealed1);
+
+    let head1 = Head {
+        epoch: 777,
+        snapshot: None,
+        logs: BTreeMap::from([(1, 1)]),
+    };
+    let head1_bytes = serde_json::to_vec(&head1).unwrap();
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &head1_bytes, b"head").unwrap(),
+    );
+
+    // Device 2 (with real Store + Workspace + snapshot_after = 1) polls the bucket.
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-pending-causal-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), TEST_KEY).unwrap();
+    let mut workspace = Workspace::load(None).unwrap();
+    let link = bucket.new_netem_link(seed ^ 0x555);
+    let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+    let mut persisted_seen: Seen = BTreeMap::new();
+    let mut remote_apply_failed = false;
+
+    let (tx, mut rx) = mpsc::unbounded();
+    let mut worker = Worker::new_for_test(
+        &code,
+        2,
+        persisted_seen.clone(),
+        0,
+        0,
+        tx,
+        1,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mut status = None;
+    assert_eq!(worker.step_once(&mut status), Status::Reached);
+
+    let mut saw_pending = false;
+    let mut cancelled_snapshot = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            Event::Remote { batches, seen, .. } => {
+                let mut all_ok = true;
+                let mut ws_updates = Vec::new();
+                let mut note_updates: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                    match key {
+                        DocKey::Workspace => ws_updates.push(bytes),
+                        DocKey::Note(id) => note_updates.entry(id).or_default().push(bytes),
+                    }
+                }
+                for (id, updates) in note_updates {
+                    let (_range, has_pending) =
+                        crate::model::apply_to_stored_note(&store, id, &updates).unwrap();
+                    if has_pending {
+                        saw_pending = true;
+                        all_ok = false;
+                    }
+                }
+                if !ws_updates.is_empty() {
+                    let (_range, has_pending) = workspace.import(&ws_updates).unwrap();
+                    if has_pending {
+                        saw_pending = true;
+                        all_ok = false;
+                    }
+                }
+                if !all_ok {
+                    remote_apply_failed = true;
+                } else if !remote_apply_failed {
+                    persisted_seen = seen;
+                }
+            }
+            Event::WantSnapshot => {
+                assert!(
+                    remote_apply_failed,
+                    "WantSnapshot must observe remote_apply_failed == true"
+                );
+                worker.push_command(Command::CancelSnapshot);
+                cancelled_snapshot = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_pending, "causally incomplete batch must report has_pending == true");
+    assert!(remote_apply_failed);
+    assert!(
+        persisted_seen.is_empty(),
+        "persisted seen must stay frozen on pending causal update, got {persisted_seen:?}"
+    );
+
+    // Device 2 uploads a local edit on Note 2, pushing backlog >= snapshot_after (= 1)
+    // so Worker::upload emits `Event::WantSnapshot`. Because `remote_apply_failed` is true,
+    // Device 2 MUST send `Command::CancelSnapshot` instead of compacting away `log/1/1`!
+    let note2 = LoroDoc::new();
+    note2.set_peer_id(202).unwrap();
+    note2.get_text("text").insert(0, "local-edit").unwrap();
+    note2.commit();
+    let note2_upd = note2.export(ExportMode::all_updates()).unwrap();
+    worker.push_command(Command::Upload {
+        batch: Batch(vec![(DocKey::Note(2), note2_upd)]),
+        generation: 0,
+    });
+    assert_eq!(worker.step_once(&mut status), Status::Reached);
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, Event::WantSnapshot) {
+            assert!(
+                remote_apply_failed,
+                "WantSnapshot must observe remote_apply_failed == true"
+            );
+            worker.push_command(Command::CancelSnapshot);
+            cancelled_snapshot = true;
+        }
+    }
+    assert!(cancelled_snapshot, "compaction must be cancelled while pending");
+    // Step worker to process CancelSnapshot and verify log/1/1 was NOT compacted/deleted!
+    assert_eq!(worker.step_once(&mut status), Status::Reached);
+    assert!(
+        bucket.objects().contains_key(&format!("{TEST_PREFIX}{key1}")),
+        "log/1/1 must remain in bucket after cancelled compaction"
+    );
+
+    // Now the missing causal base arrives in `log/1/2`!
+    let mut batch2 = Batch::default();
+    batch2.0.push((DocKey::Note(1), base_note_upd));
+    if let Some(ws_base) = base_ws_upd {
+        batch2.0.push((DocKey::Workspace, ws_base));
+    }
+    let key2 = log_key(1, 2);
+    let sealed2 = seal_with(&cipher, &batch2.encode(), key2.as_bytes()).unwrap();
+    bucket.put_raw(format!("{TEST_PREFIX}{key2}"), sealed2);
+
+    let head2 = Head {
+        epoch: 777,
+        snapshot: None,
+        logs: BTreeMap::from([(1, 2)]),
+    };
+    let head2_bytes = serde_json::to_vec(&head2).unwrap();
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &head2_bytes, b"head").unwrap(),
+    );
+
+    // Restart Device 2 from its frozen `persisted_seen`: it re-pulls `log/1/1` + `log/1/2`
+    // together, merges both cleanly with zero pending ops, and recovers ALL data!
+    let (tx2, mut rx2) = mpsc::unbounded();
+    let mut worker2 = Worker::new_for_test(
+        &code,
+        2,
+        persisted_seen.clone(),
+        0,
+        777,
+        tx2,
+        50,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mut status2 = None;
+    assert_eq!(worker2.step_once(&mut status2), Status::Reached);
+
+    let mut applied_cleanly = false;
+    while let Ok(event) = rx2.try_recv() {
+        if let Event::Remote { batches, seen, .. } = event {
+            let mut ws_updates = Vec::new();
+            let mut note_updates: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+            for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                match key {
+                    DocKey::Workspace => ws_updates.push(bytes),
+                    DocKey::Note(id) => note_updates.entry(id).or_default().push(bytes),
+                }
+            }
+            for (id, updates) in note_updates {
+                let (_range, has_pending) =
+                    crate::model::apply_to_stored_note(&store, id, &updates).unwrap();
+                assert!(!has_pending, "note {id} must resolve all pending updates on restart");
+            }
+            if !ws_updates.is_empty() {
+                let (_range, has_pending) = workspace.import(&ws_updates).unwrap();
+                assert!(!has_pending, "workspace must resolve all pending updates on restart");
+            }
+            persisted_seen = seen;
+            applied_cleanly = true;
+        }
+    }
+
+    assert!(applied_cleanly);
+    assert_eq!(persisted_seen, BTreeMap::from([(1, 2)]));
+
+    let stored_note = LoroDoc::new();
+    stored_note.import(&store.read_doc(1).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        stored_note.get_text("text").to_string(),
+        expected_note,
+        "restarted device must recover BOTH base and previously-pending child text"
+    );
+
+    if include_workspace_gap {
+        let projected = workspace.project(State::default());
+        assert_eq!(projected.windows.len(), 1);
+        let tabs: Vec<u64> = projected.windows[0].tabs.iter().map(|t| t.id).collect();
+        assert_eq!(
+            tabs, expected_tabs,
+            "restarted device must recover BOTH base and previously-pending workspace tabs"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

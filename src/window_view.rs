@@ -1373,7 +1373,7 @@ fn wrap_window_frame(
         .into_any_element()
 }
 
-fn resize_edge(
+pub(crate) fn resize_edge(
     pos: gpui::Point<Pixels>,
     shadow: Pixels,
     window_size: Size<Pixels>,
@@ -1384,20 +1384,23 @@ fn resize_edge(
         return None;
     }
     let corner = size(shadow * 1.5, shadow * 1.5);
-    if !tiling.top && Bounds::new(point(px(0.), px(0.)), corner).contains(&pos) {
+    if !tiling.top && !tiling.left && Bounds::new(point(px(0.), px(0.)), corner).contains(&pos) {
         return Some(ResizeEdge::TopLeft);
     }
     if !tiling.top
+        && !tiling.right
         && Bounds::new(point(window_size.width - corner.width, px(0.)), corner).contains(&pos)
     {
         return Some(ResizeEdge::TopRight);
     }
     if !tiling.bottom
+        && !tiling.left
         && Bounds::new(point(px(0.), window_size.height - corner.height), corner).contains(&pos)
     {
         return Some(ResizeEdge::BottomLeft);
     }
     if !tiling.bottom
+        && !tiling.right
         && Bounds::new(
             point(
                 window_size.width - corner.width,

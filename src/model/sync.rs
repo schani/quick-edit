@@ -467,18 +467,30 @@ impl Model {
                 }
             };
             match result {
-                Ok(range) => self.note_received(DocKey::Note(id), &range),
+                Ok((range, has_pending)) => {
+                    self.note_received(DocKey::Note(id), &range);
+                    if has_pending {
+                        all_ok = false;
+                    }
+                }
                 Err(err) => {
                     log::error!("sync: merging note {id}: {err:#}");
                     all_ok = false;
                 }
             }
         }
-        if !workspace.is_empty()
-            && let Err(err) = self.apply_remote_workspace(&workspace, cx)
-        {
-            log::error!("sync: merging windows and tabs: {err:#}");
-            all_ok = false;
+        if !workspace.is_empty() {
+            match self.apply_remote_workspace(&workspace, cx) {
+                Ok(has_pending) => {
+                    if has_pending {
+                        all_ok = false;
+                    }
+                }
+                Err(err) => {
+                    log::error!("sync: merging windows and tabs: {err:#}");
+                    all_ok = false;
+                }
+            }
         }
         // A concurrent remote edit for an already-archived tab whose file did not yet exist
         // on disk writes to `docs/<id>.qe` via `Store::write_doc`; move it to `archive/`
@@ -523,11 +535,15 @@ impl Model {
         }
     }
 
-    fn apply_to_stored_note(&self, id: u64, updates: &[Vec<u8>]) -> Result<VersionRange> {
+    fn apply_to_stored_note(
+        &self,
+        id: u64,
+        updates: &[Vec<u8>],
+    ) -> Result<(VersionRange, bool)> {
         apply_to_stored_note(&self.store, id, updates)
     }
 
-    fn apply_remote_workspace(&mut self, updates: &[Vec<u8>], cx: &mut App) -> Result<()> {
+    fn apply_remote_workspace(&mut self, updates: &[Vec<u8>], cx: &mut App) -> Result<bool> {
         // Flush pending local edits into the tree first so the merge keeps them; if there
         // are none, keep the receive path a pure CRDT merge so arrival order cannot
         // synthesize divergent local ops or echo-upload back to the bucket.
@@ -542,7 +558,7 @@ impl Model {
             .flat_map(|w| w.tabs.iter().map(|t| t.id))
             .collect();
         let prev_archived: HashSet<u64> = self.state.archived.iter().map(|t| t.id).collect();
-        let range = self.workspace.import(updates)?;
+        let (range, has_pending) = self.workspace.import(updates)?;
         self.note_received(DocKey::Workspace, &range);
         let local = std::mem::take(&mut self.state);
         self.state = self.workspace.project(local);
@@ -591,7 +607,7 @@ impl Model {
         if let Err(err) = self.store.save_state(&state, &workspace) {
             log::error!("saving state: {err:#}");
         }
-        Ok(())
+        Ok(has_pending)
     }
 
     /// Sends everything there is, so the bucket can drop the batches it includes.
@@ -677,18 +693,19 @@ pub(crate) fn apply_to_stored_note(
     store: &crate::store::Store,
     id: u64,
     updates: &[Vec<u8>],
-) -> Result<VersionRange> {
+) -> Result<(VersionRange, bool)> {
     let doc = LoroDoc::new();
     if let Some(bytes) = store.read_doc(id)? {
         doc.import(&bytes)?;
     }
     let status = doc.import_batch(updates)?;
+    let has_pending = status.pending.is_some();
     if let Some(pending) = &status.pending {
         log::warn!("sync: note {id} has pending causal updates: {pending:?}");
     }
     if !doc.oplog_vv().is_empty() {
         store.write_doc(id, &doc.export(ExportMode::Snapshot)?)?;
     }
-    Ok(status.success)
+    Ok((status.success, has_pending))
 }
 

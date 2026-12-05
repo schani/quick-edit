@@ -44,7 +44,10 @@ impl Workspace {
         let tree = self.tree();
         self.nodes.clear();
         for node in tree.get_nodes(false) {
-            let Some(id) = meta_i64(&tree, node.id, ID).map(|id| id as u64) else {
+            let Some(id) = meta_i64(&tree, node.id, ID)
+                .map(|id| id as u64)
+                .filter(|&id| id != 0)
+            else {
                 continue;
             };
             let is_window = match meta_str(&tree, node.id, KIND).as_deref() {
@@ -74,10 +77,15 @@ impl Workspace {
     }
 
     /// Merges another device's changes; `project` shows the result.
-    pub fn import(&mut self, updates: &[Vec<u8>]) -> Result<VersionRange> {
+    /// Returns the applied version range and whether any updates remain causally pending.
+    pub fn import(&mut self, updates: &[Vec<u8>]) -> Result<(VersionRange, bool)> {
         let status = self.doc.import_batch(updates)?;
+        let has_pending = status.pending.is_some();
+        if let Some(pending) = &status.pending {
+            log::warn!("sync: workspace has pending causal updates: {pending:?}");
+        }
         self.index();
-        Ok(status.success)
+        Ok((status.success, has_pending))
     }
 
     pub fn snapshot(&self) -> Result<Vec<u8>> {
@@ -104,7 +112,10 @@ impl Workspace {
         let mut archived: HashMap<TabId, u64> = HashMap::new();
         let mut archived_order: Vec<TabId> = Vec::new();
         for root in tree.roots() {
-            let Some(id) = meta_i64(&tree, root, ID).map(|id| id as u64) else {
+            let Some(id) = meta_i64(&tree, root, ID)
+                .map(|id| id as u64)
+                .filter(|&id| id != 0)
+            else {
                 continue;
             };
             if meta_str(&tree, root, KIND).as_deref() == Some(WINDOW) {
@@ -115,7 +126,7 @@ impl Workspace {
                     .filter(|&node| meta_str(&tree, node, KIND).as_deref() == Some(TAB))
                     .filter_map(|node| meta_i64(&tree, node, ID))
                     .map(|id| id as u64)
-                    .filter(|&tab_id| seen_live_tabs.insert(tab_id))
+                    .filter(|&tab_id| tab_id != 0 && seen_live_tabs.insert(tab_id))
                     .map(|tab_id| {
                         tabs.remove(&tab_id).unwrap_or(TabState {
                             id: tab_id,

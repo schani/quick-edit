@@ -2392,3 +2392,334 @@ fn workspace_malformed_kind_cannot_hijack_tab_or_break_nested_delete(tc: TestCas
     // Exactly 1 window + `tab_count` tab nodes remain in the live LoroTree.
     assert_eq!(ws.doc().get_tree("tabs").get_nodes(false).len(), 1 + tab_count);
 }
+
+/// Regression test: if `workspace.qe` decrypts cleanly (valid ciphertext/AEAD) but
+/// contains corrupt Loro bytes, `load_workspace_and_state` must quarantine it to
+/// `workspace.unreadable-*`, delete `sync.qe` once, and persist the rebuilt workspace
+/// immediately so a subsequent launch does NOT rebuild again or wipe a new `sync.qe`.
+#[hegel::test(test_cases = 20)]
+fn store_corrupt_loro_workspace_set_aside_and_repaired_on_init(tc: TestCase) {
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let win_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let mut state = State::default();
+    let mut next_id = 10u64;
+    for _ in 0..win_count {
+        let wid = next_id;
+        next_id += 1;
+        let tab_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+        let mut tabs = Vec::with_capacity(tab_count);
+        for _ in 0..tab_count {
+            let tid = next_id;
+            next_id += 1;
+            tabs.push(TabState {
+                id: tid,
+                ..TabState::default()
+            });
+        }
+        state.windows.push(WindowState {
+            id: wid,
+            tabs,
+            active_tab: 0,
+            open: true,
+            bounds: None,
+            last_activated: wid,
+        });
+    }
+    let mut corrupt_loro = b"BAD_LORO!".to_vec();
+    corrupt_loro.extend_from_slice(&tc.draw(gs::binary().max_size(120)));
+    assert!(Workspace::load(Some(&corrupt_loro)).is_err());
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-corrupt-ws-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+
+    // Write valid `state.qe`, valid-ciphertext corrupt-Loro `workspace.qe`, and `sync.qe`.
+    let state_bytes = serde_json::to_vec(&state).unwrap();
+    store.save_state(&state_bytes, &corrupt_loro).unwrap();
+    store.write_sync_state(b"{\"device\":1}").unwrap();
+    assert!(store.read_sync_state().is_some());
+
+    // First launch: must quarantine corrupt workspace.qe, rebuild, delete sync.qe, and persist.
+    let (_ws1, loaded1, rebuilt1) = crate::model::load_workspace_and_state(&store).unwrap();
+    assert!(rebuilt1, "corrupt Loro workspace must trigger rebuild");
+    assert!(
+        store.read_sync_state().is_none(),
+        "sync.qe must be cleared on workspace rebuild"
+    );
+    let quarantined = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("workspace.unreadable-")
+        });
+    assert!(
+        quarantined,
+        "corrupt Loro workspace.qe must be set aside to workspace.unreadable-*"
+    );
+    let persisted_ws = store
+        .read_workspace()
+        .expect("rebuilt workspace.qe must be persisted immediately");
+    Workspace::load(Some(&persisted_ws))
+        .expect("persisted rebuilt workspace.qe must be valid Loro");
+
+    // Simulate syncing again (writing fresh sync.qe), then relaunch without editing!
+    store.write_sync_state(b"{\"device\":2}").unwrap();
+    let (_ws2, loaded2, rebuilt2) = crate::model::load_workspace_and_state(&store).unwrap();
+    assert!(
+        !rebuilt2,
+        "second launch must load the repaired workspace.qe without rebuilding again"
+    );
+    assert_eq!(
+        store.read_sync_state().as_deref(),
+        Some(&b"{\"device\":2}"[..]),
+        "second launch must NOT wipe sync.qe"
+    );
+    let ids1: Vec<Vec<u64>> = loaded1
+        .windows
+        .iter()
+        .map(|w| w.tabs.iter().map(|t| t.id).collect())
+        .collect();
+    let ids2: Vec<Vec<u64>> = loaded2
+        .windows
+        .iter()
+        .map(|w| w.tabs.iter().map(|t| t.id).collect())
+        .collect();
+    assert_eq!(ids1, ids2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test: malformed `id == 0` window, tab, and archived nodes in a `Workspace`
+/// Loro tree must be ignored by `Workspace::index` and `Workspace::project` so
+/// `State::normalize()` never replaces them with non-deterministic random IDs across peers.
+#[hegel::test(test_cases = 25)]
+fn workspace_project_ignores_zero_id_nodes_deterministically(tc: TestCase) {
+    let tab_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let archived_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
+
+    let mut state = State::default();
+    let tabs: Vec<TabState> = (1..=tab_count as u64)
+        .map(|i| TabState {
+            id: 200 + i,
+            ..TabState::default()
+        })
+        .collect();
+    state.windows.push(WindowState {
+        id: 100,
+        tabs: tabs.clone(),
+        active_tab: 0,
+        open: true,
+        bounds: None,
+        last_activated: 1,
+    });
+    for i in 0..archived_count as u64 {
+        state.archived.push(ArchivedTab {
+            id: 300 + i,
+            archived_at: 1000 + i,
+        });
+    }
+
+    let mut ws_a = Workspace::load(None).unwrap();
+    ws_a.update(&state).unwrap();
+    let snap = ws_a.snapshot().unwrap();
+    let mut ws_b = Workspace::load(Some(&snap)).unwrap();
+
+    // Rogue peer injects `id == 0` nodes in every possible tree position.
+    let rogue = LoroDoc::new();
+    rogue.set_peer_id(1).unwrap();
+    rogue.import(&snap).unwrap();
+    let tree = rogue.get_tree("tabs");
+    let valid_win = tree
+        .roots()
+        .into_iter()
+        .find(|&r| {
+            matches!(
+                tree.get_meta(r).unwrap().get("id"),
+                Some(loro::ValueOrContainer::Value(loro::LoroValue::I64(100)))
+            )
+        })
+        .unwrap();
+
+    // 1. Tab with id == 0 inside the valid window.
+    let zero_tab_in_valid = tree.create(Some(valid_win)).unwrap();
+    tree.get_meta(zero_tab_in_valid)
+        .unwrap()
+        .insert("kind", "tab")
+        .unwrap();
+    tree.get_meta(zero_tab_in_valid)
+        .unwrap()
+        .insert("id", 0i64)
+        .unwrap();
+
+    // 2. Root window with id == 0 containing both a valid tab and a zero-id tab.
+    let zero_win = tree.create(None).unwrap();
+    tree.get_meta(zero_win)
+        .unwrap()
+        .insert("kind", "window")
+        .unwrap();
+    tree.get_meta(zero_win).unwrap().insert("id", 0i64).unwrap();
+    let child_of_zero_win = tree.create(Some(zero_win)).unwrap();
+    tree.get_meta(child_of_zero_win)
+        .unwrap()
+        .insert("kind", "tab")
+        .unwrap();
+    tree.get_meta(child_of_zero_win)
+        .unwrap()
+        .insert("id", 999i64)
+        .unwrap();
+
+    // 3. Root archived tab with id == 0.
+    let zero_arch = tree.create(None).unwrap();
+    tree.get_meta(zero_arch)
+        .unwrap()
+        .insert("kind", "tab")
+        .unwrap();
+    tree.get_meta(zero_arch)
+        .unwrap()
+        .insert("id", 0i64)
+        .unwrap();
+    tree.get_meta(zero_arch)
+        .unwrap()
+        .insert("archived_at", 42i64)
+        .unwrap();
+
+    rogue.commit();
+    let rogue_upd = rogue.export(ExportMode::Snapshot).unwrap();
+
+    ws_a.import(&[rogue_upd.clone()]).unwrap();
+    ws_b.import(&[rogue_upd]).unwrap();
+
+    let mut proj_a = ws_a.project(State::default());
+    proj_a.normalize();
+    let mut proj_b = ws_b.project(State::default());
+    proj_b.normalize();
+
+    assert_eq!(proj_a.windows.len(), 1);
+    assert_eq!(proj_b.windows.len(), 1);
+    assert_eq!(proj_a.windows[0].id, 100);
+    assert_eq!(proj_b.windows[0].id, 100);
+    let a_tabs: Vec<u64> = proj_a.windows[0].tabs.iter().map(|t| t.id).collect();
+    let b_tabs: Vec<u64> = proj_b.windows[0].tabs.iter().map(|t| t.id).collect();
+    let expected_tabs: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+    assert_eq!(a_tabs, expected_tabs);
+    assert_eq!(b_tabs, expected_tabs);
+    let arch_key = |v: &[ArchivedTab]| -> Vec<(u64, u64)> {
+        v.iter().map(|a| (a.id, a.archived_at)).collect()
+    };
+    assert_eq!(arch_key(&proj_a.archived), arch_key(&state.archived));
+    assert_eq!(arch_key(&proj_b.archived), arch_key(&state.archived));
+
+    // `update` cleans up all malformed `id == 0` nodes cleanly.
+    ws_a.update(&proj_a).unwrap();
+    assert_eq!(
+        ws_a.doc().get_tree("tabs").get_nodes(false).len(),
+        1 + tab_count + archived_count
+    );
+}
+
+/// Regression test: `window_view::resize_edge` must never return a resize edge
+/// involving any tiled side (including diagonal corners when only `left` or `right`
+/// is tiled).
+#[hegel::test(test_cases = 200)]
+fn resize_edge_never_returns_tiled_side(tc: TestCase) {
+    use gpui::{ResizeEdge, Tiling, point, px, size};
+
+    let width = tc.draw(gs::integers::<u32>().min_value(80).max_value(1600)) as f32;
+    let height = tc.draw(gs::integers::<u32>().min_value(80).max_value(1200)) as f32;
+    let shadow = tc.draw(gs::integers::<u32>().min_value(4).max_value(24)) as f32;
+    let tiling = Tiling {
+        top: tc.draw(gs::booleans()),
+        left: tc.draw(gs::booleans()),
+        bottom: tc.draw(gs::booleans()),
+        right: tc.draw(gs::booleans()),
+    };
+
+    // Sample points heavily biased toward the 4 corners and 4 edges, plus arbitrary interior points.
+    let zone = tc.draw(gs::integers::<u8>().min_value(0).max_value(8));
+    let margin = shadow * 1.5;
+    let (x, y) = match zone {
+        0 => (0.5, 0.5),
+        1 => (width - 0.5, 0.5),
+        2 => (0.5, height - 0.5),
+        3 => (width - 0.5, height - 0.5),
+        4 => (width * 0.5, 0.5),
+        5 => (width * 0.5, height - 0.5),
+        6 => (0.5, height * 0.5),
+        7 => (width - 0.5, height * 0.5),
+        _ => (
+            tc.draw(gs::integers::<u32>().min_value(0).max_value(width as u32)) as f32,
+            tc.draw(gs::integers::<u32>().min_value(0).max_value(height as u32)) as f32,
+        ),
+    };
+
+    let edge = crate::window_view::resize_edge(
+        point(px(x), px(y)),
+        px(shadow),
+        size(px(width), px(height)),
+        tiling,
+    );
+
+    if let Some(e) = edge {
+        if tiling.top {
+            assert!(
+                !matches!(e, ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight),
+                "tiled top returned {e:?} at ({x},{y}) size=({width},{height}) shadow={shadow} tiling={tiling:?}"
+            );
+        }
+        if tiling.bottom {
+            assert!(
+                !matches!(
+                    e,
+                    ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight
+                ),
+                "tiled bottom returned {e:?} at ({x},{y}) size=({width},{height}) shadow={shadow} tiling={tiling:?}"
+            );
+        }
+        if tiling.left {
+            assert!(
+                !matches!(e, ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft),
+                "tiled left returned {e:?} at ({x},{y}) size=({width},{height}) shadow={shadow} tiling={tiling:?}"
+            );
+        }
+        if tiling.right {
+            assert!(
+                !matches!(
+                    e,
+                    ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight
+                ),
+                "tiled right returned {e:?} at ({x},{y}) size=({width},{height}) shadow={shadow} tiling={tiling:?}"
+            );
+        }
+    }
+
+    // Specific regression check: left-tiled window hovered in top-left corner returns Top, not TopLeft.
+    let left_tiled = Tiling {
+        left: true,
+        ..Tiling::default()
+    };
+    let corner_edge = crate::window_view::resize_edge(
+        point(px(1.0), px(1.0)),
+        px(shadow),
+        size(px(width), px(height)),
+        left_tiled,
+    );
+    assert_eq!(corner_edge, Some(ResizeEdge::Top));
+
+    // And an interior point strictly inside `margin` always returns `None`.
+    if width > margin * 2.0 + 2.0 && height > margin * 2.0 + 2.0 {
+        assert_eq!(
+            crate::window_view::resize_edge(
+                point(px(width * 0.5), px(height * 0.5)),
+                px(shadow),
+                size(px(width), px(height)),
+                tiling,
+            ),
+            None
+        );
+    }
+}
+

@@ -89,6 +89,7 @@ struct BucketState {
     faults: VecDeque<ServerFault>,
     if_match_missing_status: u16,
     put_success_status: u16,
+    no_such_bucket: bool,
 }
 
 impl Default for BucketState {
@@ -99,6 +100,7 @@ impl Default for BucketState {
             faults: VecDeque::new(),
             if_match_missing_status: 412,
             put_success_status: 200,
+            no_such_bucket: false,
         }
     }
 }
@@ -191,6 +193,10 @@ impl S3Bucket {
 
     pub fn set_put_success_status(&self, status: u16) {
         self.state.lock().unwrap().put_success_status = status;
+    }
+
+    pub fn set_no_such_bucket(&self, missing: bool) {
+        self.state.lock().unwrap().no_such_bucket = missing;
     }
 
     pub fn objects(&self) -> BTreeMap<String, StoredObject> {
@@ -475,6 +481,12 @@ async fn handle_s3_conn(
     {
         let hook = hook.clone();
         let _ = tokio::task::spawn_blocking(move || hook()).await;
+    }
+
+    if state.lock().unwrap().no_such_bucket {
+        let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>";
+        return write_response(&mut stream, 404, None, body).await;
     }
 
     match method {

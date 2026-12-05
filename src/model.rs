@@ -211,11 +211,12 @@ impl Doc {
     }
 
     /// Merges another device's updates into the note and the buffer, and saves.
+    /// Returns the applied version range and whether any updates remain causally pending.
     pub fn apply_remote(
         &mut self,
         updates: &[Vec<u8>],
         cx: &mut Context<Self>,
-    ) -> Result<VersionRange> {
+    ) -> Result<(VersionRange, bool)> {
         if let Some(err) = &self.load_error {
             return Err(anyhow!("not loaded: {err}"));
         }
@@ -223,6 +224,13 @@ impl Doc {
         let mut notify_sync = self.dirty || had_local_edits;
         let before = self.note.state_frontiers();
         let status = self.note.import_batch(updates)?;
+        let has_pending = status.pending.is_some();
+        if let Some(pending) = &status.pending {
+            log::warn!(
+                "sync: note {} has pending causal updates: {pending:?}",
+                self.id
+            );
+        }
         let text = self.note.get_text(TEXT);
         if let Some(buffer) = self.buffer.clone() {
             let old = buffer.read(cx).text();
@@ -263,7 +271,7 @@ impl Doc {
         }
         self.dirty = true;
         self.persist(notify_sync, cx);
-        Ok(status.success)
+        Ok((status.success, has_pending))
     }
 
     /// Applies the buffer's edits since the last call to the note.
@@ -409,32 +417,47 @@ pub struct Model {
 
 impl Global for Model {}
 
+pub(crate) fn load_workspace_and_state(store: &Store) -> Result<(Workspace, State, bool)> {
+    let state = store.load_state()?;
+    let workspace = store.read_workspace().and_then(|bytes| {
+        Workspace::load(Some(&bytes))
+            .inspect_err(|err| {
+                log::error!("unreadable workspace: {err:#}");
+                store.set_aside_workspace();
+            })
+            .ok()
+    });
+    let (mut workspace, mut state, rebuilt) = match workspace {
+        Some(workspace) => {
+            let state = workspace.project(state);
+            (workspace, state, false)
+        }
+        // Rebuilt from the state, which has the same structure.
+        None => {
+            store.convert_docs(note_from_text)?;
+            (Workspace::load(None)?, state, true)
+        }
+    };
+    state.normalize();
+    if rebuilt {
+        workspace.update(&state)?;
+        // A rebuilt Workspace has none of the bucket's prior Loro history; clear
+        // `sync.qe` so `start_sync` re-pulls remote workspace state and converges.
+        store.delete_sync_state();
+        // Persist the repaired workspace immediately so the next launch doesn't
+        // rebuild again and wipe `sync.qe` a second time.
+        let state_bytes = serde_json::to_vec(&state)?;
+        let workspace_bytes = workspace.snapshot()?;
+        if let Err(err) = store.save_state(&state_bytes, &workspace_bytes) {
+            log::error!("saving rebuilt workspace: {err:#}");
+        }
+    }
+    Ok((workspace, state, rebuilt))
+}
+
 impl Model {
     pub fn init(store: Store, cx: &mut App) -> Result<()> {
-        let state = store.load_state()?;
-        let workspace = store.read_workspace().and_then(|bytes| {
-            Workspace::load(Some(&bytes))
-                .inspect_err(|err| log::error!("unreadable workspace: {err:#}"))
-                .ok()
-        });
-        let (mut workspace, mut state, rebuilt) = match workspace {
-            Some(workspace) => {
-                let state = workspace.project(state);
-                (workspace, state, false)
-            }
-            // Rebuilt from the state, which has the same structure.
-            None => {
-                store.convert_docs(note_from_text)?;
-                (Workspace::load(None)?, state, true)
-            }
-        };
-        state.normalize();
-        if rebuilt {
-            workspace.update(&state)?;
-            // A rebuilt Workspace has none of the bucket's prior Loro history; clear
-            // `sync.qe` so `start_sync` re-pulls remote workspace state and converges.
-            store.delete_sync_state();
-        }
+        let (workspace, state, _) = load_workspace_and_state(&store)?;
         cx.set_global(Model {
             store,
             state,

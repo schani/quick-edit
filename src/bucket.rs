@@ -678,7 +678,7 @@ impl Worker {
             if etag.is_none() && head.epoch == 0 {
                 head.epoch = fresh_epoch(self.epoch)?;
             }
-            let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
+            let n = head.device_seq(self.device) + 1;
             // Re-PUT if the bucket was wiped (`etag.is_none()`), moved to a different epoch,
             // is a legacy `epoch == 0` bucket, or our sequence number changed; otherwise a
             // wipe between `PUT log/<dev>/1` and `PUT head` would leave a dangling `head`.
@@ -1029,6 +1029,9 @@ impl Remote {
                 Ok(Got::Found(bytes, etag))
             }
             304 => Ok(Got::NotModified),
+            404 if is_no_such_bucket(&mut response) => {
+                Err(HttpStatus(404)).context(format!("bucket {} does not exist", self.bucket.name()))
+            }
             404 => Ok(Got::Missing),
             status => Err(HttpStatus(status)).context(format!("reading {key}")),
         }
@@ -1051,11 +1054,14 @@ impl Remote {
             request = request.header(name, value);
         }
         let sealed = seal_with(&self.cipher, bytes, key.as_bytes())?;
-        let response = request.send(&sealed[..])?;
+        let mut response = request.send(&sealed[..])?;
         match response.status().as_u16() {
             200 | 201 => Ok(Some(etag(&response)?)),
             412 => Ok(None),
             409 if !matches!(cond, Cond::None) => Ok(None),
+            404 if is_no_such_bucket(&mut response) => {
+                Err(HttpStatus(404)).context(format!("bucket {} does not exist", self.bucket.name()))
+            }
             // AWS S3 returns 404 NoSuchKey when PutObject with If-Match targets a missing key.
             404 if matches!(cond, Cond::IfMatch(_)) => Ok(None),
             status => Err(HttpStatus(status)).context(format!("writing {key}")),
@@ -1065,15 +1071,32 @@ impl Remote {
     fn delete(&self, key: &str) -> Result<()> {
         let object = format!("{}{key}", self.prefix);
         let action = actions::DeleteObject::new(&self.bucket, Some(&self.credentials), &object);
-        let response = self
+        let mut response = self
             .agent
             .delete(action.sign(SIGNATURE_LIFETIME).as_str())
             .call()?;
         match response.status().as_u16() {
-            200 | 204 | 404 => Ok(()),
+            200 | 204 => Ok(()),
+            404 if is_no_such_bucket(&mut response) => {
+                Err(HttpStatus(404)).context(format!("bucket {} does not exist", self.bucket.name()))
+            }
+            404 => Ok(()),
             status => Err(HttpStatus(status)).context(format!("deleting {key}")),
         }
     }
+}
+
+/// Distinguishes S3 `404 NoSuchBucket` (missing/deleted bucket) from `404 NoSuchKey` (missing object).
+fn is_no_such_bucket(response: &mut ureq::http::Response<ureq::Body>) -> bool {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = response
+        .body_mut()
+        .as_reader()
+        .take(4096)
+        .read_to_end(&mut buf);
+    const TAG: &[u8] = b"<Code>NoSuchBucket</Code>";
+    buf.windows(TAG.len()).any(|w| w == TAG)
 }
 
 /// A status the bucket answered with that it shouldn't have.

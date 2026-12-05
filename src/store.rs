@@ -198,6 +198,11 @@ impl Store {
             .ok()
     }
 
+    /// Moves `workspace.qe` aside after it decrypted cleanly but failed to parse.
+    pub fn set_aside_workspace(&self) {
+        set_aside(&self.workspace_path());
+    }
+
     /// Saves the state and the workspace.
     pub fn save_state(&self, state: &[u8], workspace: &[u8]) -> Result<()> {
         let seq = self.state_writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
