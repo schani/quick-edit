@@ -4048,6 +4048,321 @@ fn hegel_netem_upload_cas_contention_cap_returns_unreachable_not_spin(tc: TestCa
     assert_eq!(actual, expected);
 }
 
+fn read_head(bucket: &S3Bucket) -> Head {
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let objs = bucket.objects();
+    serde_json::from_slice(
+        &open_with(&cipher, &objs[&format!("{TEST_PREFIX}head")].body, b"head").unwrap(),
+    )
+    .unwrap()
+}
+
+/// Regression test: real AWS S3 returns `404 NoSuchKey` (not `412`) when `PutObject` with
+/// `If-Match` targets a key that was deleted/wiped. `Remote::put` MUST treat `404` on
+/// `Cond::IfMatch` as a CAS mismatch (retry via `IfAbsent` with `Status::Reached`, cleaning up
+/// the uncommitted pre-wipe log), while still failing with `Status::Failed` on `404` for
+/// `Cond::None` / `Cond::IfAbsent` (e.g. `NoSuchBucket`).
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_s3_404_nosuchkey_on_if_match_recovers_without_failing(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n_pre = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let post_text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+
+    let bucket = S3Bucket::start();
+    // Emulate real AWS S3: PUT + If-Match on a missing key returns 404 NoSuchKey.
+    bucket.set_if_match_missing_status(404);
+
+    let mut a = Device::new(1, &bucket, seed ^ 0x4041, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0x4042, 50);
+
+    for i in 0..n_pre {
+        a.notes[&1]
+            .get_text("text")
+            .insert(0, &format!("pre{i}-"))
+            .unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(a.uploaded, n_pre as u64);
+
+    // Externally wipe the bucket while A still has `head` cached.
+    bucket.clear_objects();
+
+    // A uploads a new edit: its first `PUT head` uses `If-Match: <old-etag>` -> AWS S3 404!
+    // Must recover seamlessly inside the CAS loop (Status::Reached, never Status::Failed)
+    // and clean up the uncommitted `log/1/(n_pre+1)` orphan.
+    a.notes[&1].get_text("text").insert(0, &post_text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(
+        a.step(),
+        Status::Reached,
+        "AWS S3 404 NoSuchKey on PUT If-Match must recover via CAS retry without Status::Failed"
+    );
+    assert_eq!(a.uploaded, 1, "post-wipe upload must restart cleanly at seq 1");
+
+    // Bucket must contain ONLY head + log/1/1 (the orphan log/1/(n_pre+1) was deleted).
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected, "pre-wipe uncommitted log must not be left orphaned");
+
+    // Verify a persistent 404 on Cond::None (e.g. NoSuchBucket) STILL surfaces Status::Failed.
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}log/"),
+        status: 404,
+    });
+    b.notes[&1].get_text("text").insert(0, "x").unwrap();
+    b.notes[&1].commit();
+    b.enqueue_upload(DocKey::Note(1));
+    assert!(
+        matches!(b.step(), Status::Failed(_)),
+        "404 on unconditional PUT (NoSuchBucket) must still return Status::Failed"
+    );
+}
+
+/// Regression test: after an external bucket wipe, a peer whose `seen[A]` was `n_pre` MUST
+/// reset its stale cursor (both when polling during the empty window AND when polling only
+/// after A has uploaded `1..=n_post` with `n_post < n_pre`, AND when B itself uploads and
+/// snapshots before A uploads). Neither `poll` nor `snapshot` may skip or delete A's new logs.
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_external_bucket_wipe_resets_peer_seen_and_converges(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n_pre = tc.draw(gs::integers::<usize>().min_value(2).max_value(5));
+    let n_post = tc.draw(gs::integers::<usize>().min_value(1).max_value(n_pre - 1));
+    let b_polls_while_empty = tc.draw(gs::booleans());
+    let b_snapshots_before_a = tc.draw(gs::booleans());
+
+    let bucket = S3Bucket::start();
+    bucket.set_if_match_missing_status(404);
+
+    let mut a = Device::new(1, &bucket, seed ^ 0xE1, 2);
+    let mut b = Device::new(2, &bucket, seed ^ 0xE2, 2);
+
+    // Phase 1: A uploads `n_pre` batches and B syncs them (`b.seen[1] == n_pre`).
+    for i in 0..n_pre {
+        a.notes[&1]
+            .get_text("text")
+            .insert(0, &format!("a{i};"))
+            .unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.seen.get(&1).copied(), Some(n_pre as u64));
+    assert_eq!(a.note_text(1), b.note_text(1));
+
+    // Phase 2: External bucket wipe!
+    bucket.clear_objects();
+
+    if b_polls_while_empty {
+        assert_eq!(b.step(), Status::Reached);
+        assert!(
+            b.seen.is_empty(),
+            "polling an empty wiped bucket must clear stale peer cursors"
+        );
+    }
+
+    if b_snapshots_before_a {
+        // B uploads 2 batches (triggering snapshot) BEFORE A has uploaded anything post-wipe.
+        // Even if B did not poll while empty, B's snapshot MUST NOT publish phantom `covers[1] = n_pre`.
+        for i in 0..2 {
+            b.notes[&2]
+                .get_text("text")
+                .insert(0, &format!("b{i};"))
+                .unwrap();
+            b.notes[&2].commit();
+            b.enqueue_upload(DocKey::Note(2));
+            assert_eq!(b.step(), Status::Reached);
+        }
+        // Flush snapshot if triggered.
+        assert_eq!(b.step(), Status::Reached);
+        let head = read_head(&bucket);
+        if let Some(snap) = &head.snapshot {
+            assert!(
+                !snap.covers.contains_key(&1),
+                "post-wipe snapshot must not claim to cover pre-wipe peer A logs: {:?}",
+                snap.covers
+            );
+        }
+    }
+
+    // Phase 3: A uploads `n_post < n_pre` fresh edits into the wiped bucket.
+    for i in 0..n_post {
+        a.notes[&1]
+            .get_text("text")
+            .insert(0, &format!("post{i};"))
+            .unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+
+    // Phase 4: Both devices sync and MUST converge on every note!
+    for _ in 0..4 {
+        assert_eq!(b.step(), Status::Reached);
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(
+        b.note_text(1),
+        a.note_text(1),
+        "B skipped A's post-wipe batches (n_post={n_post} < n_pre={n_pre})!"
+    );
+    assert_eq!(b.note_text(2), a.note_text(2));
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+}
+
+/// Regression test: `Worker::snapshot` bounds its CAS retry loop at 16 (returning
+/// `Status::Unreachable` on persistent 412s without re-uploading the snapshot object) and
+/// cleanly aborts + deletes its uploaded snapshot if AWS S3 returns `404 NoSuchKey` because
+/// the bucket was wiped before `replace_head`.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_snapshot_cas_contention_cap_and_aws_404_recovery(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+
+    let bucket = S3Bucket::start();
+    bucket.set_if_match_missing_status(404);
+
+    let mut a = Device::new(1, &bucket, seed ^ 0x5A1, 1);
+
+    a.notes[&1].get_text("text").insert(0, &text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.worker.pending_len(), 1, "snapshot_after=1 must queue snapshot");
+
+    // Part 1: 16 consecutive 412s on `PUT head` exhaust the snapshot CAS retry cap cleanly.
+    for _ in 0..16 {
+        bucket.inject_fault(ServerFault::HttpStatus {
+            method: Some("PUT"),
+            key_prefix: format!("{TEST_PREFIX}head"),
+            status: 412,
+        });
+    }
+    assert_eq!(
+        a.step(),
+        Status::Unreachable,
+        "exhausted snapshot CAS retries must return Status::Unreachable"
+    );
+    assert_eq!(a.worker.pending_len(), 1, "snapshot must stay pending for retry");
+
+    let snaps_before: Vec<String> = bucket
+        .objects()
+        .keys()
+        .filter(|k| k.starts_with(&format!("{TEST_PREFIX}snap/")))
+        .cloned()
+        .collect();
+    assert_eq!(snaps_before.len(), 1, "exactly one snapshot object must have been uploaded");
+
+    assert_eq!(a.step(), Status::Reached);
+    let head = read_head(&bucket);
+    assert_eq!(
+        format!("{TEST_PREFIX}{}", head.snapshot.as_ref().unwrap().key),
+        snaps_before[0],
+        "retry must reuse the already-uploaded snapshot key without uploading a duplicate"
+    );
+
+    // Part 2: AWS 404 on snapshot `replace_head` (`If-Match`) retries cleanly without
+    // Status::Failed, AND a full wipe detected via `refresh_head` skips uploading `snap/*`.
+    a.notes[&1].get_text("text").insert(0, "!").unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.worker.pending_len(), 1, "second upload must queue another snapshot");
+
+    // Simulate a one-shot AWS S3 404 NoSuchKey right on `PUT head` (`If-Match`) during snapshot.
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        status: 404,
+    });
+    assert_eq!(
+        a.step(),
+        Status::Reached,
+        "AWS 404 NoSuchKey on snapshot replace_head If-Match must retry via CAS loop cleanly"
+    );
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+
+    // Part 3: External wipe before snapshot flush is caught by `refresh_head` before PUT snap/*.
+    a.notes[&1].get_text("text").insert(0, "?").unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.worker.pending_len(), 1);
+
+    bucket.clear_objects();
+    assert_eq!(
+        a.step(),
+        Status::Reached,
+        "external wipe before snapshot flush must abort cleanly without writing an empty snapshot"
+    );
+    assert!(
+        bucket.objects().is_empty(),
+        "aborted post-wipe snapshot must leave bucket empty: {:?}",
+        bucket.objects().keys().collect::<Vec<_>>()
+    );
+}
+
+/// Regression test: if another device already committed a superseding snapshot before this
+/// device begins uploading its queued `Command::Snapshot`, `Worker::snapshot` MUST detect
+/// supersession on `head` BEFORE uploading `snap/*` (avoiding both a wasted PUT and DELETE).
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_superseded_snapshot_skips_redundant_put_and_delete(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(25));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl🎉\n").min_size(1).max_size(25));
+
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed ^ 0x5B1, 1);
+    let mut b = Device::new(2, &bucket, seed ^ 0x5B2, 1);
+
+    // A uploads batch 1 (which triggers WantSnapshot, queued in A's worker but not yet flushed).
+    a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.worker.pending_len(), 1);
+
+    // Before A flushes its snapshot, B pulls A's batch, uploads B's batch, and commits a
+    // strictly newer snapshot covering {A: 1, B: 1}.
+    assert_eq!(b.step(), Status::Reached);
+    b.notes[&1].get_text("text").insert(0, &text_b).unwrap();
+    b.notes[&1].commit();
+    b.enqueue_upload(DocKey::Note(1));
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.step(), Status::Reached);
+
+    let snap_b = read_head(&bucket)
+        .snapshot
+        .expect("B must have committed snap_b")
+        .key;
+
+    // Now A flushes its superseded snapshot. Because supersession is checked before PUT,
+    // A must only GET head (for snapshot) + GET head (304 for poll) + GET snap_b — zero PUTs
+    // and zero DELETEs!
+    let reqs_before = bucket.request_count();
+    assert_eq!(a.step(), Status::Reached);
+    let reqs = bucket.request_count() - reqs_before;
+    assert!(
+        reqs <= 4,
+        "superseded snapshot should skip PUT+DELETE and take <= 4 requests, took {reqs}"
+    );
+    assert_eq!(read_head(&bucket).snapshot.unwrap().key, snap_b);
+    assert_eq!(a.note_text(1), b.note_text(1));
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+}
+
 
 
 

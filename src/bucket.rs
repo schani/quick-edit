@@ -479,13 +479,25 @@ impl Worker {
         if let Some((head, etag)) = &self.head {
             return Ok((head.clone(), Some(etag.clone())));
         }
-        match self.remote.get("head", None)? {
+        self.refresh_head()
+    }
+
+    fn refresh_head(&mut self) -> Result<(Head, Option<String>)> {
+        let cached = self.head.as_ref().map(|(_, etag)| etag.clone());
+        match self.remote.get("head", cached.as_deref())? {
+            Got::NotModified => match &self.head {
+                Some((head, etag)) => Ok((head.clone(), Some(etag.clone()))),
+                None => Ok((Head::default(), None)),
+            },
+            Got::Missing => {
+                self.head = None;
+                Ok((Head::default(), None))
+            }
             Got::Found(bytes, etag) => {
                 let head: Head = serde_json::from_slice(&bytes)?;
                 self.head = Some((head.clone(), etag.clone()));
                 Ok((head, Some(etag)))
             }
-            _ => Ok((Head::default(), None)),
         }
     }
 
@@ -519,6 +531,11 @@ impl Worker {
             let (mut head, etag) = self.head()?;
             let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
             if uploaded_n != Some(n) {
+                if let Some(prev) = uploaded_n
+                    && prev > n
+                {
+                    self.to_delete.push_back(log_key(self.device, prev));
+                }
                 self.remote
                     .put(&log_key(self.device, n), &batch, Cond::None)?;
                 uploaded_n = Some(n);
@@ -541,21 +558,8 @@ impl Worker {
     }
 
     fn snapshot(&mut self, batch: Vec<u8>, covers: Seen) -> Result<()> {
-        let key = match &self.pending_snapshot_key {
-            Some(existing) => existing.clone(),
-            None => {
-                let fresh = format!("snap/{:016x}", getrandom::u64()?);
-                self.pending_snapshot_key = Some(fresh.clone());
-                self.pending_snapshot_uploaded = false;
-                fresh
-            }
-        };
-        if !self.pending_snapshot_uploaded {
-            self.remote.put(&key, &batch, Cond::None)?;
-            self.pending_snapshot_uploaded = true;
-        }
         for _ in 0..16 {
-            let (mut head, etag) = self.head()?;
+            let (mut head, etag) = self.refresh_head()?;
             let old = head.snapshot.clone();
             let prev_replaced = self.pending_replaced_snapshot.take();
             if let Some(prev) = &prev_replaced
@@ -565,11 +569,14 @@ impl Worker {
                 // `prev`); ensure the superseded snapshot is deleted.
                 self.to_delete.push_back(prev.key.clone());
             }
-            if old.as_ref().is_some_and(|s| s.key == key) {
+            if let Some(existing_key) = &self.pending_snapshot_key
+                && let Some(cur) = &old
+                && cur.key == *existing_key
+            {
                 // Our previous attempt already committed `head` before its response was lost.
                 // Queue only the logs newly covered since the snapshot we replaced.
                 let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
-                for (&device, &n) in &covers {
+                for (&device, &n) in &cur.covers {
                     let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
                     for k in from..=n {
                         self.to_delete.push_back(log_key(device, k));
@@ -578,23 +585,42 @@ impl Worker {
                 return Ok(());
             }
             let old_covers = old.as_ref().map(|s| s.covers.clone()).unwrap_or_default();
-            let superseded = old_covers
+            // Never claim to cover sequence numbers absent from `head` (e.g. after an
+            // external bucket wipe/rollback while stale `seen` entries were queued).
+            let clamped_covers: Seen = covers
                 .iter()
-                .any(|(device, n)| covers.get(device).copied().unwrap_or(0) < *n)
+                .filter_map(|(&device, &n)| {
+                    let head_n = head
+                        .logs
+                        .get(&device)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(old_covers.get(&device).copied().unwrap_or(0));
+                    let clamped = n.min(head_n);
+                    (clamped > 0).then_some((device, clamped))
+                })
+                .collect();
+            let superseded = clamped_covers.is_empty()
+                || old_covers
+                    .iter()
+                    .any(|(device, n)| clamped_covers.get(device).copied().unwrap_or(0) < *n)
                 || (old.is_some()
-                    && covers
+                    && clamped_covers
                         .iter()
                         .all(|(device, n)| old_covers.get(device).copied().unwrap_or(0) >= *n));
             if superseded {
-                // Someone else's newer or equivalent snapshot got there first.
-                self.to_delete.push_back(key);
+                // Someone else's newer or equivalent snapshot got there first (or the
+                // bucket has nothing covered by this snapshot).
+                if let Some(key) = self.pending_snapshot_key.clone() {
+                    self.to_delete.push_back(key);
+                }
                 if self.pending_snapshot_attempted {
                     // Our earlier ambiguous `replace_head` may have committed before being
                     // superseded; the superseding snapshot only deleted logs above our
                     // `covers`, so ensure logs between `prev` and `min(covers, old_covers)`
                     // are cleaned up.
                     let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
-                    for (&device, &n) in &covers {
+                    for (&device, &n) in &clamped_covers {
                         let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
                         let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
                         for k in from..=up_to {
@@ -604,9 +630,22 @@ impl Worker {
                 }
                 return Ok(());
             }
+            let key = match &self.pending_snapshot_key {
+                Some(existing) => existing.clone(),
+                None => {
+                    let fresh = format!("snap/{:016x}", getrandom::u64()?);
+                    self.pending_snapshot_key = Some(fresh.clone());
+                    self.pending_snapshot_uploaded = false;
+                    fresh
+                }
+            };
+            if !self.pending_snapshot_uploaded {
+                self.remote.put(&key, &batch, Cond::None)?;
+                self.pending_snapshot_uploaded = true;
+            }
             head.snapshot = Some(Snapshot {
                 key: key.clone(),
-                covers: covers.clone(),
+                covers: clamped_covers.clone(),
             });
             self.pending_replaced_snapshot = old.clone();
             self.pending_snapshot_attempted = true;
@@ -617,7 +656,7 @@ impl Worker {
             }
             self.pending_replaced_snapshot = None;
             self.pending_snapshot_attempted = false;
-            for (&device, &n) in &covers {
+            for (&device, &n) in &clamped_covers {
                 let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
                 for k in from..=n {
                     self.to_delete.push_back(log_key(device, k));
@@ -643,6 +682,13 @@ impl Worker {
                 },
                 Got::Missing => {
                     self.head = None;
+                    if !self.seen.is_empty() {
+                        self.seen.clear();
+                        let _ = self.events.unbounded_send(Event::Remote {
+                            batches: Vec::new(),
+                            seen: Seen::new(),
+                        });
+                    }
                     return Ok(());
                 }
                 Got::Found(bytes, etag) => {
@@ -652,6 +698,18 @@ impl Worker {
                 }
             };
             let mut seen = self.seen.clone();
+            // `head` is strictly monotonic in normal operation; if any peer's sequence in
+            // `head` moved backwards (e.g. external bucket wipe/rollback), drop the stale
+            // cursor so new batches from that peer are fetched rather than skipped.
+            seen.retain(|device, &mut s| {
+                let log_n = head.logs.get(device).copied().unwrap_or(0);
+                let snap_n = head
+                    .snapshot
+                    .as_ref()
+                    .and_then(|sn| sn.covers.get(device).copied())
+                    .unwrap_or(0);
+                s <= log_n.max(snap_n)
+            });
             let mut batches = Vec::new();
             let behind = |seen: &Seen, device: &u64, n: &u64| {
                 *device != self.device && seen.get(device).copied().unwrap_or(0) < *n
@@ -706,7 +764,7 @@ impl Worker {
                 last_missing_etag = Some(etag);
                 continue;
             }
-            if !batches.is_empty() {
+            if !batches.is_empty() || seen != self.seen {
                 self.seen = seen.clone();
                 let _ = self.events.unbounded_send(Event::Remote { batches, seen });
             }
@@ -803,6 +861,8 @@ impl Remote {
             200 => Ok(Some(etag(&response)?)),
             412 => Ok(None),
             409 if !matches!(cond, Cond::None) => Ok(None),
+            // AWS S3 returns 404 NoSuchKey when PutObject with If-Match targets a missing key.
+            404 if matches!(cond, Cond::IfMatch(_)) => Ok(None),
             status => Err(HttpStatus(status)).context(format!("writing {key}")),
         }
     }

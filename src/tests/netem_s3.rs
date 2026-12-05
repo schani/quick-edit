@@ -77,11 +77,22 @@ pub struct StoredObject {
     pub etag: String,
 }
 
-#[derive(Default)]
 struct BucketState {
     objects: BTreeMap<String, StoredObject>,
     etag_seq: u64,
     faults: VecDeque<ServerFault>,
+    if_match_missing_status: u16,
+}
+
+impl Default for BucketState {
+    fn default() -> Self {
+        Self {
+            objects: BTreeMap::new(),
+            etag_seq: 0,
+            faults: VecDeque::new(),
+            if_match_missing_status: 412,
+        }
+    }
 }
 
 /// Shared handle to the in-process S3 bucket backing all simulated devices.
@@ -164,6 +175,10 @@ impl S3Bucket {
 
     pub fn clear_faults(&self) {
         self.state.lock().unwrap().faults.clear();
+    }
+
+    pub fn set_if_match_missing_status(&self, status: u16) {
+        self.state.lock().unwrap().if_match_missing_status = status;
     }
 
     pub fn objects(&self) -> BTreeMap<String, StoredObject> {
@@ -487,15 +502,19 @@ async fn handle_s3_conn(
             let outcome = {
                 let mut guard = state.lock().unwrap();
                 let existing_etag = guard.objects.get(&key).map(|o| o.etag.clone());
-                let precondition_ok = if if_none_match.as_deref() == Some("*") {
-                    existing_etag.is_none()
+                let fail_status = if if_none_match.as_deref() == Some("*") {
+                    existing_etag.is_some().then_some(412)
                 } else if let Some(expected) = &if_match {
-                    existing_etag.as_deref() == Some(expected.as_str())
+                    match existing_etag.as_deref() {
+                        None => Some(guard.if_match_missing_status),
+                        Some(cur) if cur != expected.as_str() => Some(412),
+                        Some(_) => None,
+                    }
                 } else {
-                    true
-                };
-                if !precondition_ok {
                     None
+                };
+                if let Some(status) = fail_status {
+                    Err(status)
                 } else {
                     guard.etag_seq += 1;
                     let etag = format!("\"v{}\"", guard.etag_seq);
@@ -506,12 +525,12 @@ async fn handle_s3_conn(
                             etag: etag.clone(),
                         },
                     );
-                    Some(etag)
+                    Ok(etag)
                 }
             };
             match outcome {
-                None => write_response(&mut stream, 412, None, &[]).await,
-                Some(etag) => {
+                Err(status) => write_response(&mut stream, status, None, &[]).await,
+                Ok(etag) => {
                     if matches!(fault, Some(ServerFault::DropAfterCommit { .. })) {
                         // Server committed the PUT, now reset TCP before the client sees 200 OK!
                         let _ = stream.set_reset_linger();

@@ -51,6 +51,9 @@ pub struct Session {
     reached: Option<Status>,
     /// What `status` returned last.
     shown: SyncStatus,
+    /// Once any remote batch fails to apply in this session, freeze `state.seen` so
+    /// subsequent cumulative `Event::Remote.seen` updates cannot skip the failed batch.
+    remote_apply_failed: bool,
     _events: Task<()>,
 }
 
@@ -156,6 +159,7 @@ impl Model {
             upload_task: None,
             reached: None,
             shown: SyncStatus::Connecting,
+            remote_apply_failed: false,
             _events: events,
         });
         // Whatever the bucket doesn't have yet — always scan stored docs too, since
@@ -282,9 +286,27 @@ impl Model {
                 self.sync_status_changed();
             }
             Event::Remote { batches, seen } => {
+                if batches.is_empty() {
+                    if let Some(session) = &mut self.sync {
+                        if !session.remote_apply_failed {
+                            session.state.seen = seen;
+                        } else {
+                            session
+                                .state
+                                .seen
+                                .retain(|d, s| seen.get(d).is_some_and(|&n| *s <= n));
+                        }
+                    }
+                    self.save_sync_state();
+                    return;
+                }
                 let applied = self.apply_remote(batches, cx);
-                if applied && let Some(session) = &mut self.sync {
-                    session.state.seen = seen;
+                if let Some(session) = &mut self.sync {
+                    if !applied {
+                        session.remote_apply_failed = true;
+                    } else if !session.remote_apply_failed {
+                        session.state.seen = seen;
+                    }
                 }
                 self.save_sync_state();
             }
