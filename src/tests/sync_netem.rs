@@ -3741,6 +3741,313 @@ fn hegel_netem_five_device_concurrent_compaction_race_and_snapshot_seen_invarian
     }
 }
 
+/// Regression test: if `Model::send_snapshot` fails locally (e.g. unreadable doc) and sends
+/// `Command::CancelSnapshot`, `Worker.snapshot_wanted` MUST reset so subsequent uploads still
+/// emit `Event::WantSnapshot` and compact the bucket instead of permanently wedging compaction.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_cancel_snapshot_unwedges_compaction(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let a_edit1 = tc.draw(gs::text().alphabet("abcdef\n").min_size(1).max_size(20));
+    let a_edit2 = tc.draw(gs::text().alphabet("ghijkl\n").min_size(1).max_size(20));
+    let a_edit3 = tc.draw(gs::text().alphabet("mnopqr\n").min_size(1).max_size(20));
+
+    let bucket = S3Bucket::start();
+    // snapshot_after = 2 so the 2nd upload requests a snapshot.
+    let mut a = Device::new(1, &bucket, seed ^ 0xA1, 2);
+    let mut b = Device::new(2, &bucket, seed ^ 0xB2, 2);
+
+    let step_collect_want_snapshot = |dev: &mut Device| -> (Status, bool) {
+        let st = dev.worker.step_once(&mut dev.worker_status);
+        let mut wanted = false;
+        while let Ok(event) = dev.events.try_recv() {
+            match event {
+                Event::Uploaded { seq } => {
+                    for (key, vv) in dev.in_flight.pop_front().unwrap_or_default() {
+                        dev.known.entry(key).or_default().merge(&vv);
+                    }
+                    dev.uploaded = seq;
+                }
+                Event::Remote { batches, seen } => {
+                    dev.apply_remote(batches);
+                    dev.seen = seen;
+                }
+                Event::WantSnapshot => wanted = true,
+                Event::Status(status) => dev.last_status = Some(status),
+            }
+        }
+        (st, wanted)
+    };
+
+    a.notes[&1].get_text("text").insert(0, &a_edit1).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    let (st, wanted) = step_collect_want_snapshot(&mut a);
+    assert_eq!(st, Status::Reached);
+    assert!(!wanted);
+
+    a.notes[&1].get_text("text").insert(0, &a_edit2).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    let (st, wanted) = step_collect_want_snapshot(&mut a);
+    assert_eq!(st, Status::Reached);
+    assert!(
+        wanted,
+        "2nd upload must request a snapshot when snapshot_after = 2"
+    );
+
+    // Simulate `Model::send_snapshot` hitting a local error and sending `CancelSnapshot`.
+    a.worker.push_command(Command::CancelSnapshot);
+    let (st, wanted) = step_collect_want_snapshot(&mut a);
+    assert_eq!(st, Status::Reached);
+    assert!(!wanted);
+
+    // The 3rd upload MUST request a snapshot again (compaction was not permanently wedged!).
+    a.notes[&1].get_text("text").insert(0, &a_edit3).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    let (st, wanted) = step_collect_want_snapshot(&mut a);
+    assert_eq!(st, Status::Reached);
+    assert!(
+        wanted,
+        "upload after CancelSnapshot must emit WantSnapshot again!"
+    );
+
+    // Now fulfill the snapshot and verify clean compaction + convergence.
+    a.enqueue_snapshot();
+    assert_eq!(a.step(), Status::Reached);
+
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(a.note_text(1), b.note_text(1));
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected, "bucket must have zero leaked logs after compaction");
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let objs = bucket.objects();
+    let head: Head = serde_json::from_slice(
+        &open_with(&cipher, &objs[&format!("{TEST_PREFIX}head")].body, b"head").unwrap(),
+    )
+    .unwrap();
+    assert!(head.snapshot.is_some(), "bucket must now have a snapshot");
+}
+
+/// Regression test: if Device A uploads `snap/AAA` and its `replace_head` commits before the
+/// response drops, then Device B supersedes `snap/AAA` with `snap/BBB` and deletes `snap/AAA`,
+/// Device A's retry MUST NOT re-PUT `snap/AAA` (resurrecting a deleted snapshot object!).
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_snapshot_retry_does_not_resurrect_superseded_snapshot(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let edit_a1 = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let edit_a2 = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+    let edit_b1 = tc.draw(gs::text().alphabet("mnopqr").min_size(1).max_size(15));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let read_head = |bucket: &S3Bucket| -> Head {
+        let objs = bucket.objects();
+        serde_json::from_slice(
+            &open_with(&cipher, &objs[&format!("{TEST_PREFIX}head")].body, b"head").unwrap(),
+        )
+        .unwrap()
+    };
+
+    let mut a = Device::new(1, &bucket, seed ^ 0x11, 2);
+    let mut b = Device::new(2, &bucket, seed ^ 0x22, 2);
+
+    // A uploads 2 batches -> `step()` drains `WantSnapshot` and enqueues `Command::Snapshot`.
+    a.notes[&1].get_text("text").insert(0, &edit_a1).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+
+    a.notes[&1].get_text("text").insert(0, &edit_a2).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.worker.pending_len(), 1, "WantSnapshot must have queued Command::Snapshot");
+
+    // A's snapshot commits `head` on S3, then TCP drops before A sees the 200 ACK!
+    bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    assert_eq!(a.step(), Status::Unreachable);
+
+    let snap_a = read_head(&bucket)
+        .snapshot
+        .expect("A's DropAfterCommit must have committed snap_a")
+        .key;
+    assert!(bucket.objects().contains_key(&format!("{TEST_PREFIX}{snap_a}")));
+
+    // Device B syncs, uploads its own batch, compacts to `snap_b`, and deletes `snap_a`!
+    assert_eq!(b.step(), Status::Reached);
+    b.notes[&1].get_text("text").insert(0, &edit_b1).unwrap();
+    b.notes[&1].commit();
+    b.enqueue_upload(DocKey::Note(1));
+    assert_eq!(b.step(), Status::Reached);
+    b.enqueue_snapshot();
+    assert_eq!(b.step(), Status::Reached);
+
+    let snap_b = read_head(&bucket)
+        .snapshot
+        .expect("B must have committed snap_b")
+        .key;
+    assert_ne!(snap_a, snap_b);
+    assert!(
+        !bucket.objects().contains_key(&format!("{TEST_PREFIX}{snap_a}")),
+        "B must have deleted snap_a"
+    );
+
+    // Now inject a 503 on `GET head` during A's first retry. If A wrongly re-PUT `snap_a`
+    // before reading `head`, `snap_a` would be resurrected into the bucket right here!
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        status: 503,
+    });
+    assert_eq!(a.step(), Status::Unreachable);
+    assert!(
+        !bucket.objects().contains_key(&format!("{TEST_PREFIX}{snap_a}")),
+        "A's snapshot retry resurrected already-deleted snap_a into the bucket!"
+    );
+
+    // Next retry succeeds cleanly and both devices converge with zero leaked objects.
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.note_text(1), b.note_text(1));
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected, "bucket must contain only head + snap_b");
+}
+
+/// Regression test: when a long-lived bucket already has `snap/1` covering `{A: 500}` and A
+/// compacts `{A: 502}` with an ambiguous `DropAfterCommit` on `replace_head`, A's recovery
+/// MUST only delete the delta logs (`501..=502`) and `snap/1` — NOT issue 502 redundant DELETEs.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_snapshot_ambiguous_recovery_deletes_only_delta_logs(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let edit = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(25));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Seed bucket as if 500 batches were already compacted into `snap/0000000000000001`.
+    let base_doc = LoroDoc::new();
+    base_doc.get_text("text").insert(0, "historical").unwrap();
+    base_doc.commit();
+    let snap1_key = "snap/0000000000000001".to_string();
+    let snap1_batch = Batch(vec![(
+        DocKey::Note(1),
+        base_doc.export(ExportMode::Snapshot).unwrap(),
+    )]);
+    bucket.put_raw(
+        format!("{TEST_PREFIX}{snap1_key}"),
+        crate::store::seal_with(&cipher, &snap1_batch.encode(), snap1_key.as_bytes()).unwrap(),
+    );
+    let mut covers1 = Seen::new();
+    covers1.insert(1, 500);
+    let head1 = Head {
+        logs: covers1.clone(),
+        snapshot: Some(crate::bucket::Snapshot {
+            key: snap1_key.clone(),
+            covers: covers1,
+        }),
+    };
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        crate::store::seal_with(&cipher, &serde_json::to_vec(&head1).unwrap(), b"head").unwrap(),
+    );
+
+    // Device A starts with historical note synced, uploads 2 more batches (501, 502).
+    let mut a = Device::new(1, &bucket, seed ^ 0xA5, 2);
+    a.notes[&1]
+        .import(&base_doc.export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    a.known.insert(DocKey::Note(1), a.notes[&1].oplog_vv());
+    a.sent.insert(DocKey::Note(1), a.notes[&1].oplog_vv());
+
+    a.notes[&1].get_text("text").insert(0, &edit).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.uploaded, 501);
+
+    a.notes[&1].get_text("text").insert(0, "!").unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.uploaded, 502);
+    assert_eq!(a.worker.pending_len(), 1, "2nd batch above snap/1 must trigger WantSnapshot");
+
+    // Compact with DropAfterCommit on `replace_head`.
+    bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    assert_eq!(a.step(), Status::Unreachable);
+
+    // Measure HTTP requests during recovery step!
+    let reqs_before = bucket.request_count();
+    assert_eq!(a.step(), Status::Reached);
+    let reqs_during_recovery = bucket.request_count() - reqs_before;
+
+    assert!(
+        reqs_during_recovery <= 12,
+        "ambiguous snapshot recovery sent {reqs_during_recovery} HTTP requests (expected O(delta) <= 12, not O(502))!"
+    );
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual, expected,
+        "snap/1 and delta logs 501..=502 must all be cleaned up"
+    );
+    assert!(!actual.contains(&format!("{TEST_PREFIX}{snap1_key}")));
+}
+
+/// Regression test: if `PUT head` hits 16+ consecutive `412 Precondition Failed` conflicts,
+/// `Worker::upload` MUST bound its CAS loop and return `Status::Unreachable` (transient)
+/// instead of spinning forever, then upload cleanly once contention clears.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_upload_cas_contention_cap_returns_unreachable_not_spin(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
+
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed ^ 0xC1, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0xC2, 50);
+
+    a.notes[&1].get_text("text").insert(0, &text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+
+    // Queue 16 consecutive 412s on `PUT head` to exhaust the CAS retry cap.
+    for _ in 0..16 {
+        bucket.inject_fault(ServerFault::HttpStatus {
+            method: Some("PUT"),
+            key_prefix: format!("{TEST_PREFIX}head"),
+            status: 412,
+        });
+    }
+
+    let status = a.step();
+    assert_eq!(
+        status,
+        Status::Unreachable,
+        "exhausted CAS retries on upload must return Status::Unreachable, not spin forever"
+    );
+    assert_eq!(a.uploaded, 0, "upload must remain pending after CAS cap exhaustion");
+
+    // Once contention clears, the next step uploads cleanly and B converges.
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.uploaded, 1);
+
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), text);
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+}
+
 
 
 

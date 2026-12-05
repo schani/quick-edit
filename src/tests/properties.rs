@@ -1875,6 +1875,81 @@ fn store_concurrent_save_state_ordering_and_integrity() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Multi-threaded concurrency stress test for `Store::write_doc` (verifies unique temp filenames
+/// in `write_atomic` never collide or leave `.tmp*` files behind) and `Store::delete_doc`
+/// (verifies both `docs/<id>.qe` and `archive/<id>.qe` are removed cleanly).
+#[test]
+fn store_concurrent_write_doc_and_delete_clears_archive() {
+    let tmp = std::env::temp_dir().join(format!(
+        "quick-edit-concurrent-doc-{}",
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(tmp.clone(), [0x77; 32]).unwrap();
+    let doc_id = 42u64;
+
+    let valid_payloads: std::collections::HashSet<Vec<u8>> = (0..8u64)
+        .flat_map(|t| {
+            (0..25u64).map(move |i| {
+                format!("thread-{t}-iter-{i}-{}", "x".repeat(i as usize * 7)).into_bytes()
+            })
+        })
+        .collect();
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for t in 0..8u64 {
+        let store = store.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..25u64 {
+                let payload =
+                    format!("thread-{t}-iter-{i}-{}", "x".repeat(i as usize * 7)).into_bytes();
+                store
+                    .write_doc(doc_id, &payload)
+                    .expect("concurrent write_doc must never collide on temp file");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("doc writer thread panicked");
+    }
+
+    let final_bytes = store
+        .read_doc(doc_id)
+        .expect("read_doc after concurrent writes")
+        .expect("doc must exist");
+    assert!(
+        valid_payloads.contains(&final_bytes),
+        "final decrypted doc must match one of the atomic writes"
+    );
+
+    // No leftover `.tmp*` files in `docs/`.
+    for entry in std::fs::read_dir(tmp.join("docs")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.contains(".tmp"),
+            "leftover temp file in docs/: {name}"
+        );
+    }
+
+    // Archive and verify `delete_doc` clears archived doc so no ghost remains.
+    store.archive_doc(doc_id).unwrap();
+    assert!(!store.doc_is_empty(doc_id));
+    store.write_doc(doc_id, b"in-archive").unwrap();
+    store.delete_doc(doc_id);
+    assert!(
+        store.doc_is_empty(doc_id),
+        "delete_doc must clear archived doc so doc_is_empty is true"
+    );
+    assert!(
+        !store.doc_ids().unwrap().contains(&doc_id),
+        "delete_doc must remove id from doc_ids()"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 
 
 

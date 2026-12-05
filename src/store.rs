@@ -337,6 +337,7 @@ impl Store {
 
     pub fn delete_doc(&self, id: TabId) {
         let _ = fs::remove_file(self.doc_path(id));
+        let _ = fs::remove_file(self.archive_path(id));
     }
 
     fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
@@ -392,12 +393,20 @@ fn set_aside(path: &Path) {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut file = File::create(&tmp).with_context(|| format!("creating {tmp:?}"))?;
-    file.write_all(bytes)?;
-    file.sync_data()?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let write = (|| -> Result<()> {
+        let mut file = File::create(&tmp).with_context(|| format!("creating {tmp:?}"))?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write
 }
 
 fn default_data_dir() -> Result<PathBuf> {

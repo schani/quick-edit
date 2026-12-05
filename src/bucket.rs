@@ -183,6 +183,8 @@ pub enum Command {
         batch: Batch,
         covers: Seen,
     },
+    /// Building a requested snapshot failed locally; allow future uploads to ask again.
+    CancelSnapshot,
     /// Whether the app is in front, which polls more often.
     Active(bool),
 }
@@ -272,6 +274,8 @@ impl Sync {
         timeout: Duration,
     ) -> Result<Self> {
         let remote = Remote::new_with_timeout(code, timeout)?;
+        let mut seen = seen;
+        seen.remove(&device);
         let (commands, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("sync".into())
@@ -285,6 +289,7 @@ impl Sync {
                     pending: VecDeque::new(),
                     to_delete: VecDeque::new(),
                     pending_snapshot_key: None,
+                    pending_snapshot_uploaded: false,
                     pending_replaced_snapshot: None,
                     pending_snapshot_attempted: false,
                     snapshot_wanted: false,
@@ -328,8 +333,10 @@ pub(crate) struct Worker {
     to_delete: VecDeque<String>,
     /// Key chosen for the snapshot at the front of `pending`, reused across retries.
     pending_snapshot_key: Option<String>,
-    /// Previous snapshot key observed before a `replace_head` whose outcome was ambiguous.
-    pending_replaced_snapshot: Option<String>,
+    /// Whether `pending_snapshot_key` has already been uploaded to the bucket.
+    pending_snapshot_uploaded: bool,
+    /// Previous snapshot observed before a `replace_head` whose outcome was ambiguous.
+    pending_replaced_snapshot: Option<Snapshot>,
     /// Whether `replace_head` was previously attempted for the pending snapshot with an ambiguous outcome.
     pending_snapshot_attempted: bool,
     snapshot_wanted: bool,
@@ -341,11 +348,12 @@ impl Worker {
     pub(crate) fn new_for_test(
         code: &SyncCode,
         device: u64,
-        seen: Seen,
+        mut seen: Seen,
         events: UnboundedSender<Event>,
         snapshot_after: u64,
         timeout: Duration,
     ) -> Result<Self> {
+        seen.remove(&device);
         Ok(Self {
             remote: Remote::new_with_timeout(code, timeout)?,
             device,
@@ -355,6 +363,7 @@ impl Worker {
             pending: VecDeque::new(),
             to_delete: VecDeque::new(),
             pending_snapshot_key: None,
+            pending_snapshot_uploaded: false,
             pending_replaced_snapshot: None,
             pending_snapshot_attempted: false,
             snapshot_wanted: false,
@@ -442,8 +451,12 @@ impl Worker {
                 Command::Snapshot { batch, covers } => {
                     self.snapshot(batch.encode(), covers.clone())?;
                     self.pending_snapshot_key = None;
+                    self.pending_snapshot_uploaded = false;
                     self.pending_replaced_snapshot = None;
                     self.pending_snapshot_attempted = false;
+                    self.snapshot_wanted = false;
+                }
+                Command::CancelSnapshot => {
                     self.snapshot_wanted = false;
                 }
                 Command::Active(_) => {}
@@ -502,7 +515,7 @@ impl Worker {
 
     fn upload(&mut self, batch: Vec<u8>) -> Result<(u64, bool)> {
         let mut uploaded_n = None;
-        loop {
+        for _ in 0..16 {
             let (mut head, etag) = self.head()?;
             let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
             if uploaded_n != Some(n) {
@@ -524,6 +537,7 @@ impl Worker {
                 return Ok((n, want_snapshot));
             }
         }
+        Err(Transient("bucket kept changing while uploading".into()).into())
     }
 
     fn snapshot(&mut self, batch: Vec<u8>, covers: Seen) -> Result<()> {
@@ -532,25 +546,32 @@ impl Worker {
             None => {
                 let fresh = format!("snap/{:016x}", getrandom::u64()?);
                 self.pending_snapshot_key = Some(fresh.clone());
+                self.pending_snapshot_uploaded = false;
                 fresh
             }
         };
-        self.remote.put(&key, &batch, Cond::None)?;
-        loop {
+        if !self.pending_snapshot_uploaded {
+            self.remote.put(&key, &batch, Cond::None)?;
+            self.pending_snapshot_uploaded = true;
+        }
+        for _ in 0..16 {
             let (mut head, etag) = self.head()?;
             let old = head.snapshot.clone();
-            if let Some(prev) = self.pending_replaced_snapshot.take()
-                && old.as_ref().map(|s| s.key.as_str()) != Some(prev.as_str())
+            let prev_replaced = self.pending_replaced_snapshot.take();
+            if let Some(prev) = &prev_replaced
+                && old.as_ref().map(|s| s.key.as_str()) != Some(prev.key.as_str())
             {
                 // A previous ambiguous `replace_head` succeeded (or someone else moved past
                 // `prev`); ensure the superseded snapshot is deleted.
-                self.to_delete.push_back(prev);
+                self.to_delete.push_back(prev.key.clone());
             }
             if old.as_ref().is_some_and(|s| s.key == key) {
                 // Our previous attempt already committed `head` before its response was lost.
-                // Ensure all covered logs are queued for deletion (DELETE is idempotent).
+                // Queue only the logs newly covered since the snapshot we replaced.
+                let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
                 for (&device, &n) in &covers {
-                    for k in 1..=n {
+                    let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
+                    for k in from..=n {
                         self.to_delete.push_back(log_key(device, k));
                     }
                 }
@@ -570,10 +591,13 @@ impl Worker {
                 if self.pending_snapshot_attempted {
                     // Our earlier ambiguous `replace_head` may have committed before being
                     // superseded; the superseding snapshot only deleted logs above our
-                    // `covers`, so ensure logs covered by both snapshots are cleaned up.
+                    // `covers`, so ensure logs between `prev` and `min(covers, old_covers)`
+                    // are cleaned up.
+                    let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
                     for (&device, &n) in &covers {
+                        let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
                         let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
-                        for k in 1..=up_to {
+                        for k in from..=up_to {
                             self.to_delete.push_back(log_key(device, k));
                         }
                     }
@@ -584,7 +608,7 @@ impl Worker {
                 key: key.clone(),
                 covers: covers.clone(),
             });
-            self.pending_replaced_snapshot = old.as_ref().map(|s| s.key.clone());
+            self.pending_replaced_snapshot = old.clone();
             self.pending_snapshot_attempted = true;
             if !self.replace_head(head, etag)? {
                 self.pending_replaced_snapshot = None;
@@ -604,6 +628,7 @@ impl Worker {
             }
             return Ok(());
         }
+        Err(Transient("bucket kept changing while compacting".into()).into())
     }
 
     /// Fetches other devices' batches that haven't been seen yet.

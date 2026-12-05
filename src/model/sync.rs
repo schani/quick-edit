@@ -250,7 +250,13 @@ impl Model {
         Ok(match key {
             DocKey::Workspace => self.workspace.doc().clone(),
             DocKey::Note(id) => match self.docs.get(&id) {
-                Some(doc) => doc.read(cx).note().clone(),
+                Some(doc) => {
+                    let doc = doc.read(cx);
+                    if let Some(err) = &doc.load_error {
+                        anyhow::bail!("not loaded: {err}");
+                    }
+                    doc.note().clone()
+                }
                 None => {
                     let doc = LoroDoc::new();
                     if let Some(bytes) = self.store.read_doc(id)? {
@@ -276,8 +282,8 @@ impl Model {
                 self.sync_status_changed();
             }
             Event::Remote { batches, seen } => {
-                self.apply_remote(batches, cx);
-                if let Some(session) = &mut self.sync {
+                let applied = self.apply_remote(batches, cx);
+                if applied && let Some(session) = &mut self.sync {
                     session.state.seen = seen;
                 }
                 self.save_sync_state();
@@ -323,7 +329,9 @@ impl Model {
     }
 
     /// Merges other devices' batches: notes first, so tabs that appear have content.
-    fn apply_remote(&mut self, batches: Vec<Batch>, cx: &mut App) {
+    /// Returns whether every note and workspace update applied without error.
+    fn apply_remote(&mut self, batches: Vec<Batch>, cx: &mut App) -> bool {
+        let mut all_ok = true;
         let mut workspace = Vec::new();
         let mut notes: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
         for (key, bytes) in batches.into_iter().flat_map(|batch| batch.0) {
@@ -346,15 +354,20 @@ impl Model {
             };
             match result {
                 Ok(range) => self.note_received(DocKey::Note(id), &range),
-                Err(err) => log::error!("sync: merging note {id}: {err:#}"),
+                Err(err) => {
+                    log::error!("sync: merging note {id}: {err:#}");
+                    all_ok = false;
+                }
             }
         }
         if !workspace.is_empty()
             && let Err(err) = self.apply_remote_workspace(&workspace, cx)
         {
             log::error!("sync: merging windows and tabs: {err:#}");
+            all_ok = false;
         }
         self.refresh_titles(&notes_seen, cx);
+        all_ok
     }
 
     /// Updates the menus' titles of closed notes that changed or are new here.
@@ -448,41 +461,34 @@ impl Model {
 
     /// Sends everything there is, so the bucket can drop the batches it includes.
     fn send_snapshot(&mut self, cx: &mut App) {
-        let mut ids: HashSet<u64> = match self.store.doc_ids() {
-            Ok(ids) => ids.into_iter().collect(),
-            Err(err) => {
-                log::error!("sync: listing notes: {err:#}");
-                return;
-            }
-        };
-        ids.extend(self.docs.keys().copied());
-        let mut batch = Batch::default();
-        let keys = std::iter::once(DocKey::Workspace).chain(ids.into_iter().map(DocKey::Note));
-        for key in keys {
-            let doc = match self.loro_doc(key, cx) {
-                Ok(doc) => doc,
-                Err(err) => {
-                    log::error!("sync: snapshotting {key:?}: {err:#}");
-                    return;
+        let batch = (|| -> Result<Batch> {
+            let mut ids: HashSet<u64> = self.store.doc_ids()?.into_iter().collect();
+            ids.extend(self.docs.keys().copied());
+            let mut batch = Batch::default();
+            let keys = std::iter::once(DocKey::Workspace).chain(ids.into_iter().map(DocKey::Note));
+            for key in keys {
+                let doc = self.loro_doc(key, cx)?;
+                if matches!(key, DocKey::Note(_)) && doc.oplog_vv().is_empty() {
+                    continue;
                 }
-            };
-            if matches!(key, DocKey::Note(_)) && doc.oplog_vv().is_empty() {
-                continue;
+                batch.0.push((key, doc.export(ExportMode::Snapshot)?));
             }
-            match doc.export(ExportMode::Snapshot) {
-                Ok(bytes) => batch.0.push((key, bytes)),
-                Err(err) => {
-                    log::error!("sync: snapshotting {key:?}: {err:#}");
-                    return;
-                }
-            }
-        }
+            Ok(batch)
+        })();
         let Some(session) = &self.sync else {
             return;
         };
-        let mut covers = session.state.seen.clone();
-        covers.insert(session.state.device, session.state.uploaded);
-        session.sync.send(Command::Snapshot { batch, covers });
+        match batch {
+            Ok(batch) => {
+                let mut covers = session.state.seen.clone();
+                covers.insert(session.state.device, session.state.uploaded);
+                session.sync.send(Command::Snapshot { batch, covers });
+            }
+            Err(err) => {
+                log::error!("sync: building snapshot: {err:#}");
+                session.sync.send(Command::CancelSnapshot);
+            }
+        }
     }
 }
 

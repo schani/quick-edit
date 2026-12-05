@@ -587,7 +587,7 @@ fn open_window(id: WindowId, cx: &mut App) {
     if let Some(handle) = cx.global::<Windows>().0.get(&id).copied() {
         let activated = handle.update(cx, |view, window, cx| {
             window.activate_window();
-            view.show_active_tab(window, cx);
+            view.tabs_changed(window, cx);
         });
         if activated.is_ok() {
             return;

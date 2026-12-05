@@ -119,6 +119,10 @@ impl Doc {
                 .update(&normalized, Default::default());
             self.note.commit();
             self.dirty = true;
+            self.pending_save = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(DOC_SAVE_DELAY).await;
+                this.update(cx, |this, cx| this.save(cx)).ok();
+            }));
         }
         self.edits = Some(buffer.update(cx, |buffer, _| buffer.subscribe()));
         self._buffer_subscription = Some(cx.subscribe(&buffer, |this, _, event, cx| {
@@ -200,6 +204,10 @@ impl Doc {
 
     pub fn note(&self) -> &LoroDoc {
         &self.note
+    }
+
+    pub fn has_history(&self) -> bool {
+        !self.note.oplog_vv().is_empty()
     }
 
     /// Merges another device's updates into the note and the buffer, and saves.
@@ -673,7 +681,10 @@ impl Model {
             return true;
         }
         match self.docs.get(&tab_id) {
-            Some(doc) => doc.read(cx).text(cx).is_some_and(|t| t.is_empty()),
+            Some(doc) => {
+                let doc = doc.read(cx);
+                !doc.has_history() && doc.text(cx).is_some_and(|t| t.is_empty())
+            }
             None => self.store.doc_is_empty(tab_id),
         }
     }
@@ -831,18 +842,26 @@ impl Model {
 
     fn archive_doc(&mut self, tab_id: TabId, cx: &mut App) {
         self.fresh_tabs.remove(&tab_id);
-        let text = self.docs.remove(&tab_id).and_then(|doc| {
-            doc.update(cx, |doc, cx| {
+        let (text, has_history) = match self.docs.remove(&tab_id) {
+            Some(doc) => doc.update(cx, |doc, cx| {
                 doc.save(cx);
-                doc.text(cx)
-            })
-        });
+                (doc.text(cx), doc.has_history())
+            }),
+            None => (None, !self.store.doc_is_empty(tab_id)),
+        };
         let is_empty = match &text {
             Some(text) => text.is_empty(),
             None => self.store.doc_is_empty(tab_id),
         };
         if is_empty {
-            self.store.delete_doc(tab_id);
+            if has_history {
+                // Keep the Loro history on disk so pending sync uploads and future
+                // snapshots still include the clear op, without listing an empty note
+                // in `state.archived`.
+                log_err(self.store.archive_doc(tab_id), "archiving cleared doc");
+            } else {
+                self.store.delete_doc(tab_id);
+            }
             return;
         }
         log_err(self.store.archive_doc(tab_id), "archiving doc");
@@ -863,17 +882,35 @@ impl Model {
             return;
         };
         let tab_ids: Vec<TabId> = window.tabs.iter().map(|t| t.id).collect();
-        let discard = tab_ids.iter().all(|id| match self.docs.get(id) {
-            Some(doc) => doc.read(cx).text(cx).is_some_and(|t| t.is_empty()),
-            None => self.store.doc_is_empty(*id),
-        });
+        let tab_info: Vec<(TabId, bool, bool)> = tab_ids
+            .iter()
+            .map(|&id| match self.docs.get(&id) {
+                Some(doc) => {
+                    let doc = doc.read(cx);
+                    (
+                        id,
+                        doc.text(cx).is_some_and(|t| t.is_empty()),
+                        doc.has_history(),
+                    )
+                }
+                None => {
+                    let empty = self.store.doc_is_empty(id);
+                    (id, empty, !empty)
+                }
+            })
+            .collect();
+        let discard = tab_info.iter().all(|&(_, empty, _)| empty);
         for id in &tab_ids {
             self.docs.remove(id);
         }
         if discard {
-            for id in tab_ids {
+            for (id, _, has_history) in tab_info {
                 self.fresh_tabs.remove(&id);
-                self.store.delete_doc(id);
+                if has_history {
+                    log_err(self.store.archive_doc(id), "archiving cleared doc");
+                } else {
+                    self.store.delete_doc(id);
+                }
             }
             self.state.windows.retain(|w| w.id != window_id);
         } else if let Some(window) = self.state.window_mut(window_id) {
