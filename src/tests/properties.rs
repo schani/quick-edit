@@ -3632,3 +3632,171 @@ fn store_set_aside_and_doc_ops_preserve_backups_and_ignore_stray_dirs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifies `SyncCode::parse` rejects endpoints containing ASCII whitespace or embedded
+/// URL credentials (userinfo), while accepting clean `http`/`https` endpoints.
+#[hegel::test(test_cases = 30)]
+fn hegel_sync_code_rejects_endpoint_whitespace_and_userinfo(tc: TestCase) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let host = tc.draw(gs::text().alphabet("abcdefghijklmnopqrstuvwxyz0123456789").min_size(3).max_size(12));
+    let user = tc.draw(gs::text().alphabet("abcdefghijklmnopqrstuvwxyz").min_size(1).max_size(8));
+    let pass = tc.draw(gs::text().alphabet("abcdefghijklmnopqrstuvwxyz0123456789").min_size(1).max_size(8));
+    let key = URL_SAFE_NO_PAD.encode([0x5A; 32]);
+
+    let make = |endpoint: &str| {
+        let json = serde_json::json!({
+            "endpoint": endpoint,
+            "bucket": "notes",
+            "prefix": "p/",
+            "key_id": "kid",
+            "secret": "sec",
+            "key": key,
+        });
+        format!("qesync1.{}", URL_SAFE_NO_PAD.encode(json.to_string().as_bytes()))
+    };
+
+    let clean = format!("https://{host}.example.com");
+    assert!(
+        SyncCode::parse(&make(&clean)).is_ok(),
+        "clean endpoint {clean:?} must parse"
+    );
+
+    let bad_endpoints = [
+        format!(" https://{host}.example.com"),
+        format!("https://{host}.example.com "),
+        format!("https://{host}.example.com/a b"),
+        format!("https://{user}@{host}.example.com"),
+        format!("https://{user}:{pass}@{host}.example.com"),
+    ];
+    for ep in bad_endpoints {
+        assert!(
+            SyncCode::parse(&make(&ep)).is_err(),
+            "endpoint {ep:?} with whitespace or userinfo must be rejected"
+        );
+    }
+}
+
+/// Verifies `mirror_buffer_edits` self-heals via full text resync when `LoroDoc` has drifted
+/// from `text::Buffer` (including when incremental `delete_utf8`/`insert_utf8` fails mid-batch
+/// or byte lengths diverge), so subsequent remote merges never clobber local buffer edits.
+#[hegel::test(test_cases = 40)]
+fn hegel_mirror_buffer_edits_self_heals_after_drift_or_edit_error(tc: TestCase) {
+    let initial = tc.draw(
+        gs::text()
+            .alphabet("abcxyz123 \né🦀")
+            .min_size(2)
+            .max_size(40),
+    );
+    let drifted = tc.draw(
+        gs::text()
+            .alphabet("pqrst098 \n")
+            .min_size(0)
+            .max_size(25),
+    );
+    let num_edits = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+
+    let mut buffer = text::Buffer::new(
+        text::ReplicaId::LOCAL,
+        text::BufferId::new(1).unwrap(),
+        initial.as_str(),
+    );
+    let edits = buffer.subscribe();
+
+    // Deliberately seed `note` with drifted text of a different byte length so either
+    // an incremental edit fails mid-batch or `len_utf8() != buffer.len()` triggers resync.
+    let drifted = if drifted.len() == initial.len() {
+        format!("{drifted}!")
+    } else {
+        drifted
+    };
+    let note = LoroDoc::new();
+    if !drifted.is_empty() {
+        note.get_text("text").insert(0, &drifted).unwrap();
+        note.commit();
+    }
+
+    for _ in 0..num_edits {
+        let len = buffer.len();
+        let start = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+        let end = tc.draw(gs::integers::<usize>().min_value(start).max_value(len));
+        let start = buffer.clip_offset(start, text::Bias::Left);
+        let end = buffer.clip_offset(end, text::Bias::Right);
+        let replacement = tc.draw(
+            gs::text()
+                .alphabet("defgh456 \nü🚀")
+                .min_size(0)
+                .max_size(12),
+        );
+        buffer.edit([(start..end, replacement.as_str())]);
+    }
+
+    let applied = crate::model::mirror_buffer_edits(&buffer, &edits, &note)
+        .expect("mirror_buffer_edits must self-heal instead of returning Err on drift");
+    if applied {
+        assert_eq!(
+            note.get_text("text").to_string(),
+            buffer.text(),
+            "Loro note must match buffer text exactly after self-healing"
+        );
+    }
+}
+
+/// Verifies `Store::read_doc` never returns a spurious `Ok(None)` when another thread
+/// concurrently alternates `archive_doc` and `unarchive_doc` (matching background
+/// `find_unsynced_notes` racing with main-thread tab close/remote unarchive).
+#[test]
+fn store_read_doc_survives_concurrent_archive_and_unarchive() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-read-doc-race-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x61; 32]).unwrap();
+    let payload = b"important-note-payload-must-never-vanish".to_vec();
+    store.write_doc(77, &payload).unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let writer_store = store.clone();
+    let writer_done = done.clone();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..400 {
+            writer_store.archive_doc(77).unwrap();
+            writer_store.unarchive_doc(77).unwrap();
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut reads = 0usize;
+    while !done.load(Ordering::Acquire) || reads < 50 {
+        let got = store
+            .read_doc(77)
+            .expect("concurrent archive/unarchive must not cause read_doc I/O error");
+        assert_eq!(
+            got.as_deref(),
+            Some(payload.as_slice()),
+            "concurrent archive/unarchive must never make read_doc return Ok(None)"
+        );
+        assert!(
+            !store.doc_is_empty(77),
+            "concurrent archive/unarchive must never report doc_is_empty == true"
+        );
+        if reads % 25 == 0 {
+            assert_eq!(
+                store.doc_ids().unwrap(),
+                vec![77],
+                "concurrent archive/unarchive must never make doc_ids() skip an existing note"
+            );
+        }
+        reads += 1;
+    }
+
+    writer.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

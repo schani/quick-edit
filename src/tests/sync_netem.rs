@@ -7431,3 +7431,274 @@ fn hegel_netem_unconditional_304_not_modified_fails_without_false_wipe(tc: TestC
     assert_eq!(dev_a.note_text(2), dev_b.note_text(2));
     assert_eq!(dev_a.note_text(3), dev_b.note_text(3));
 }
+
+/// Regression test: HTTP `412 Precondition Failed` on an *unconditional* `PUT` (`log/...`
+/// or `snap/...` with `Cond::None`) must fail cleanly rather than returning `Ok(None)`.
+/// Previously, `Remote::put` mapped any `412` to `Ok(None)` and callers ignored the return
+/// value, committing `head` pointing to a non-existent log or snapshot (and deleting covered
+/// logs in the snapshot case!).
+#[hegel::test(test_cases = 16)]
+fn hegel_netem_unconditional_412_on_log_and_snap_fails_without_dangling_head(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a1 = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let text_a2 = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+    let text_b = tc.draw(gs::text().alphabet("mnopqr").min_size(1).max_size(15));
+
+    let bucket = S3Bucket::start();
+    // snapshot_after = 2 so the 2nd batch triggers compaction.
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0x412A, 2);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0x412B, 50);
+
+    // Phase 1: Inject a rogue HTTP 412 on unconditional `PUT log/0000000000000001/1`.
+    dev_a.notes[&1].get_text("text").insert(0, &text_a1).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}{}", log_key(1, 1)),
+        status: 412,
+    });
+    let status = dev_a.step();
+    assert!(
+        matches!(status, Status::Failed(_)),
+        "unconditional 412 on PUT log must fail; got {status:?}"
+    );
+    assert!(
+        !bucket.objects().contains_key(&format!("{TEST_PREFIX}head")),
+        "head must NOT be published when PUT log failed with 412"
+    );
+    assert_eq!(dev_a.uploaded, 0);
+
+    // Next step retries cleanly and commits log/1/1.
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.uploaded, 1);
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_a1);
+
+    // Phase 2: Device B writes note 2; Device A pulls it and uploads batch 2 (triggering
+    // snapshot compaction), then inject a rogue HTTP 412 on unconditional `PUT snap/`.
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+
+    {
+        let doc = dev_a.notes.get(&1).unwrap();
+        let pos = doc.get_text("text").len_unicode();
+        doc.get_text("text").insert(pos, &text_a2).unwrap();
+        doc.commit();
+    }
+    dev_a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev_a.step(), Status::Reached);
+    // WantSnapshot has enqueued a `Command::Snapshot` on `dev_a`.
+    assert!(dev_a.worker.pending_len() > 0);
+    let head_before = read_head(&bucket);
+    assert!(head_before.snapshot.is_none());
+    let log_b1 = format!("{TEST_PREFIX}{}", log_key(2, 1));
+    assert!(bucket.objects().contains_key(&log_b1));
+
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+        status: 412,
+    });
+    let status = dev_a.step();
+    assert!(
+        matches!(status, Status::Failed(_)),
+        "unconditional 412 on PUT snap must fail; got {status:?}"
+    );
+    let head_after = read_head(&bucket);
+    assert!(
+        head_after.snapshot.is_none(),
+        "head must NOT reference a snapshot whose PUT returned 412"
+    );
+    assert!(
+        bucket.objects().contains_key(&log_b1),
+        "covered logs must NOT be deleted when PUT snap failed with 412"
+    );
+
+    // Phase 3: Retry completes compaction cleanly and a fresh late joiner converges completely.
+    assert_eq!(dev_a.step(), Status::Reached);
+    let head_final = read_head(&bucket);
+    let snap = head_final.snapshot.expect("snapshot committed on retry");
+    assert!(
+        bucket
+            .objects()
+            .contains_key(&format!("{TEST_PREFIX}{}", snap.key)),
+        "committed snapshot object must exist"
+    );
+    let mut dev_c = Device::new(3, &bucket, seed ^ 0x412C, 50);
+    assert_eq!(dev_c.step(), Status::Reached);
+    assert_eq!(dev_c.note_text(1), format!("{text_a1}{text_a2}"));
+    assert_eq!(dev_c.note_text(2), text_b);
+}
+
+/// Regression test: an empty or whitespace-only `ETag` header on `GET head` or `PUT head`
+/// must be rejected cleanly (`Status::Failed`) rather than cached, and must recover on the
+/// next valid response.
+#[hegel::test(test_cases = 14)]
+fn hegel_netem_empty_etag_rejected_without_corrupting_cached_head(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+    let fault_on_put = tc.draw(gs::booleans());
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xE7A1, 50);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0xE7A2, 50);
+
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    if fault_on_put {
+        bucket.inject_fault(ServerFault::EmptyEtag {
+            method: Some("PUT"),
+            key_prefix: format!("{TEST_PREFIX}head"),
+        });
+        let status = dev_a.step();
+        assert!(
+            matches!(status, Status::Failed(_)),
+            "empty ETag on PUT head must fail; got {status:?}"
+        );
+    }
+    assert_eq!(dev_a.step(), Status::Reached);
+
+    // Inject whitespace-only ETag on `GET head` for Device B.
+    bucket.inject_fault(ServerFault::EmptyEtag {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    let status = dev_b.step();
+    assert!(
+        matches!(status, Status::Failed(_)),
+        "empty ETag on GET head must fail; got {status:?}"
+    );
+    assert!(dev_b.seen.is_empty());
+
+    // Normal retry recovers cleanly and bidirectional sync converges.
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_a);
+
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.note_text(1), dev_b.note_text(1));
+    assert_eq!(dev_a.note_text(2), dev_b.note_text(2));
+}
+
+/// Regression test: when a fresh device (`has_synced_state() == false`, e.g. after losing
+/// `sync.qe`) writes `log/<dev>/<prev>` against an existing bucket, the bucket is wiped to
+/// empty before `PUT head`, and a peer then wins the `If-None-Match: *` race with its own
+/// epoch while `DELETE log/<dev>/<prev>` fails transiently, the retried `drain_deletes(true)`
+/// MUST still delete the orphaned `log/<dev>/<prev>` (tagged with observed `prev_head_epoch == 0`,
+/// not the uncommitted tentative `fresh_epoch`).
+#[hegel::test(test_cases = 14)]
+fn hegel_netem_fresh_device_orphan_log_cleaned_when_peer_wins_empty_bucket_epoch(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let pre_seq = tc.draw(gs::integers::<u64>().min_value(1).max_value(4));
+    let text_a = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Seed an existing bucket where device 1 already has `pre_seq` logs in epoch `0x1111`.
+    let seed_head = Head {
+        epoch: 0x1111,
+        logs: BTreeMap::from([(1, pre_seq)]),
+        snapshot: None,
+    };
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &serde_json::to_vec(&seed_head).unwrap(), b"head").unwrap(),
+    );
+
+    // Device 1 starts fresh (`has_synced_state() == false`, same device ID 1) and queues an upload.
+    // On iter 0 it will PUT `log/1/(pre_seq + 1)`.
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xF001, 50);
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+
+    let orphan_seq = pre_seq + 1;
+    let orphan_full_key = format!("{TEST_PREFIX}{}", log_key(1, orphan_seq));
+
+    // Hook 1: right before Device 1's first `PUT head`, wipe the bucket (leaving `orphan_full_key`
+    // behind so we can prove Device 1 actively deletes it rather than the wipe deleting it!).
+    let bucket_wipe = bucket.clone();
+    let keep_orphan = orphan_full_key.clone();
+    bucket.inject_fault(ServerFault::BeforePut {
+        key_prefix: format!("{TEST_PREFIX}head"),
+        hook: Arc::new(move || {
+            for k in bucket_wipe.objects().into_keys().collect::<Vec<_>>() {
+                if k != keep_orphan {
+                    bucket_wipe.remove_raw(&k);
+                }
+            }
+        }),
+    });
+
+    // Hook 2: on Device 1's second `PUT head` (with `If-None-Match: *` after seeing empty bucket
+    // and queuing `OrphanLog { device: 1, seq: orphan_seq, epoch: 0 }`), Peer 2 wins the race
+    // and initializes `head` with its own epoch `0x2222`!
+    let bucket_peer = bucket.clone();
+    let text_b_clone = text_b.clone();
+    bucket.inject_fault(ServerFault::BeforePut {
+        key_prefix: format!("{TEST_PREFIX}head"),
+        hook: Arc::new(move || {
+            let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+            let doc = LoroDoc::new();
+            doc.set_peer_id(2222).unwrap();
+            doc.get_text("text").insert(0, &text_b_clone).unwrap();
+            doc.commit();
+            let batch = Batch(vec![(
+                DocKey::Note(2),
+                doc.export(ExportMode::Snapshot).unwrap(),
+            )]);
+            let peer_log = log_key(2, 1);
+            bucket_peer.put_raw(
+                format!("{TEST_PREFIX}{peer_log}"),
+                seal_with(&cipher, &batch.encode(), peer_log.as_bytes()).unwrap(),
+            );
+            let peer_head = Head {
+                epoch: 0x2222,
+                logs: BTreeMap::from([(2, 1)]),
+                snapshot: None,
+            };
+            bucket_peer.put_raw(
+                format!("{TEST_PREFIX}head"),
+                seal_with(&cipher, &serde_json::to_vec(&peer_head).unwrap(), b"head").unwrap(),
+            );
+        }),
+    });
+
+    // Hook 3: make the initial `DELETE log/1/(pre_seq + 1)` fail transiently with 503 so
+    // `drain_deletes(true)` MUST verify `OrphanLog::is_safe_against` against Peer 2's `0x2222` head!
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("DELETE"),
+        key_prefix: orphan_full_key.clone(),
+        status: 503,
+    });
+
+    // Step 1: Device 1 commits `log/1/1` into epoch `0x2222`, then hits 503 deleting `orphan_full_key`.
+    assert_eq!(dev_a.step(), Status::Unreachable);
+    assert!(
+        bucket.objects().contains_key(&orphan_full_key),
+        "orphan log should still exist right after 503 on DELETE"
+    );
+
+    // Step 2: `drain_deletes(true)` verifies `OrphanLog` against `head` (epoch `0x2222`) and
+    // MUST delete `orphan_full_key` instead of dropping the delete!
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert!(
+        !bucket.objects().contains_key(&orphan_full_key),
+        "orphan log {orphan_full_key} leaked when peer won empty-bucket epoch race!"
+    );
+    assert_eq!(dev_a.epoch, 0x2222);
+    assert_eq!(dev_a.note_text(1), text_a);
+    assert_eq!(dev_a.note_text(2), text_b);
+}
+

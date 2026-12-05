@@ -94,9 +94,15 @@ impl SyncCode {
         if self
             .endpoint
             .chars()
-            .any(|c| matches!(c, '?' | '#') || c.is_control())
+            .any(|c| matches!(c, '?' | '#' | '\\') || c.is_whitespace() || c.is_control())
         {
-            bail!("sync endpoint must not include a query, fragment, or control characters");
+            bail!(
+                "sync endpoint must not include a query, fragment, backslash, whitespace, or control characters"
+            );
+        }
+        let uri: ureq::http::Uri = self.endpoint.parse().context("sync endpoint")?;
+        if uri.authority().is_none_or(|a| a.as_str().contains('@')) {
+            bail!("sync endpoint must be an http(s) URL without credentials");
         }
         let endpoint = self.endpoint.parse().context("sync endpoint")?;
         let bucket = Bucket::new(endpoint, UrlStyle::Path, self.bucket.clone(), "auto")?;
@@ -323,6 +329,7 @@ impl Sync {
         let remote = Remote::new_with_timeout(code, timeout)?;
         let mut seen = seen;
         seen.remove(&device);
+        seen.retain(|_, n| *n > 0);
         let (commands, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("sync".into())
@@ -527,6 +534,7 @@ impl Worker {
         timeout: Duration,
     ) -> Result<Self> {
         seen.remove(&device);
+        seen.retain(|_, n| *n > 0);
         Ok(Self {
             remote: Remote::new_with_timeout(code, timeout)?,
             device,
@@ -800,6 +808,7 @@ impl Worker {
                 }
                 return Ok(UploadOutcome::Dropped);
             }
+            let prev_head_epoch = head.epoch;
             if etag.is_none() && head.epoch == 0 {
                 head.epoch = fresh_epoch(self.epoch)?;
             }
@@ -819,7 +828,7 @@ impl Worker {
                     self.to_delete.push_back(PendingDelete::OrphanLog {
                         device: self.device,
                         seq: prev,
-                        epoch: head.epoch,
+                        epoch: prev_head_epoch,
                     });
                 }
                 self.pending_upload_n = Some(n);
@@ -1195,8 +1204,7 @@ impl Remote {
         let mut response = request.send(&sealed[..])?;
         match response.status().as_u16() {
             200 | 201 => Ok(Some(etag(&response)?)),
-            412 => Ok(None),
-            409 if !matches!(cond, Cond::None) => Ok(None),
+            412 | 409 if !matches!(cond, Cond::None) => Ok(None),
             404 => {
                 if is_no_such_bucket(&mut response)? {
                     Err(HttpStatus(404))
@@ -1285,10 +1293,14 @@ fn transient(err: &anyhow::Error) -> bool {
 }
 
 fn etag<B>(response: &ureq::http::Response<B>) -> Result<String> {
-    Ok(response
+    let value = response
         .headers()
         .get("etag")
         .ok_or_else(|| anyhow!("no ETag"))?
         .to_str()?
-        .to_string())
+        .trim();
+    if value.is_empty() {
+        bail!("empty ETag");
+    }
+    Ok(value.to_string())
 }

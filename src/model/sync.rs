@@ -152,7 +152,7 @@ impl Model {
             .read_sync_state()
             .and_then(|bytes| serde_json::from_slice::<SyncState>(&bytes).ok())
             .filter(|state| state.bucket == bucket && state.device != 0);
-        let state = saved.unwrap_or_else(|| SyncState {
+        let mut state = saved.unwrap_or_else(|| SyncState {
             bucket,
             device: new_id(),
             epoch: 0,
@@ -160,6 +160,8 @@ impl Model {
             uploaded: 0,
             known: Vec::new(),
         });
+        state.seen.remove(&state.device);
+        state.seen.retain(|_, n| *n > 0);
         let known: HashMap<_, _> = state
             .known
             .iter()
@@ -343,6 +345,9 @@ impl Model {
                 let batch = session.in_flight.pop_front().unwrap_or_default();
                 let prev_epoch = session.state.epoch;
                 let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
+                    || (prev_epoch == 0
+                        && epoch != 0
+                        && (session.state.uploaded > 0 || !session.state.seen.is_empty()))
                     || seq <= session.state.uploaded;
                 if wiped {
                     session.reset_for_wipe(epoch, seq, session.generation);

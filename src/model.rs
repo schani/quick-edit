@@ -222,6 +222,19 @@ impl Doc {
         }
         let had_local_edits = self.mirror_edits(cx)?;
         let mut notify_sync = self.dirty || had_local_edits;
+        if let Some(buffer) = &self.buffer {
+            let current = buffer.read(cx).text();
+            let note_text = self.note.get_text(TEXT);
+            if note_text.to_string() != current {
+                log::error!(
+                    "doc {} drifted from its buffer before remote merge; resyncing",
+                    self.id
+                );
+                let _ = note_text.update(&current, Default::default());
+                self.note.commit();
+                notify_sync = true;
+            }
+        }
         let before = self.note.state_frontiers();
         let status = self.note.import_batch(updates)?;
         let has_pending = status.pending.is_some();
@@ -391,14 +404,23 @@ pub(crate) fn mirror_buffer_edits(
     }
     let text = note.get_text(TEXT);
     // Edits are in order and don't overlap, so each one starts at its new offset.
+    let mut ok = true;
     for edit in edits {
-        if !edit.old.is_empty() {
-            text.delete_utf8(edit.new.start, edit.old.len())?;
+        if !edit.old.is_empty() && text.delete_utf8(edit.new.start, edit.old.len()).is_err() {
+            ok = false;
+            break;
         }
         if !edit.new.is_empty() {
             let inserted: String = buffer.text_for_range(edit.new.clone()).collect();
-            text.insert_utf8(edit.new.start, &inserted)?;
+            if text.insert_utf8(edit.new.start, &inserted).is_err() {
+                ok = false;
+                break;
+            }
         }
+    }
+    if !ok || text.len_utf8() != buffer.len() {
+        log::error!("mirror_buffer_edits drifted from buffer; resyncing");
+        text.update(&buffer.text(), Default::default())?;
     }
     note.commit();
     Ok(true)
@@ -922,6 +944,7 @@ impl Model {
             return;
         }
         log_err(self.store.archive_doc(tab_id), "archiving doc");
+        self.state.archived.retain(|t| t.id != tab_id);
         self.state.archived.push(ArchivedTab {
             id: tab_id,
             archived_at: store::now(),

@@ -80,6 +80,11 @@ pub enum ServerFault {
         key_prefix: String,
         hook: Arc<dyn Fn() + Send + Sync>,
     },
+    /// Serve a matching `GET`/`PUT` 200 response with a whitespace-only `ETag` header.
+    EmptyEtag {
+        method: Option<&'static str>,
+        key_prefix: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -469,6 +474,10 @@ async fn handle_s3_conn(
             | ServerFault::Truncate404Body {
                 method: m,
                 key_prefix,
+            }
+            | ServerFault::EmptyEtag {
+                method: m,
+                key_prefix,
             } => m.is_none_or(|expected| expected == method) && key.starts_with(key_prefix),
             ServerFault::DropAfterCommit { key_prefix }
             | ServerFault::BeforePut { key_prefix, .. } => {
@@ -542,6 +551,9 @@ async fn handle_s3_conn(
                             }
                             write_response(&mut stream, 200, Some(&obj.etag), &obj.body).await
                         }
+                        Some(ServerFault::EmptyEtag { .. }) => {
+                            write_response(&mut stream, 200, Some("   "), &obj.body).await
+                        }
                         _ => write_response(&mut stream, 200, Some(&obj.etag), &obj.body).await,
                     }
                 }
@@ -586,7 +598,12 @@ async fn handle_s3_conn(
                         let _ = stream.set_reset_linger();
                         return Ok(());
                     }
-                    write_response(&mut stream, status, Some(&etag), &[]).await
+                    let resp_etag = if matches!(fault, Some(ServerFault::EmptyEtag { .. })) {
+                        "   "
+                    } else {
+                        etag.as_str()
+                    };
+                    write_response(&mut stream, status, Some(resp_etag), &[]).await
                 }
             }
         }

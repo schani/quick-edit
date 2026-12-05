@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -32,6 +32,8 @@ pub struct Store {
     /// Distinguishes keychain items of a data directory other than the default.
     keychain_suffix: String,
     state_writes: Arc<StateWrites>,
+    /// Coordinates doc reads/writes with `archive_doc`/`unarchive_doc` renames across threads.
+    doc_moves: Arc<RwLock<()>>,
     key: Arc<KeyCell>,
 }
 
@@ -86,6 +88,7 @@ impl Store {
             root,
             keychain_suffix,
             state_writes: Arc::default(),
+            doc_moves: Arc::default(),
             key: Arc::new(KeyCell {
                 fetch: Mutex::new(Some(fetch)),
                 cipher: OnceLock::new(),
@@ -104,6 +107,7 @@ impl Store {
             root,
             keychain_suffix: String::new(),
             state_writes: Arc::default(),
+            doc_moves: Arc::default(),
             key: Arc::new(KeyCell {
                 fetch: Mutex::new(None),
                 cipher,
@@ -244,22 +248,30 @@ impl Store {
 
     /// A document's contents; `None` if it doesn't exist.
     pub fn read_doc(&self, id: TabId) -> Result<Option<Vec<u8>>> {
-        match fs::read(self.existing_doc_path(id)) {
-            Ok(sealed) => Ok(Some(self.open_sealed(&sealed, &doc_aad(id))?)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        let sealed = {
+            let _guard = self.doc_moves.read().unwrap();
+            let path = self.existing_doc_path(id);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            match fs::read(&path) {
+                Ok(sealed) => sealed,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+        };
+        Ok(Some(self.open_sealed(&sealed, &doc_aad(id))?))
     }
 
     pub fn doc_is_empty(&self, id: TabId) -> bool {
+        let _guard = self.doc_moves.read().unwrap();
         !self.doc_path(id).is_file() && !self.archive_path(id).is_file()
     }
 
     pub fn write_doc(&self, id: TabId, bytes: &[u8]) -> Result<()> {
-        write_atomic(
-            &self.existing_doc_path(id),
-            &self.seal(bytes, &doc_aad(id))?,
-        )
+        let sealed = self.seal(bytes, &doc_aad(id))?;
+        let _guard = self.doc_moves.write().unwrap();
+        write_atomic(&self.existing_doc_path(id), &sealed)
     }
 
     /// Every stored document, live and archived (deduplicated if both exist).
@@ -275,6 +287,7 @@ impl Store {
     }
 
     fn doc_files(&self) -> Result<Vec<(TabId, PathBuf)>> {
+        let _guard = self.doc_moves.read().unwrap();
         let mut files = Vec::new();
         for dir in ["docs", "archive"] {
             for entry in fs::read_dir(self.root.join(dir))? {
@@ -346,6 +359,7 @@ impl Store {
     }
 
     pub fn archive_doc(&self, id: TabId) -> Result<()> {
+        let _guard = self.doc_moves.write().unwrap();
         let from = self.doc_path(id);
         if from.is_file()
             && let Err(err) = fs::rename(&from, self.archive_path(id))
@@ -357,6 +371,7 @@ impl Store {
     }
 
     pub fn unarchive_doc(&self, id: TabId) -> Result<()> {
+        let _guard = self.doc_moves.write().unwrap();
         let from = self.archive_path(id);
         let to = self.doc_path(id);
         if from.is_file() {
@@ -375,6 +390,7 @@ impl Store {
     }
 
     pub fn delete_doc(&self, id: TabId) {
+        let _guard = self.doc_moves.write().unwrap();
         let _ = fs::remove_file(self.doc_path(id));
         let _ = fs::remove_file(self.archive_path(id));
     }
