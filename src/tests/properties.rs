@@ -552,3 +552,345 @@ fn store_archive_and_doc_is_empty(tc: TestCase) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct ReplicaNode {
+    dir: std::path::PathBuf,
+    store: crate::store::Store,
+    workspace: Workspace,
+    state: State,
+}
+
+impl ReplicaNode {
+    fn new(peer: u64, key: [u8; 32], initial_ws: Option<&[u8]>) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "quick-edit-ws-store-{}-{}-{}",
+            std::process::id(),
+            peer,
+            getrandom::u64().unwrap()
+        ));
+        let store = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+        let workspace = Workspace::load(initial_ws).unwrap();
+        workspace.doc().set_peer_id(peer).unwrap();
+        let state = workspace.project(State::default());
+        Self {
+            dir,
+            store,
+            workspace,
+            state,
+        }
+    }
+
+    /// Mirrors `Model::apply_remote_workspace` for on-disk `docs/` and `archive/` placement.
+    fn sync_from(&mut self, other: &ReplicaNode) {
+        for id in other.store.doc_ids().unwrap() {
+            let Some(remote_bytes) = other.store.read_doc(id).unwrap() else {
+                continue;
+            };
+            let doc = LoroDoc::new();
+            if let Some(local_bytes) = self.store.read_doc(id).unwrap() {
+                doc.import(&local_bytes).unwrap();
+            }
+            doc.import(&remote_bytes).unwrap();
+            self.store
+                .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+        }
+        self.workspace.update(&self.state).unwrap();
+        let upd = other
+            .workspace
+            .doc()
+            .export(ExportMode::all_updates())
+            .unwrap();
+        self.workspace.import(&[upd]).unwrap();
+        let local = std::mem::take(&mut self.state);
+        self.state = self.workspace.project(local);
+        self.state.normalize();
+        for tab in &self.state.archived {
+            self.store.archive_doc(tab.id).unwrap();
+        }
+        for w in &self.state.windows {
+            for t in &w.tabs {
+                self.store.unarchive_doc(t.id).unwrap();
+            }
+        }
+    }
+
+    fn check_store_invariants(&self) {
+        let mut live = BTreeSet::new();
+        for w in &self.state.windows {
+            for t in &w.tabs {
+                live.insert(t.id);
+                let live_file = self.dir.join("docs").join(format!("{}.qe", t.id));
+                let arch_file = self.dir.join("archive").join(format!("{}.qe", t.id));
+                assert!(
+                    !arch_file.exists(),
+                    "live tab {} still has file in archive/",
+                    t.id
+                );
+                assert_eq!(self.store.doc_is_empty(t.id), !live_file.exists());
+            }
+        }
+        for a in &self.state.archived {
+            assert!(!live.contains(&a.id), "tab {} is both live and archived", a.id);
+            let live_file = self.dir.join("docs").join(format!("{}.qe", a.id));
+            let arch_file = self.dir.join("archive").join(format!("{}.qe", a.id));
+            assert!(
+                !live_file.exists(),
+                "archived tab {} still has file in docs/",
+                a.id
+            );
+            assert_eq!(self.store.doc_is_empty(a.id), !arch_file.exists());
+        }
+    }
+}
+
+impl Drop for ReplicaNode {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct WorkspaceStoreMachine {
+    replicas: [ReplicaNode; 2],
+    next_id: u64,
+}
+
+impl WorkspaceStoreMachine {
+    fn add_tab_with_content(&mut self, tc: TestCase) {
+        let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+        self.next_id += 1;
+        let tid = self.next_id;
+        let text = tc.draw(gs::text().alphabet("abc123 🚀").min_size(1).max_size(12));
+        let r = &mut self.replicas[idx];
+        let wi = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.windows.len() - 1),
+        );
+        r.state.windows[wi].tabs.push(TabState {
+            id: tid,
+            ..Default::default()
+        });
+        let doc = LoroDoc::new();
+        doc.set_peer_id((idx as u64 + 1) * 1000 + tid).unwrap();
+        doc.get_text("text").insert(0, &text).unwrap();
+        doc.commit();
+        r.store
+            .write_doc(tid, &doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        r.workspace.update(&r.state).unwrap();
+    }
+
+    fn add_window(&mut self, tc: TestCase) {
+        let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+        self.next_id += 2;
+        let wid = self.next_id - 1;
+        let tid = self.next_id;
+        let r = &mut self.replicas[idx];
+        r.state.windows.push(WindowState {
+            id: wid,
+            tabs: vec![TabState {
+                id: tid,
+                ..Default::default()
+            }],
+            active_tab: tid,
+            open: true,
+            bounds: None,
+            last_activated: 0,
+        });
+        r.workspace.update(&r.state).unwrap();
+    }
+
+    fn archive_tab(&mut self, tc: TestCase) {
+        let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+        let r = &mut self.replicas[idx];
+        let wi = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.windows.len() - 1),
+        );
+        if r.state.windows[wi].tabs.len() < 2 {
+            return;
+        }
+        let ti = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.windows[wi].tabs.len() - 1),
+        );
+        let tab = r.state.windows[wi].tabs.remove(ti);
+        if r.store.doc_is_empty(tab.id) {
+            r.store.delete_doc(tab.id);
+        } else {
+            r.store.archive_doc(tab.id).unwrap();
+            r.state.archived.push(ArchivedTab {
+                id: tab.id,
+                archived_at: 1000 + tab.id,
+            });
+        }
+        r.workspace.update(&r.state).unwrap();
+    }
+
+    fn unarchive_tab(&mut self, tc: TestCase) {
+        let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+        let r = &mut self.replicas[idx];
+        if r.state.archived.is_empty() {
+            return;
+        }
+        let ai = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.archived.len() - 1),
+        );
+        let arch = r.state.archived.remove(ai);
+        let wi = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.windows.len() - 1),
+        );
+        r.store.unarchive_doc(arch.id).unwrap();
+        r.state.windows[wi].tabs.push(TabState {
+            id: arch.id,
+            ..Default::default()
+        });
+        r.workspace.update(&r.state).unwrap();
+    }
+
+    fn reorder_or_move_tab(&mut self, tc: TestCase) {
+        let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+        let r = &mut self.replicas[idx];
+        let from_w = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.windows.len() - 1),
+        );
+        let to_w = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.windows.len() - 1),
+        );
+        if r.state.windows[from_w].tabs.len() < 2 {
+            return;
+        }
+        let from_t = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(r.state.windows[from_w].tabs.len() - 1),
+        );
+        let tab = r.state.windows[from_w].tabs.remove(from_t);
+        let max_to = r.state.windows[to_w].tabs.len();
+        let to_t = tc.draw(gs::integers::<usize>().min_value(0).max_value(max_to));
+        r.state.windows[to_w].tabs.insert(to_t, tab);
+        r.workspace.update(&r.state).unwrap();
+    }
+
+    fn sync_one_way(&mut self, tc: TestCase) {
+        let a_to_b = tc.draw(gs::booleans());
+        let [a, b] = &mut self.replicas;
+        if a_to_b {
+            b.sync_from(a);
+        } else {
+            a.sync_from(b);
+        }
+    }
+
+    fn store_layout_matches_state(&self) {
+        for r in &self.replicas {
+            r.check_store_invariants();
+        }
+    }
+}
+
+#[hegel::test(test_cases = 25)]
+fn hegel_workspace_and_store_state_machine(tc: TestCase) {
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let mut seed_ws = Workspace::load(None).unwrap();
+    seed_ws.doc().set_peer_id(1).unwrap();
+    let init_state = State {
+        windows: vec![WindowState {
+            id: 1,
+            tabs: vec![TabState {
+                id: 10,
+                ..Default::default()
+            }],
+            active_tab: 10,
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        }],
+        ..Default::default()
+    };
+    seed_ws.update(&init_state).unwrap();
+    let snap = seed_ws.snapshot().unwrap();
+
+    let m = WorkspaceStoreMachine {
+        replicas: [
+            ReplicaNode::new(1, key, Some(&snap)),
+            ReplicaNode::new(2, key, Some(&snap)),
+        ],
+        next_id: 100,
+    };
+    let m_cell = std::sync::Arc::new(std::sync::Mutex::new(m));
+    struct Runner(std::sync::Arc<std::sync::Mutex<WorkspaceStoreMachine>>);
+    #[hegel::state_machine]
+    impl Runner {
+        #[rule(weight = 3)]
+        fn add_tab_with_content(&mut self, tc: TestCase) {
+            self.0.lock().unwrap().add_tab_with_content(tc);
+        }
+        #[rule(weight = 2)]
+        fn add_window(&mut self, tc: TestCase) {
+            self.0.lock().unwrap().add_window(tc);
+        }
+        #[rule(weight = 2)]
+        fn archive_tab(&mut self, tc: TestCase) {
+            self.0.lock().unwrap().archive_tab(tc);
+        }
+        #[rule(weight = 2)]
+        fn unarchive_tab(&mut self, tc: TestCase) {
+            self.0.lock().unwrap().unarchive_tab(tc);
+        }
+        #[rule(weight = 2)]
+        fn reorder_or_move_tab(&mut self, tc: TestCase) {
+            self.0.lock().unwrap().reorder_or_move_tab(tc);
+        }
+        #[rule(weight = 3)]
+        fn sync_one_way(&mut self, tc: TestCase) {
+            self.0.lock().unwrap().sync_one_way(tc);
+        }
+        #[invariant(always_run)]
+        fn store_layout_matches_state(&self, _: TestCase) {
+            self.0.lock().unwrap().store_layout_matches_state();
+        }
+    }
+
+    hegel::stateful::machine(Runner(m_cell.clone()))
+        .steps(25)
+        .run(tc);
+
+    // Final bidirectional sync: both replicas must converge identically on workspace AND Store.
+    let mut guard = m_cell.lock().unwrap();
+    let [a, b] = &mut guard.replicas;
+    a.sync_from(b);
+    b.sync_from(a);
+    a.check_store_invariants();
+    b.check_store_invariants();
+    assert_eq!(
+        canonical_structure(&a.state),
+        canonical_structure(&b.state),
+        "replicas diverged on workspace structure"
+    );
+    let ids_a: BTreeSet<u64> = a.store.doc_ids().unwrap().into_iter().collect();
+    let ids_b: BTreeSet<u64> = b.store.doc_ids().unwrap().into_iter().collect();
+    assert_eq!(ids_a, ids_b, "replicas diverged on stored doc_ids");
+    for id in ids_a {
+        let doc_a = LoroDoc::new();
+        doc_a.import(&a.store.read_doc(id).unwrap().unwrap()).unwrap();
+        let doc_b = LoroDoc::new();
+        doc_b.import(&b.store.read_doc(id).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            doc_a.get_text("text").to_string(),
+            doc_b.get_text("text").to_string(),
+            "replicas diverged on stored note {id}"
+        );
+    }
+}

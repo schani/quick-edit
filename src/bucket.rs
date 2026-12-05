@@ -248,6 +248,7 @@ impl Sync {
                     pending: VecDeque::new(),
                     to_delete: VecDeque::new(),
                     pending_snapshot_key: None,
+                    pending_replaced_snapshot: None,
                     snapshot_wanted: false,
                     snapshot_after,
                 }
@@ -289,6 +290,8 @@ pub(crate) struct Worker {
     to_delete: VecDeque<String>,
     /// Key chosen for the snapshot at the front of `pending`, reused across retries.
     pending_snapshot_key: Option<String>,
+    /// Previous snapshot key observed before a `replace_head` whose outcome was ambiguous.
+    pending_replaced_snapshot: Option<String>,
     snapshot_wanted: bool,
     snapshot_after: u64,
 }
@@ -312,6 +315,7 @@ impl Worker {
             pending: VecDeque::new(),
             to_delete: VecDeque::new(),
             pending_snapshot_key: None,
+            pending_replaced_snapshot: None,
             snapshot_wanted: false,
             snapshot_after,
         })
@@ -397,6 +401,7 @@ impl Worker {
                 Command::Snapshot { batch, covers } => {
                     self.snapshot(batch.encode(), covers.clone())?;
                     self.pending_snapshot_key = None;
+                    self.pending_replaced_snapshot = None;
                     self.snapshot_wanted = false;
                 }
                 Command::Active(_) => {}
@@ -490,6 +495,13 @@ impl Worker {
         loop {
             let (mut head, etag) = self.head()?;
             let old = head.snapshot.clone();
+            if let Some(prev) = self.pending_replaced_snapshot.take()
+                && old.as_ref().map(|s| s.key.as_str()) != Some(prev.as_str())
+            {
+                // A previous ambiguous `replace_head` succeeded (or someone else moved past
+                // `prev`); ensure the superseded snapshot is deleted.
+                self.to_delete.push_back(prev);
+            }
             if old.as_ref().is_some_and(|s| s.key == key) {
                 // Our previous attempt already committed `head` before its response was lost.
                 // Ensure all covered logs are queued for deletion (DELETE is idempotent).
@@ -503,11 +515,11 @@ impl Worker {
             let old_covers = old.as_ref().map(|s| s.covers.clone()).unwrap_or_default();
             let superseded = old_covers
                 .iter()
-                .any(|(device, n)| covers.get(device).is_none_or(|c| c < n))
+                .any(|(device, n)| covers.get(device).copied().unwrap_or(0) < *n)
                 || (old.is_some()
                     && covers
                         .iter()
-                        .all(|(device, n)| old_covers.get(device).is_some_and(|c| c >= n)));
+                        .all(|(device, n)| old_covers.get(device).copied().unwrap_or(0) >= *n));
             if superseded {
                 // Someone else's newer or equivalent snapshot got there first.
                 self.to_delete.push_back(key);
@@ -517,9 +529,12 @@ impl Worker {
                 key: key.clone(),
                 covers: covers.clone(),
             });
+            self.pending_replaced_snapshot = old.as_ref().map(|s| s.key.clone());
             if !self.replace_head(head, etag)? {
+                self.pending_replaced_snapshot = None;
                 continue;
             }
+            self.pending_replaced_snapshot = None;
             for (&device, &n) in &covers {
                 let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
                 for k in from..=n {

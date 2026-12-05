@@ -264,6 +264,7 @@ struct Cluster {
     oracle_notes: BTreeMap<u64, LoroDoc>,
     oracle_workspace: Workspace,
     next_id: u64,
+    any_restart: bool,
     trace: Vec<String>,
 }
 
@@ -291,6 +292,7 @@ impl Cluster {
             oracle_notes,
             oracle_workspace,
             next_id: 100,
+            any_restart: false,
             trace: Vec::new(),
         }
     }
@@ -338,6 +340,49 @@ impl Cluster {
         }
     }
 
+    fn check_no_leaked_objects(&self) {
+        let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+        let objects = self.bucket.objects();
+        let Some(head_obj) = objects.get(&format!("{TEST_PREFIX}head")) else {
+            return;
+        };
+        let head: Head =
+            serde_json::from_slice(&open_with(&cipher, &head_obj.body, b"head").unwrap()).unwrap();
+        let snap_keys: Vec<_> = objects
+            .keys()
+            .filter(|k| k.starts_with(&format!("{TEST_PREFIX}snap/")))
+            .collect();
+        match &head.snapshot {
+            Some(snap) => {
+                assert_eq!(
+                    snap_keys,
+                    vec![&format!("{TEST_PREFIX}{}", snap.key)],
+                    "orphaned snapshot objects leaked in bucket: {snap_keys:?}; trace={:?}",
+                    self.trace
+                );
+                for (&dev, &cov) in &snap.covers {
+                    for k in 1..=cov {
+                        let key = format!("{TEST_PREFIX}{}", log_key(dev, k));
+                        assert!(
+                            !objects.contains_key(&key),
+                            "leaked covered log {key} remained in bucket (covers={:?}, logs={:?}); trace={:?}",
+                            snap.covers,
+                            head.logs,
+                            self.trace
+                        );
+                    }
+                }
+            }
+            None => {
+                assert!(
+                    snap_keys.is_empty(),
+                    "snapshot objects exist without head.snapshot: {snap_keys:?}; trace={:?}",
+                    self.trace
+                );
+            }
+        }
+    }
+
     /// Heals all `tokio-netem` links & server faults, drives all devices until quiescent,
     /// and asserts full convergence to the Oracle across all notes and workspace state.
     fn heal_and_verify_convergence(&mut self) {
@@ -347,7 +392,7 @@ impl Cluster {
         }
 
         // Run bounded sync rounds so all pending uploads, snapshots, and remote polls settle.
-        for _round in 0..12 {
+        for _round in 0..16 {
             for d in &mut self.devices {
                 let status = d.step();
                 assert_eq!(
@@ -371,6 +416,9 @@ impl Cluster {
         }
 
         self.check_bucket_integrity();
+        if !self.any_restart {
+            self.check_no_leaked_objects();
+        }
 
         // Check every note on every device matches the ground-truth Oracle.
         for note_id in NOTE_IDS {
@@ -397,11 +445,20 @@ impl Cluster {
             .map(|w| (w.id, w.tabs.iter().map(|t| t.id).collect()))
             .collect();
         expected_ws.sort_by_key(|(id, _)| *id);
+        let expected_archived: BTreeSet<u64> = oracle_proj.archived.iter().map(|a| a.id).collect();
         for d in &self.devices {
             assert_eq!(
                 d.canonical_workspace(),
                 expected_ws,
                 "WORKSPACE CONVERGENCE FAILURE for device {}; trace={:?}",
+                d.id,
+                self.trace
+            );
+            let actual_archived: BTreeSet<u64> =
+                d.ws_state.archived.iter().map(|a| a.id).collect();
+            assert_eq!(
+                actual_archived, expected_archived,
+                "ARCHIVE CONVERGENCE FAILURE for device {}; trace={:?}",
                 d.id,
                 self.trace
             );
@@ -420,27 +477,36 @@ impl SyncNetemMachine {
         let mut c = self.cluster.lock().unwrap();
         let dev_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
         let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(NOTE_IDS.len() - 1))];
-        let s = tc.draw(
-            gs::text()
-                .alphabet("abc123 \n🚀")
-                .min_size(1)
-                .max_size(6),
-        );
+        let do_delete = tc.draw(gs::booleans());
 
-        let update = {
+        let (desc, update) = {
             let dev = &mut c.devices[dev_idx];
             let doc = dev.notes.get(&note_id).unwrap();
             let text = doc.get_text("text");
             let len = text.to_string().chars().count();
-            let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
-            text.insert(pos, &s).unwrap();
+            let desc = if do_delete && len > 0 {
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len - 1));
+                let del_len = tc.draw(gs::integers::<usize>().min_value(1).max_value((len - pos).min(6)));
+                text.delete(pos, del_len).unwrap();
+                format!("-{del_len}@{pos}")
+            } else {
+                let s = tc.draw(
+                    gs::text()
+                        .alphabet("abc123 \n🚀é")
+                        .min_size(1)
+                        .max_size(6),
+                );
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+                text.insert(pos, &s).unwrap();
+                format!("+{s:?}@{pos}")
+            };
             doc.commit();
             let upd = doc.export(ExportMode::all_updates()).unwrap();
             dev.enqueue_upload(DocKey::Note(note_id));
-            upd
+            (desc, upd)
         };
         c.oracle_notes.get(&note_id).unwrap().import(&update).unwrap();
-        c.trace.push(format!("edit_note(dev={}, note={note_id}, +{s:?})", dev_idx + 1));
+        c.trace.push(format!("edit_note(dev={}, note={note_id}, {desc})", dev_idx + 1));
     }
 
     #[rule(weight = 2)]
@@ -450,32 +516,102 @@ impl SyncNetemMachine {
         c.next_id += 2;
         let wid = c.next_id - 1;
         let tid = c.next_id;
-        let add_window = tc.draw(gs::booleans());
+        let op = tc.draw(gs::integers::<u8>().min_value(0).max_value(4));
 
         let update = {
             let dev = &mut c.devices[dev_idx];
-            if add_window || dev.ws_state.windows.is_empty() {
-                dev.ws_state.windows.push(WindowState {
-                    id: wid,
-                    tabs: vec![TabState {
+            match op {
+                0 => {
+                    dev.ws_state.windows.push(WindowState {
+                        id: wid,
+                        tabs: vec![TabState {
+                            id: tid,
+                            ..Default::default()
+                        }],
+                        active_tab: tid,
+                        open: true,
+                        bounds: None,
+                        last_activated: 0,
+                    });
+                }
+                1 if !dev.ws_state.windows.is_empty() => {
+                    let wi = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(dev.ws_state.windows.len() - 1),
+                    );
+                    dev.ws_state.windows[wi].tabs.push(TabState {
                         id: tid,
                         ..Default::default()
-                    }],
-                    active_tab: tid,
-                    open: true,
-                    bounds: None,
-                    last_activated: 0,
-                });
-            } else {
-                let wi = tc.draw(
-                    gs::integers::<usize>()
-                        .min_value(0)
-                        .max_value(dev.ws_state.windows.len() - 1),
-                );
-                dev.ws_state.windows[wi].tabs.push(TabState {
-                    id: tid,
-                    ..Default::default()
-                });
+                    });
+                }
+                2 if !dev.ws_state.windows.is_empty() => {
+                    let wi = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(dev.ws_state.windows.len() - 1),
+                    );
+                    let len = dev.ws_state.windows[wi].tabs.len();
+                    if len >= 2 {
+                        let from = tc.draw(gs::integers::<usize>().min_value(0).max_value(len - 1));
+                        let to = tc.draw(gs::integers::<usize>().min_value(0).max_value(len - 1));
+                        let tab = dev.ws_state.windows[wi].tabs.remove(from);
+                        dev.ws_state.windows[wi].tabs.insert(to, tab);
+                    }
+                }
+                3 if !dev.ws_state.windows.is_empty() => {
+                    let wi = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(dev.ws_state.windows.len() - 1),
+                    );
+                    if dev.ws_state.windows[wi].tabs.len() >= 2 {
+                        let ti = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(dev.ws_state.windows[wi].tabs.len() - 1),
+                        );
+                        let tab = dev.ws_state.windows[wi].tabs.remove(ti);
+                        dev.ws_state.archived.push(crate::state::ArchivedTab {
+                            id: tab.id,
+                            archived_at: 1000 + tab.id,
+                        });
+                    }
+                }
+                _ if dev.ws_state.windows.len() >= 2 => {
+                    let from_w = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(dev.ws_state.windows.len() - 1),
+                    );
+                    let to_w = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(dev.ws_state.windows.len() - 1),
+                    );
+                    if from_w != to_w && dev.ws_state.windows[from_w].tabs.len() >= 2 {
+                        let ti = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(dev.ws_state.windows[from_w].tabs.len() - 1),
+                        );
+                        let tab = dev.ws_state.windows[from_w].tabs.remove(ti);
+                        dev.ws_state.windows[to_w].tabs.push(tab);
+                    }
+                }
+                _ => {
+                    dev.ws_state.windows.push(WindowState {
+                        id: wid,
+                        tabs: vec![TabState {
+                            id: tid,
+                            ..Default::default()
+                        }],
+                        active_tab: tid,
+                        open: true,
+                        bounds: None,
+                        last_activated: 0,
+                    });
+                }
             }
             dev.workspace.update(&dev.ws_state).unwrap();
             let upd = dev.workspace.doc().export(ExportMode::all_updates()).unwrap();
@@ -483,7 +619,7 @@ impl SyncNetemMachine {
             upd
         };
         c.oracle_workspace.import(&[update]).unwrap();
-        c.trace.push(format!("edit_ws(dev={})", dev_idx + 1));
+        c.trace.push(format!("edit_ws(dev={}, op={op})", dev_idx + 1));
     }
 
     #[rule(weight = 6)]
@@ -530,7 +666,7 @@ impl SyncNetemMachine {
     #[rule(weight = 3)]
     fn inject_fault(&mut self, tc: TestCase) {
         let mut c = self.cluster.lock().unwrap();
-        let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(6));
+        let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(9));
         match kind {
             0 => {
                 // Ambiguous write: server commits PUT head, then resets TCP before 200 OK!
@@ -547,13 +683,21 @@ impl SyncNetemMachine {
                 c.trace.push("fault(DropAfterCommit log/)".into());
             }
             2 => {
-                // Mid-body TCP reset while downloading a remote log!
-                c.bucket.inject_fault(ServerFault::TruncateGetBody {
-                    key_prefix: format!("{TEST_PREFIX}log/"),
+                // Ambiguous write: server commits PUT snap, then resets TCP before 200 OK!
+                c.bucket.inject_fault(ServerFault::DropAfterCommit {
+                    key_prefix: format!("{TEST_PREFIX}snap/"),
                 });
-                c.trace.push("fault(TruncateGetBody log/)".into());
+                c.trace.push("fault(DropAfterCommit snap/)".into());
             }
             3 => {
+                // Mid-body TCP reset while downloading a remote log or snapshot!
+                let prefix = if tc.draw(gs::booleans()) { "log/" } else { "snap/" };
+                c.bucket.inject_fault(ServerFault::TruncateGetBody {
+                    key_prefix: format!("{TEST_PREFIX}{prefix}"),
+                });
+                c.trace.push(format!("fault(TruncateGetBody {prefix})"));
+            }
+            4 => {
                 // Transient HTTP 503 on GET log/
                 c.bucket.inject_fault(ServerFault::HttpStatus {
                     method: Some("GET"),
@@ -562,7 +706,7 @@ impl SyncNetemMachine {
                 });
                 c.trace.push("fault(503 GET log/)".into());
             }
-            4 => {
+            5 => {
                 // Transient HTTP 429 on PUT head
                 c.bucket.inject_fault(ServerFault::HttpStatus {
                     method: Some("PUT"),
@@ -571,7 +715,16 @@ impl SyncNetemMachine {
                 });
                 c.trace.push("fault(429 PUT head)".into());
             }
-            5 => {
+            6 => {
+                // S3 409 Conflict on conditional PUT head
+                c.bucket.inject_fault(ServerFault::HttpStatus {
+                    method: Some("PUT"),
+                    key_prefix: format!("{TEST_PREFIX}head"),
+                    status: 409,
+                });
+                c.trace.push("fault(409 PUT head)".into());
+            }
+            7 => {
                 // Transient HTTP 500 on DELETE (e.g. during snapshot compaction)
                 c.bucket.inject_fault(ServerFault::HttpStatus {
                     method: Some("DELETE"),
@@ -579,6 +732,14 @@ impl SyncNetemMachine {
                     status: 500,
                 });
                 c.trace.push("fault(500 DELETE)".into());
+            }
+            8 => {
+                // Probabilistic wire bit-flips via `tokio-netem::Corrupter`.
+                let dev_idx =
+                    tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
+                let prob = if tc.draw(gs::booleans()) { 0.15 } else { 0.0 };
+                let _ = c.devices[dev_idx].link.corrupt_prob.set(prob);
+                c.trace.push(format!("netem_corrupt(dev={}, p={prob})", dev_idx + 1));
             }
             _ => {
                 // Probabilistic TCP termination via `tokio-netem::Terminator`.
@@ -595,6 +756,7 @@ impl SyncNetemMachine {
     fn restart_device(&mut self, tc: TestCase) {
         let mut c = self.cluster.lock().unwrap();
         let dev_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
+        c.any_restart = true;
         c.devices[dev_idx].restart();
         c.trace.push(format!("restart(dev={})", dev_idx + 1));
     }
@@ -605,7 +767,7 @@ impl SyncNetemMachine {
     }
 }
 
-#[hegel::test(test_cases = 25)]
+#[hegel::test(test_cases = 40)]
 fn hegel_state_machine_sync_under_netem(tc: TestCase) {
     let seed = tc.draw(gs::integers::<u64>());
     let snapshot_after = tc.draw(gs::integers::<u64>().min_value(2).max_value(4));
@@ -613,7 +775,7 @@ fn hegel_state_machine_sync_under_netem(tc: TestCase) {
     let m = SyncNetemMachine {
         cluster: cluster.clone(),
     };
-    machine(m).steps(22).run(tc);
+    machine(m).steps(30).run(tc);
     cluster.lock().unwrap().heal_and_verify_convergence();
 }
 
@@ -926,6 +1088,143 @@ fn hegel_ambiguous_upload_after_compaction_no_leaked_logs(tc: TestCase) {
     }
 }
 
+/// Reproduces Bug F: when a device replaces an existing snapshot `snap/OLD` with `snap/NEW`
+/// and `PUT head` suffers an ambiguous `DropAfterCommit` TCP reset, the retry sees
+/// `head.snapshot.key == snap/NEW` and returns without ever deleting `snap/OLD`,
+/// permanently leaking `snap/OLD` in the bucket.
+#[hegel::test(test_cases = 10)]
+fn hegel_snapshot_replace_drop_after_commit_no_leaked_old_snapshot(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let s1 = tc.draw(gs::text().alphabet("abc123").min_size(1).max_size(10));
+    let s2 = tc.draw(gs::text().alphabet("xyz789").min_size(1).max_size(10));
+
+    let mut cluster = Cluster::new(2, seed, 50);
+
+    // 1. Device 1 uploads `log/1/1` and commits snapshot #1 (`snap/OLD`).
+    {
+        let dev1 = &mut cluster.devices[0];
+        let doc = dev1.notes.get(&1).unwrap();
+        doc.get_text("text").insert(0, &s1).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev1.step(), Status::Reached);
+        dev1.enqueue_snapshot();
+        assert_eq!(dev1.step(), Status::Reached);
+    }
+
+    // 2. Device 1 uploads `log/1/2` and attempts snapshot #2 (`snap/NEW`),
+    //    but `PUT head` commits and drops TCP before returning 200 OK!
+    {
+        let dev1 = &mut cluster.devices[0];
+        let doc = dev1.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let end = text.to_string().chars().count();
+        text.insert(end, &s2).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev1.step(), Status::Reached);
+        dev1.enqueue_snapshot();
+    }
+    cluster.bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    assert_eq!(cluster.devices[0].step(), Status::Unreachable);
+
+    // 3. Heal and let Device 1 retry and everything converge.
+    cluster.heal_and_verify_convergence();
+
+    // 4. Only the live snapshot should remain under `snap/` (no leaked `snap/OLD`).
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let objects = cluster.bucket.objects();
+    let head_obj = objects
+        .get(&format!("{TEST_PREFIX}head"))
+        .expect("head exists");
+    let head: Head =
+        serde_json::from_slice(&open_with(&cipher, &head_obj.body, b"head").unwrap()).unwrap();
+    let snap = head.snapshot.expect("snapshot exists");
+    let snap_keys: Vec<_> = objects
+        .keys()
+        .filter(|k| k.starts_with(&format!("{TEST_PREFIX}snap/")))
+        .collect();
+    assert_eq!(
+        snap_keys,
+        vec![&format!("{TEST_PREFIX}{}", snap.key)],
+        "old snapshot leaked after DropAfterCommit on snapshot replacement: {snap_keys:?}"
+    );
+}
+
+/// Reproduces Bug G: if an existing snapshot's `covers` contains `(dev, 0)` (for a device
+/// that hasn't uploaded yet), a subsequent snapshot from another device whose `covers`
+/// omits `dev` must NOT be falsely rejected as superseded, or compaction stalls forever.
+#[hegel::test(test_cases = 10)]
+fn hegel_snapshot_covers_zero_does_not_stall_compaction(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let s1 = tc.draw(gs::text().alphabet("abc123").min_size(1).max_size(10));
+    let s2 = tc.draw(gs::text().alphabet("xyz789").min_size(1).max_size(10));
+
+    let mut cluster = Cluster::new(2, seed, 50);
+
+    // 1. Device 1 uploads `log/1/1`.
+    {
+        let dev1 = &mut cluster.devices[0];
+        let doc = dev1.notes.get(&1).unwrap();
+        doc.get_text("text").insert(0, &s1).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev1.step(), Status::Reached);
+    }
+
+    // 2. Device 2 (never uploaded, `uploaded == 0`) polls and writes a snapshot
+    //    with `covers = { 1: 1, 2: 0 }`.
+    assert_eq!(cluster.devices[1].step(), Status::Reached);
+    cluster.devices[1].enqueue_snapshot();
+    assert_eq!(cluster.devices[1].step(), Status::Reached);
+
+    // 3. Device 1 (never saw any upload from Device 2, so key `2` is absent from its `seen`)
+    //    uploads `log/1/2` and writes a newer snapshot covering `{ 1: 2 }`.
+    {
+        let dev1 = &mut cluster.devices[0];
+        let doc = dev1.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let end = text.to_string().chars().count();
+        text.insert(end, &s2).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev1.step(), Status::Reached);
+        dev1.enqueue_snapshot();
+        assert_eq!(dev1.step(), Status::Reached);
+    }
+
+    cluster.heal_and_verify_convergence();
+
+    // 4. Verify Device 1's snapshot replaced Device 2's (`covers[1] == 2`) and deleted `log/1/2`.
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let objects = cluster.bucket.objects();
+    let head_obj = objects
+        .get(&format!("{TEST_PREFIX}head"))
+        .expect("head exists");
+    let head: Head =
+        serde_json::from_slice(&open_with(&cipher, &head_obj.body, b"head").unwrap()).unwrap();
+    let snap = head.snapshot.expect("snapshot exists");
+    assert_eq!(
+        snap.covers.get(&1).copied(),
+        Some(2),
+        "compaction stalled because old snapshot had (2, 0) in covers: {snap:?}"
+    );
+    assert!(
+        !objects.contains_key(&format!("{TEST_PREFIX}{}", log_key(1, 2))),
+        "log/1/2 was not compacted"
+    );
+}
+
 /// Concurrent Hegel state machine driving 3 REAL background `bucket::Sync` threads
 /// simultaneously against one shared S3 bucket through `tokio-netem` proxies with
 /// latency, TCP slicing, throttling, partitions, and transient HTTP 503s.
@@ -993,19 +1292,35 @@ impl LiveDevice {
                     *self.uploaded.lock().unwrap() = seq;
                 }
                 Event::Remote { batches, seen } => {
+                    let mut grouped: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                    for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                        if let DocKey::Note(id) = key {
+                            grouped.entry(id).or_default().push(bytes);
+                        }
+                    }
                     let mut notes = self.notes.lock().unwrap();
                     let mut known = self.known.lock().unwrap();
                     let mut sent = self.sent.lock().unwrap();
-                    for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
-                        if let DocKey::Note(id) = key {
-                            let doc = notes.entry(id).or_insert_with(LoroDoc::new);
-                            let status = doc.import_batch(&[bytes]).expect("import remote");
-                            for map in [&mut *known, &mut *sent] {
-                                let vv = map.entry(key).or_default();
-                                for (&peer, &(_, end)) in status.success.iter() {
-                                    if vv.get(&peer).is_none_or(|&c| c < end) {
-                                        vv.insert(peer, end);
-                                    }
+                    for (id, updates) in grouped {
+                        let stored = notes
+                            .get(&id)
+                            .map(|d| d.export(ExportMode::Snapshot).unwrap());
+                        let fresh = LoroDoc::new();
+                        fresh.set_peer_id(self.id * 100 + id).unwrap();
+                        if let Some(bytes) = stored {
+                            fresh.import(&bytes).unwrap();
+                        }
+                        let status = fresh.import_batch(&updates).expect("import remote");
+                        let persisted = fresh.export(ExportMode::Snapshot).unwrap();
+                        let reloaded = LoroDoc::new();
+                        reloaded.set_peer_id(self.id * 100 + id).unwrap();
+                        reloaded.import(&persisted).unwrap();
+                        notes.insert(id, reloaded);
+                        for map in [&mut *known, &mut *sent] {
+                            let vv = map.entry(DocKey::Note(id)).or_default();
+                            for (&peer, &(_, end)) in status.success.iter() {
+                                if vv.get(&peer).is_none_or(|&c| c < end) {
+                                    vv.insert(peer, end);
                                 }
                             }
                         }
@@ -1069,7 +1384,7 @@ impl ConcurrentNetemSync {
         for d in &self.devices {
             d.link.heal();
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             for d in &self.devices {
                 d.drain();
@@ -1115,7 +1430,7 @@ impl ConcurrentNetemSync {
     fn edit_and_upload(&self, tc: TestCase) {
         let dev_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(self.devices.len() - 1));
         let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(NOTE_IDS.len() - 1))];
-        let s = tc.draw(gs::text().alphabet("xyz01 ").min_size(1).max_size(4));
+        let s = tc.draw(gs::text().alphabet("xyz01 🚀").min_size(1).max_size(4));
         let dev = &self.devices[dev_idx];
         let (batch, to, full_upd) = {
             let notes = dev.notes.lock().unwrap();
@@ -1142,20 +1457,55 @@ impl ConcurrentNetemSync {
         dev.drain();
     }
 
-    #[rule(groups = ["concurrent"], weight = 2)]
+    #[rule(groups = ["concurrent"], weight = 3)]
     fn churn_netem(&self, tc: TestCase) {
         let dev_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(self.devices.len() - 1));
-        let delay_ms = tc.draw(gs::integers::<u64>().min_value(0).max_value(5));
-        let slice = if tc.draw(gs::booleans()) { 32 } else { 0 };
+        let delay_ms = tc.draw(gs::integers::<u64>().min_value(0).max_value(4));
+        let slice = if tc.draw(gs::booleans()) { 24 } else { 0 };
         let link = &self.devices[dev_idx].link;
         link.delay.set(Duration::from_millis(delay_ms));
         link.slice_bytes.set(slice);
-        if tc.draw(gs::booleans()) {
-            self.bucket.inject_fault(ServerFault::HttpStatus {
-                method: None,
-                key_prefix: TEST_PREFIX.into(),
-                status: 503,
-            });
+        let fault = tc.draw(gs::integers::<u8>().min_value(0).max_value(6));
+        match fault {
+            0 => {
+                self.bucket.inject_fault(ServerFault::HttpStatus {
+                    method: None,
+                    key_prefix: TEST_PREFIX.into(),
+                    status: 503,
+                });
+            }
+            1 => {
+                self.bucket.inject_fault(ServerFault::DropAfterCommit {
+                    key_prefix: format!("{TEST_PREFIX}head"),
+                });
+            }
+            2 => {
+                self.bucket.inject_fault(ServerFault::HttpStatus {
+                    method: Some("PUT"),
+                    key_prefix: format!("{TEST_PREFIX}head"),
+                    status: 409,
+                });
+            }
+            3 => {
+                self.bucket.inject_fault(ServerFault::HttpStatus {
+                    method: Some("DELETE"),
+                    key_prefix: TEST_PREFIX.into(),
+                    status: 500,
+                });
+            }
+            4 => {
+                link.set_partitioned(tc.draw(gs::booleans()));
+            }
+            5 => {
+                let _ = link
+                    .terminate_prob
+                    .set(if tc.draw(gs::booleans()) { 0.25 } else { 0.0 });
+            }
+            _ => {
+                let _ = link
+                    .corrupt_prob
+                    .set(if tc.draw(gs::booleans()) { 0.1 } else { 0.0 });
+            }
         }
         self.devices[dev_idx].drain();
     }
@@ -1178,7 +1528,7 @@ impl ConcurrentNetemSync {
     }
 }
 
-#[hegel::test(test_cases = 5)]
+#[hegel::test(test_cases = 8)]
 fn hegel_concurrent_sync_threads_under_netem(tc: TestCase) {
     let seed = tc.draw(gs::integers::<u64>());
     let harness = Arc::new(ConcurrentNetemSync::new(seed));
@@ -1191,7 +1541,7 @@ fn hegel_concurrent_sync_threads_under_netem(tc: TestCase) {
             self.0.edit_and_upload(tc);
         }
 
-        #[rule(groups = ["concurrent"], weight = 2)]
+        #[rule(groups = ["concurrent"], weight = 3)]
         fn churn_netem(&self, tc: TestCase) {
             self.0.churn_netem(tc);
         }
@@ -1203,7 +1553,7 @@ fn hegel_concurrent_sync_threads_under_netem(tc: TestCase) {
     }
 
     machine(Runner(harness.clone()))
-        .steps(12)
+        .steps(18)
         .min_concurrency(2)
         .max_concurrency(3)
         .run_concurrent(tc);
