@@ -2275,3 +2275,120 @@ fn find_unsynced_notes_filters_open_synced_empty_and_corrupt(tc: TestCase) {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(found, expected);
 }
+
+#[hegel::test(test_cases = 30)]
+fn workspace_malformed_kind_cannot_hijack_tab_or_break_nested_delete(tc: TestCase) {
+    use crate::state::{State, TabState, WindowState};
+
+    let tab_count: usize = tc.draw(gs::integers().min_value(1).max_value(5));
+    let bogus_kind_choice: u8 = tc.draw(gs::integers().min_value(0).max_value(2));
+
+    // Create a workspace with peer_id = 100 so injected malformed nodes with peer_id = 1
+    // always have a strictly smaller `(peer, counter)` than the real tab nodes.
+    let mut ws = Workspace::load(None).unwrap();
+    ws.doc().set_peer_id(100).unwrap();
+    let tabs: Vec<TabState> = (1..=tab_count as u64)
+        .map(|id| TabState {
+            id: id * 10,
+            ..Default::default()
+        })
+        .collect();
+    let state = State {
+        windows: vec![WindowState {
+            id: 1,
+            active_tab: tabs[0].id,
+            tabs: tabs.clone(),
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        }],
+        ..Default::default()
+    };
+    ws.update(&state).unwrap();
+    let snap = ws.snapshot().unwrap();
+
+    // Build a peer doc with peer_id = 1 containing:
+    // 1. Malformed root node sharing logical ID with tab 10, with missing/unknown kind.
+    // 2. Nested window under a bogus window, and nested tab under a bogus tab (depth >= 2).
+    let rogue = LoroDoc::new();
+    rogue.set_peer_id(1).unwrap();
+    rogue.import(&snap).unwrap();
+    let tree = rogue.get_tree("tabs");
+    tree.enable_fractional_index(0);
+
+    let hijack = tree.create(None).unwrap();
+    tree.get_meta(hijack).unwrap().insert("id", 10i64).unwrap();
+    match bogus_kind_choice {
+        0 => {} // missing `kind`
+        1 => {
+            tree.get_meta(hijack)
+                .unwrap()
+                .insert("kind", "bogus")
+                .unwrap();
+        }
+        _ => {
+            tree.get_meta(hijack)
+                .unwrap()
+                .insert("kind", 123i64)
+                .unwrap();
+        }
+    }
+
+    let outer_win = tree.create(None).unwrap();
+    tree.get_meta(outer_win)
+        .unwrap()
+        .insert("kind", "window")
+        .unwrap();
+    tree.get_meta(outer_win)
+        .unwrap()
+        .insert("id", 9001i64)
+        .unwrap();
+    let inner_win = tree.create(Some(outer_win)).unwrap();
+    tree.get_meta(inner_win)
+        .unwrap()
+        .insert("kind", "window")
+        .unwrap();
+    tree.get_meta(inner_win)
+        .unwrap()
+        .insert("id", 9002i64)
+        .unwrap();
+
+    let outer_tab = tree.create(None).unwrap();
+    tree.get_meta(outer_tab)
+        .unwrap()
+        .insert("kind", "tab")
+        .unwrap();
+    tree.get_meta(outer_tab)
+        .unwrap()
+        .insert("id", 9003i64)
+        .unwrap();
+    let inner_tab = tree.create(Some(outer_tab)).unwrap();
+    tree.get_meta(inner_tab)
+        .unwrap()
+        .insert("kind", "tab")
+        .unwrap();
+    tree.get_meta(inner_tab)
+        .unwrap()
+        .insert("id", 9004i64)
+        .unwrap();
+
+    rogue.commit();
+    let rogue_update = rogue.export(ExportMode::Snapshot).unwrap();
+
+    // Import into `ws`, re-index, update with `state`, and project.
+    ws.import(&[rogue_update]).unwrap();
+    ws.update(&state)
+        .expect("Workspace::update must not fail when deleting nested malformed nodes");
+
+    let projected = ws.project(State::default());
+    assert_eq!(projected.windows.len(), 1);
+    let projected_tabs: Vec<u64> = projected.windows[0].tabs.iter().map(|t| t.id).collect();
+    let expected_tabs: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+    assert_eq!(
+        projected_tabs, expected_tabs,
+        "malformed node with lower peer_id must not hijack canonical tab node"
+    );
+    assert!(projected.archived.is_empty());
+    // Exactly 1 window + `tab_count` tab nodes remain in the live LoroTree.
+    assert_eq!(ws.doc().get_tree("tabs").get_nodes(false).len(), 1 + tab_count);
+}

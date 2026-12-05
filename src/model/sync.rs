@@ -328,7 +328,8 @@ impl Model {
             Event::Uploaded { seq, epoch } => {
                 let batch = session.in_flight.pop_front().unwrap_or_default();
                 let prev_epoch = session.state.epoch;
-                let wiped = prev_epoch != 0 && epoch != 0 && epoch != prev_epoch;
+                let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
+                    || seq <= session.state.uploaded;
                 if wiped {
                     session.reset_for_wipe(epoch, seq);
                     self.queue_all_docs(cx);
@@ -348,9 +349,11 @@ impl Model {
                 batches,
                 seen,
                 epoch,
+                rolled_back,
             } => {
                 let prev_epoch = session.state.epoch;
-                let wiped = prev_epoch != 0 && epoch != prev_epoch;
+                let wiped = (prev_epoch != 0 && epoch != prev_epoch)
+                    || (rolled_back && (epoch == 0 || epoch != prev_epoch));
                 if wiped {
                     session.reset_for_wipe(epoch, 0);
                 } else if epoch != 0 {

@@ -192,12 +192,14 @@ pub enum Command {
 }
 
 pub enum Event {
-    /// Other devices' batches, in order; `seen` is where they leave off, and `epoch` is
-    /// the bucket epoch observed (`0` when the bucket has no `head` or predates epochs).
+    /// Other devices' batches, in order; `seen` is where they leave off, `epoch` is the
+    /// bucket epoch observed (`0` when the bucket has no `head` or predates epochs), and
+    /// `rolled_back` is true when peer cursors were cleared due to a missing or rolled-back head.
     Remote {
         batches: Vec<Batch>,
         seen: Seen,
         epoch: u64,
+        rolled_back: bool,
     },
     /// The oldest upload not yet confirmed is in the bucket as batch `seq` in `epoch`.
     Uploaded {
@@ -583,11 +585,17 @@ impl Worker {
                     && prev > n
                 {
                     self.to_delete.push_back(log_key(self.device, prev));
-                    self.pending_upload_n = None;
                 }
-                self.remote
-                    .put(&log_key(self.device, n), &batch, Cond::None)?;
                 self.pending_upload_n = Some(n);
+                if let Err(err) = self
+                    .remote
+                    .put(&log_key(self.device, n), &batch, Cond::None)
+                {
+                    // Drop any cached `head` so the retry re-checks the bucket's current
+                    // epoch/sequence before writing again (and cleans up `n` if `n` dropped).
+                    self.head = None;
+                    return Err(err);
+                }
                 uploaded_in_head = Some((head.epoch, n));
             }
             head.logs.insert(self.device, n);
@@ -759,6 +767,7 @@ impl Worker {
                             batches: Vec::new(),
                             seen: Seen::new(),
                             epoch: 0,
+                            rolled_back: true,
                         });
                     }
                     return Ok(());
@@ -843,16 +852,19 @@ impl Worker {
             }
             let new_epoch = if head.epoch != 0 {
                 head.epoch
+            } else if rolled_back {
+                0
             } else {
                 self.epoch
             };
-            if !batches.is_empty() || seen != self.seen || new_epoch != self.epoch {
+            if !batches.is_empty() || seen != self.seen || new_epoch != self.epoch || rolled_back {
                 self.seen = seen.clone();
                 self.epoch = new_epoch;
                 let _ = self.events.unbounded_send(Event::Remote {
                     batches,
                     seen,
                     epoch: new_epoch,
+                    rolled_back,
                 });
             }
             return Ok(());

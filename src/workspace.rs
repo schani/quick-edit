@@ -47,7 +47,11 @@ impl Workspace {
             let Some(id) = meta_i64(&tree, node.id, ID).map(|id| id as u64) else {
                 continue;
             };
-            let is_window = meta_str(&tree, node.id, KIND).as_deref() == Some(WINDOW);
+            let is_window = match meta_str(&tree, node.id, KIND).as_deref() {
+                Some(WINDOW) => true,
+                Some(TAB) => false,
+                _ => continue,
+            };
             // Deterministic canonical choice across peers when duplicate TreeIDs exist
             // for the same logical ID (e.g. after a `workspace.qe` corruption rebuild).
             self.nodes
@@ -199,6 +203,9 @@ impl Workspace {
             .collect();
         gone.sort_by_key(|&node| meta_str(&tree, node, KIND).as_deref() == Some(WINDOW));
         for node in gone {
+            if tree.is_node_deleted(&node).unwrap_or(true) {
+                continue;
+            }
             tree.delete(node)?;
         }
         self.nodes.retain(|_, node| kept.contains(node));

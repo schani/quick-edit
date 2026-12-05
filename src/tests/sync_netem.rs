@@ -15,7 +15,7 @@ use loro::{ExportMode, LoroDoc, VersionRange, VersionVector};
 use crate::{
     bucket::{Batch, Command, DocKey, Event, Head, Seen, Status, Sync, Worker, log_key},
     state::{State, TabState, WindowState},
-    store::open_with,
+    store::{open_with, seal_with},
     tests::netem_s3::{NetemLink, S3Bucket, ServerFault},
     workspace::Workspace,
 };
@@ -139,7 +139,8 @@ impl Device {
                 Event::Uploaded { seq, epoch } => {
                     let batch = self.in_flight.pop_front().unwrap_or_default();
                     let prev_epoch = self.epoch;
-                    let wiped = prev_epoch != 0 && epoch != 0 && epoch != prev_epoch;
+                    let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
+                        || seq <= self.uploaded;
                     if wiped {
                         self.epoch = epoch;
                         self.uploaded = seq;
@@ -167,9 +168,11 @@ impl Device {
                     batches,
                     seen,
                     epoch,
+                    rolled_back,
                 } => {
                     let prev_epoch = self.epoch;
-                    let wiped = prev_epoch != 0 && epoch != prev_epoch;
+                    let wiped = (prev_epoch != 0 && epoch != prev_epoch)
+                        || (rolled_back && (epoch == 0 || epoch != prev_epoch));
                     if wiped {
                         self.epoch = epoch;
                         self.uploaded = 0;
@@ -1430,6 +1433,7 @@ impl LiveDevice {
                     batches,
                     seen,
                     epoch,
+                    rolled_back: _,
                 } => {
                     if epoch != 0 {
                         st.epoch = epoch;
@@ -1892,7 +1896,8 @@ impl PersistentDevice {
                 Event::Uploaded { seq, epoch } => {
                     let batch = self.in_flight.pop_front().unwrap_or_default();
                     let prev_epoch = self.epoch;
-                    let wiped = prev_epoch != 0 && epoch != 0 && epoch != prev_epoch;
+                    let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
+                        || seq <= self.uploaded;
                     if wiped {
                         self.epoch = epoch;
                         self.uploaded = seq;
@@ -1922,9 +1927,11 @@ impl PersistentDevice {
                     batches,
                     seen,
                     epoch,
+                    rolled_back,
                 } => {
                     let prev_epoch = self.epoch;
-                    let wiped = prev_epoch != 0 && epoch != prev_epoch;
+                    let wiped = (prev_epoch != 0 && epoch != prev_epoch)
+                        || (rolled_back && (epoch == 0 || epoch != prev_epoch));
                     if wiped {
                         self.epoch = epoch;
                         self.uploaded = 0;
@@ -3923,6 +3930,7 @@ fn hegel_netem_cancel_snapshot_unwedges_compaction(tc: TestCase) {
                     batches,
                     seen,
                     epoch,
+                    rolled_back: _,
                 } => {
                     if epoch != 0 {
                         dev.epoch = epoch;
@@ -5390,6 +5398,268 @@ fn hegel_netem_wipe_with_remote_apply_failure_clears_pre_wipe_seen_for_restart(t
     assert_eq!(actual, expected);
 }
 
+/// Regression test: if Device A's cached `head` has `logs[A] = n_pre`, the bucket is wiped and
+/// recreated by B in `E2`, and A's next `PUT log/A/<n_pre+1>` hits `DropAfterCommit` (committing
+/// the orphan object in `E2` before dropping TCP), A's retry MUST track `pending_upload_n = n_pre+1`,
+/// refetch `head` (`E2`), upload at `n = 1`, and delete the orphaned `log/A/<n_pre+1>`.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_upload_put_log_drop_after_commit_post_wipe_cleans_up_orphan(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n_pre = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let text_a_new = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let text_b_new = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
 
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed ^ 0xA01, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0xB02, 50);
 
+    // Phase 1: A uploads `n_pre` batches in E1 so A caches `head` with `logs[1] = n_pre`.
+    for i in 0..n_pre {
+        let t = a.notes[&1].get_text("text");
+        t.insert(t.len_unicode(), &format!("pre-{i};")).unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(a.uploaded, n_pre as u64);
 
+    // Phase 2: External wipe; B creates E2 with `logs = {2: 1}`.
+    bucket.clear_objects();
+    b.notes[&2].get_text("text").insert(0, &text_b_new).unwrap();
+    b.notes[&2].commit();
+    b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(b.step(), Status::Reached);
+
+    // Phase 3: A edits note 1 and uploads using its stale cached `head` (`n = n_pre + 1`).
+    // `DropAfterCommit` commits `log/1/<n_pre+1>` into E2, then resets TCP before HTTP 200.
+    let orphan_log = log_key(1, n_pre as u64 + 1);
+    let orphan_full_key = format!("{TEST_PREFIX}{orphan_log}");
+    bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: orphan_full_key.clone(),
+    });
+    let t = a.notes[&1].get_text("text");
+    t.insert(t.len_unicode(), &text_a_new).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Unreachable);
+    assert!(
+        bucket.objects().contains_key(&orphan_full_key),
+        "DropAfterCommit must have committed the orphaned log object into the wiped bucket"
+    );
+
+    // Phase 4: Fault clears; A retries, refreshes `head` (E2), uploads at `n = 1`, deletes the
+    // orphaned `log/1/<n_pre+1>`, resets for wipe, and converges with B.
+    for _ in 0..6 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+    }
+    assert_eq!(a.note_text(1), b.note_text(1));
+    assert_eq!(a.note_text(2), b.note_text(2));
+    assert!(a.note_text(1).contains(&text_a_new));
+    assert_eq!(b.note_text(2), text_b_new);
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual, expected,
+        "bucket must have zero orphaned log objects after post-wipe PUT DropAfterCommit"
+    );
+}
+
+/// Regression test: in a legacy `epoch == 0` bucket (predating `Head::epoch`), wiping the bucket
+/// (leaving it empty or recreating it with `epoch == 0` and lower peer sequences) MUST trigger a
+/// full model reset on both `Event::Remote { rolled_back: true, epoch: 0 }` and
+/// `Event::Uploaded { seq <= uploaded, epoch: 0 }` so local notes are re-uploaded and a fresh peer
+/// converges to all pre-wipe and post-wipe content.
+#[hegel::test(test_cases = 16)]
+fn hegel_netem_legacy_epoch0_rollback_resets_model_and_reuploads_local_notes(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n_pre = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+    let upload_first = tc.draw(gs::booleans());
+    let recreate_with_b = tc.draw(gs::booleans());
+    let a_post = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(12));
+    let b_post = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(12));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let write_legacy_head = |bucket: &S3Bucket, logs: BTreeMap<u64, u64>| {
+        let head = Head {
+            epoch: 0,
+            snapshot: None,
+            logs,
+        };
+        let sealed = seal_with(&cipher, &serde_json::to_vec(&head).unwrap(), b"head").unwrap();
+        bucket.put_raw(format!("{TEST_PREFIX}head"), sealed);
+    };
+
+    // Phase 1: Seed a legacy `epoch == 0` bucket and sync `n_pre` batches from both A and B.
+    write_legacy_head(&bucket, BTreeMap::new());
+    let mut a = Device::new(1, &bucket, seed ^ 0x101, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0x202, 50);
+
+    for i in 0..n_pre {
+        let ta = a.notes[&1].get_text("text");
+        ta.insert(ta.len_unicode(), &format!("a{i};")).unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+
+        let tb = b.notes[&2].get_text("text");
+        tb.insert(tb.len_unicode(), &format!("b{i};")).unwrap();
+        b.notes[&2].commit();
+        b.enqueue_upload(DocKey::Note(2));
+        assert_eq!(b.step(), Status::Reached);
+    }
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(a.epoch, 0);
+    assert_eq!(a.uploaded, n_pre as u64);
+    assert_eq!(a.seen.get(&2).copied(), Some(n_pre as u64));
+    let expected_note2 = b.note_text(2);
+    assert_eq!(a.note_text(2), expected_note2);
+
+    // Phase 2: Wipe the legacy bucket; optionally recreate it as a legacy `epoch == 0` bucket
+    // containing a single post-wipe batch from B on Note 3 (`logs: {2: 1}` < `a.seen[2] == n_pre`).
+    bucket.clear_objects();
+    if recreate_with_b {
+        let b_fresh = LoroDoc::new();
+        b_fresh.set_peer_id(2003).unwrap();
+        b_fresh.get_text("text").insert(0, &b_post).unwrap();
+        b_fresh.commit();
+        let batch = Batch(vec![(
+            DocKey::Note(3),
+            b_fresh.export(ExportMode::Snapshot).unwrap(),
+        )]);
+        let key = log_key(2, 1);
+        let sealed = seal_with(&cipher, &batch.encode(), key.as_bytes()).unwrap();
+        bucket.put_raw(format!("{TEST_PREFIX}{key}"), sealed);
+        write_legacy_head(&bucket, BTreeMap::from([(2, 1)]));
+    }
+
+    // Phase 3: Exercise either upload-first (`seq <= uploaded`) or poll-first (`rolled_back: true`).
+    if upload_first {
+        let ta = a.notes[&1].get_text("text");
+        ta.insert(ta.len_unicode(), &a_post).unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    } else {
+        assert_eq!(a.step(), Status::Reached);
+        let ta = a.notes[&1].get_text("text");
+        ta.insert(ta.len_unicode(), &a_post).unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+
+    // Phase 4: A brand-new Device C joins the recreated bucket and MUST receive all of A's
+    // pre-wipe Note 1, post-wipe Note 1 edit, pre-wipe Note 2, and (if recreated) Note 3!
+    let mut c = Device::new(3, &bucket, seed ^ 0x303, 50);
+    for _ in 0..6 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(c.step(), Status::Reached);
+    }
+    assert_eq!(c.note_text(1), a.note_text(1));
+    assert!(c.note_text(1).contains("a0;"));
+    assert!(c.note_text(1).contains(&a_post));
+    assert_eq!(c.note_text(2), expected_note2);
+    if recreate_with_b {
+        assert_eq!(c.note_text(3), b_post);
+        assert_eq!(a.note_text(3), b_post);
+    }
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected);
+}
+
+/// Safety invariant: in a mixed-version bucket where a modern device A is at `epoch = E1 != 0`
+/// and a legacy peer writes a normal monotonic batch while stripping `Head::epoch` to `0`,
+/// Device A MUST NOT treat that write as a bucket wipe (`rolled_back == false`, `epoch` stays `E1`,
+/// `uploaded` stays intact, and no spurious full re-upload is triggered).
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_mixed_version_epoch0_write_no_false_wipe(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let a_text = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let b_text1 = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+    let b_text2 = tc.draw(gs::text().alphabet("mnopqr").min_size(1).max_size(15));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let mut a = Device::new(1, &bucket, seed ^ 0x401, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0x502, 50);
+
+    // Phase 1: Modern devices A and B sync in a non-zero epoch `E1`.
+    a.notes[&1].get_text("text").insert(0, &a_text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(b.step(), Status::Reached);
+
+    b.notes[&2].get_text("text").insert(0, &b_text1).unwrap();
+    b.notes[&2].commit();
+    b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(a.step(), Status::Reached);
+
+    let epoch1 = a.epoch;
+    assert_ne!(epoch1, 0);
+    assert_eq!(a.uploaded, 1);
+    assert_eq!(a.seen.get(&2).copied(), Some(1));
+
+    // Phase 2: Simulate a legacy pre-epoch client on Device 2 writing batch 2 monotonically
+    // and rewriting `head` with `epoch = 0` (dropping the unknown field).
+    let from = b.notes[&2].oplog_vv();
+    let tb = b.notes[&2].get_text("text");
+    tb.insert(tb.len_unicode(), &b_text2).unwrap();
+    b.notes[&2].commit();
+    let delta = b.notes[&2].export(ExportMode::updates(&from)).unwrap();
+    let log2 = log_key(2, 2);
+    let sealed_log = seal_with(
+        &cipher,
+        &Batch(vec![(DocKey::Note(2), delta)]).encode(),
+        log2.as_bytes(),
+    )
+    .unwrap();
+    bucket.put_raw(format!("{TEST_PREFIX}{log2}"), sealed_log);
+
+    let legacy_head = Head {
+        epoch: 0,
+        snapshot: None,
+        logs: BTreeMap::from([(1, 1), (2, 2)]),
+    };
+    let sealed_head =
+        seal_with(&cipher, &serde_json::to_vec(&legacy_head).unwrap(), b"head").unwrap();
+    bucket.put_raw(format!("{TEST_PREFIX}head"), sealed_head);
+
+    // Phase 3: Inspect the raw Event emitted by A's Worker on poll: `rolled_back` MUST be false
+    // and `epoch` MUST stay `epoch1`.
+    assert_eq!(a.worker.step_once(&mut a.worker_status), Status::Reached);
+    let mut saw_remote = false;
+    while let Ok(event) = a.events.try_recv() {
+        if let Event::Remote {
+            batches,
+            seen,
+            epoch,
+            rolled_back,
+        } = event
+        {
+            saw_remote = true;
+            assert!(!rolled_back, "monotonic legacy epoch-0 write must not report rolled_back");
+            assert_eq!(epoch, epoch1, "modern epoch must be preserved on monotonic legacy write");
+            assert_eq!(seen.get(&2).copied(), Some(2));
+            let prev_epoch = a.epoch;
+            let wiped = (prev_epoch != 0 && epoch != prev_epoch)
+                || (rolled_back && (epoch == 0 || epoch != prev_epoch));
+            assert!(!wiped, "monotonic legacy epoch-0 write must not trigger a wipe reset");
+            a.apply_remote(batches);
+            a.seen = seen;
+        }
+    }
+    assert!(saw_remote);
+    assert_eq!(a.epoch, epoch1);
+    assert_eq!(a.uploaded, 1);
+    assert_eq!(a.worker.pending_len(), 0, "no spurious re-uploads should be queued");
+    assert_eq!(a.note_text(1), a_text);
+    assert_eq!(a.note_text(2), format!("{b_text1}{b_text2}"));
+}
