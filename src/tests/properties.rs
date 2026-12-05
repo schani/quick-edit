@@ -1479,7 +1479,7 @@ fn store_aad_isolation_and_corrupt_file_recovery(tc: TestCase) {
     assert!(!dir.join("state.qe").exists(), "unreadable state.qe should be set aside");
 
     std::fs::write(dir.join("workspace.qe"), &sealed_doc1).unwrap();
-    assert!(store.read_workspace().is_none());
+    assert!(store.read_workspace().unwrap().is_none());
     assert!(
         !dir.join("workspace.qe").exists(),
         "unreadable workspace.qe should be set aside"
@@ -1492,7 +1492,7 @@ fn store_aad_isolation_and_corrupt_file_recovery(tc: TestCase) {
     std::fs::write(dir.join("state.qe"), &garbage).unwrap();
     let _ = store.load_state().unwrap();
     std::fs::write(dir.join("workspace.qe"), &garbage).unwrap();
-    assert!(store.read_workspace().is_none());
+    assert!(store.read_workspace().unwrap().is_none());
     std::fs::write(dir.join("sync.qe"), &garbage).unwrap();
     assert!(store.read_sync_state().is_none());
 
@@ -1895,6 +1895,7 @@ fn store_concurrent_save_state_ordering_and_integrity() {
     let loaded_state = store.load_state().expect("load_state after concurrent writes");
     let ws_bytes = store
         .read_workspace()
+        .expect("read_workspace I/O")
         .expect("workspace.qe must be intact after concurrent writes");
     let ws = Workspace::load(Some(&ws_bytes)).expect("Workspace::load");
     let projected = ws.project(State::default());
@@ -2463,6 +2464,7 @@ fn store_corrupt_loro_workspace_set_aside_and_repaired_on_init(tc: TestCase) {
     );
     let persisted_ws = store
         .read_workspace()
+        .expect("read_workspace I/O")
         .expect("rebuilt workspace.qe must be persisted immediately");
     Workspace::load(Some(&persisted_ws))
         .expect("persisted rebuilt workspace.qe must be valid Loro");
@@ -3027,4 +3029,97 @@ fn store_load_state_propagates_non_not_found_io_error() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifies `Store::read_workspace` returns `Ok(None)` when `workspace.qe` is missing or
+/// corrupt (set aside), but propagates real non-`NotFound` I/O errors so
+/// `load_workspace_and_state` fails cleanly instead of rebuilding and wiping `sync.qe`.
+#[test]
+fn store_read_workspace_propagates_non_not_found_io_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-read-ws-io-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x43; 32]).unwrap();
+
+    // Missing `workspace.qe` -> Ok(None).
+    assert!(store.read_workspace().expect("missing workspace is ok").is_none());
+
+    // Write valid `sync.qe` and put a directory at `workspace.qe` to force `IsADirectory`.
+    store.write_sync_state(b"{\"device\":7}").unwrap();
+    std::fs::create_dir(dir.join("workspace.qe")).unwrap();
+
+    assert!(
+        store.read_workspace().is_err(),
+        "non-NotFound I/O error on workspace.qe must return Err"
+    );
+    assert!(
+        crate::model::load_workspace_and_state(&store).is_err(),
+        "load_workspace_and_state must propagate read_workspace I/O error"
+    );
+    assert!(
+        store.read_sync_state().is_some(),
+        "sync.qe must NOT be wiped when workspace.qe fails with a filesystem I/O error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies `stored_doc_status` distinguishes missing notes, non-empty notes, cleared notes
+/// (empty text with non-empty Loro history), and corrupt/unreadable notes (never discarded).
+#[hegel::test(test_cases = 20)]
+fn hegel_stored_doc_status_distinguishes_cleared_nonempty_missing_and_corrupt(tc: TestCase) {
+    let text = tc.draw(
+        gs::text()
+            .alphabet("abcdef012345 \n🦀")
+            .min_size(1)
+            .max_size(40),
+    );
+    let garbage: Vec<u8> = tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(64));
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-doc-status-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x44; 32]).unwrap();
+
+    // 1. Missing note -> empty, no history.
+    assert_eq!(crate::model::stored_doc_status(&store, 1), (true, false));
+
+    // 2. Non-empty note -> not empty, has history.
+    let doc = LoroDoc::new();
+    doc.get_text("text").insert(0, &text).unwrap();
+    doc.commit();
+    store
+        .write_doc(2, &doc.export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    assert_eq!(crate::model::stored_doc_status(&store, 2), (false, true));
+
+    // 3. Previously written, then cleared note -> empty text, STILL has history!
+    let len = doc.get_text("text").len_unicode();
+    doc.get_text("text").delete(0, len).unwrap();
+    doc.commit();
+    assert!(doc.get_text("text").is_empty());
+    assert!(!doc.oplog_vv().is_empty());
+    store
+        .write_doc(3, &doc.export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::model::stored_doc_status(&store, 3),
+        (true, true),
+        "cleared note on disk must be recognized as empty while retaining history"
+    );
+
+    // 4. Corrupt sealed file on disk -> treated as (false, true) so never discarded.
+    std::fs::write(dir.join("docs").join("4.qe"), &garbage).unwrap();
+    assert_eq!(crate::model::stored_doc_status(&store, 4), (false, true));
+
+    // 5. Validly sealed but corrupt Loro payload -> also treated as (false, true).
+    store.write_doc(5, b"not-valid-loro-bytes").unwrap();
+    assert_eq!(crate::model::stored_doc_status(&store, 5), (false, true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

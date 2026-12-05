@@ -456,7 +456,7 @@ impl PendingDelete {
         match self {
             Self::CoveredLog { device, seq, epoch } => {
                 head_exists
-                    && (*epoch == 0 || head.epoch == 0 || head.epoch == *epoch)
+                    && (head.epoch == 0 || head.epoch == *epoch)
                     && head
                         .snapshot
                         .as_ref()
@@ -535,6 +535,16 @@ impl Worker {
 
     fn has_synced_state(&self) -> bool {
         self.epoch != 0 || self.uploaded != 0 || !self.seen.is_empty()
+    }
+
+    /// True if `head` belongs to a different bucket epoch than the one we synced with.
+    /// `head.epoch` is only assigned when creating a fresh `head` in an empty bucket,
+    /// so transitioning from a synced legacy `epoch == 0` bucket to a non-zero `head.epoch`
+    /// proves the bucket was wiped and recreated.
+    fn epoch_changed(&self, head: &Head) -> bool {
+        head.epoch != 0
+            && ((self.epoch != 0 && head.epoch != self.epoch)
+                || (self.epoch == 0 && self.has_synced_state()))
     }
 
     fn rolled_back_against(&self, head: &Head) -> bool {
@@ -762,7 +772,7 @@ impl Worker {
         for _ in 0..16 {
             let (mut head, etag) = self.head()?;
             let wiped = (etag.is_none() && self.has_synced_state())
-                || (self.epoch != 0 && head.epoch != 0 && head.epoch != self.epoch)
+                || self.epoch_changed(&head)
                 || self.rolled_back_against(&head);
             if wiped {
                 // Never publish a pre-wipe incremental delta into a wiped bucket; drop
@@ -833,8 +843,9 @@ impl Worker {
     fn snapshot(&mut self, batch: Vec<u8>, covers: Seen, covers_epoch: u64) -> Result<()> {
         for _ in 0..16 {
             let (mut head, etag) = self.refresh_head()?;
-            let wrong_epoch = (covers_epoch != 0 && head.epoch != 0 && covers_epoch != head.epoch)
-                || (self.epoch != 0 && head.epoch != 0 && self.epoch != head.epoch);
+            let wrong_epoch =
+                (covers_epoch != 0 && head.epoch != 0 && covers_epoch != head.epoch)
+                    || self.epoch_changed(&head);
             let rolled_back = self.rolled_back_against(&head)
                 || covers
                     .iter()
@@ -990,7 +1001,7 @@ impl Worker {
             // rollback either via a changed `epoch` (even when sequence numbers caught up to
             // pre-wipe values) or via any device's sequence (peer or own) moving backwards,
             // and clear ALL cursors when detected.
-            let epoch_changed = self.epoch != 0 && head.epoch != 0 && head.epoch != self.epoch;
+            let epoch_changed = self.epoch_changed(&head);
             let rolled_back = self.rolled_back_against(&head);
             let wiped = epoch_changed || rolled_back;
             if wiped {

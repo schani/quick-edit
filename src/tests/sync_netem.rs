@@ -2087,7 +2087,7 @@ impl PersistentDevice {
         }
         let store = crate::store::Store::open_for_test(self.dir.clone(), TEST_KEY).unwrap();
         let state = store.load_state().unwrap();
-        let (mut workspace, mut ws_state, rebuilt) = match store.read_workspace() {
+        let (mut workspace, mut ws_state, rebuilt) = match store.read_workspace().unwrap() {
             Some(bytes) => {
                 let ws = Workspace::load(Some(&bytes)).unwrap();
                 let st = ws.project(state);
@@ -7215,4 +7215,140 @@ fn hegel_netem_retried_delete_after_wipe_never_deletes_post_wipe_logs(tc: TestCa
         assert!(dev1.note_text(2).contains("-post-0"));
     }
 }
+
+/// Regression test for legacy `epoch == 0` -> modern non-zero `head.epoch` bucket wipes:
+/// If Device 1 previously synced with a legacy `epoch == 0` bucket as a read-only peer
+/// (`uploaded == 0`, `seen = {2: k}`, `epoch == 0`) and the bucket is then wiped and recreated
+/// by Device 2 with a non-zero `head.epoch` and the EXACT SAME sequence count `log/2/1..=k`
+/// (so sequence-based `rolled_back_against` does not fire), Device 1 MUST still detect the
+/// wipe across poll, upload, and snapshot: never deleting post-wipe logs, never publishing a
+/// pre-wipe delta or pre-wipe snapshot, and converging to the post-wipe notes.
+#[hegel::test(test_cases = 18)]
+fn hegel_netem_legacy_epoch0_wiped_to_nonzero_epoch_detected_across_poll_upload_and_snapshot(
+    tc: TestCase,
+) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(2)); // 0=poll, 1=upload, 2=snapshot
+    let batch_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let pre_text = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(16));
+    let post_text = tc.draw(gs::text().alphabet("uvwxyz").min_size(1).max_size(16));
+    let local_text = tc.draw(gs::text().alphabet("012345").min_size(1).max_size(16));
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Seed a legacy `epoch == 0` bucket with `batch_count` logs from Device 2.
+    let mut pre_logs = BTreeMap::new();
+    for k in 1..=(batch_count as u64) {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(200 + k).unwrap();
+        doc.get_text("text")
+            .insert(0, &format!("{pre_text}-{k}"))
+            .unwrap();
+        doc.commit();
+        let batch = Batch(vec![(DocKey::Note(1), doc.export(ExportMode::Snapshot).unwrap())]);
+        let key = log_key(2, k);
+        bucket.put_raw(
+            format!("{TEST_PREFIX}{key}"),
+            seal_with(&cipher, &batch.encode(), key.as_bytes()).unwrap(),
+        );
+        pre_logs.insert(2, k);
+    }
+    let pre_head = Head {
+        epoch: 0,
+        logs: pre_logs,
+        snapshot: None,
+    };
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &serde_json::to_vec(&pre_head).unwrap(), b"head").unwrap(),
+    );
+
+    // Device 1 joins as a read-only peer (`uploaded == 0`, `epoch == 0`, `seen = {2: batch_count}`).
+    let mut dev1 = Device::new(1, &bucket, seed ^ 0xA111, 50);
+    assert_eq!(dev1.step(), Status::Reached);
+    assert_eq!(dev1.epoch, 0);
+    assert_eq!(dev1.uploaded, 0);
+    assert_eq!(dev1.seen.get(&2).copied(), Some(batch_count as u64));
+    assert!(dev1.note_text(1).contains(&pre_text));
+
+    // Externally wipe the entire legacy bucket!
+    for key in bucket.objects().into_keys().collect::<Vec<_>>() {
+        bucket.remove_raw(&key);
+    }
+
+    // Modern Device 2 initializes a fresh non-zero-epoch bucket with the EXACT SAME number
+    // of logs (`log/2/1..=batch_count`), writing fresh post-wipe content on note 2.
+    let mut dev2 = Device::new(2, &bucket, seed ^ 0xB222, 50);
+    for i in 0..batch_count {
+        {
+            let doc = dev2.notes.get(&2).unwrap();
+            let pos = doc.get_text("text").len_unicode();
+            doc.get_text("text")
+                .insert(pos, &format!("{post_text}-{i}"))
+                .unwrap();
+            doc.commit();
+        }
+        dev2.enqueue_upload(DocKey::Note(2));
+        assert_eq!(dev2.step(), Status::Reached);
+    }
+    assert_ne!(dev2.epoch, 0, "fresh bucket must have non-zero epoch");
+    let post_epoch = dev2.epoch;
+    let post_log1 = format!("{TEST_PREFIX}{}", log_key(2, 1));
+    assert!(bucket.objects().contains_key(&post_log1));
+
+    // Now exercise the chosen path on Device 1 before it knows about the wipe!
+    let prev_gen = dev1.generation;
+    match mode {
+        0 => {
+            // Poll only: must detect wipe, bump generation, and fetch post-wipe note 2.
+            assert_eq!(dev1.step(), Status::Reached);
+        }
+        1 => {
+            // Local edit + incremental upload before poll: must drop pre-wipe delta,
+            // detect wipe on poll, and re-upload cleanly.
+            {
+                let doc = dev1.notes.get(&3).unwrap();
+                doc.get_text("text").insert(0, &local_text).unwrap();
+                doc.commit();
+            }
+            dev1.enqueue_upload(DocKey::Note(3));
+            assert_eq!(dev1.step(), Status::Reached);
+        }
+        _ => {
+            // Pre-wipe snapshot covering `{2: batch_count}` at `epoch == 0`: must refuse to
+            // commit pre-wipe snapshot into `post_epoch` and MUST NOT delete post-wipe `log/2/1`!
+            dev1.enqueue_snapshot();
+            assert_eq!(dev1.step(), Status::Reached);
+            assert!(
+                bucket.objects().contains_key(&post_log1),
+                "pre-wipe legacy epoch 0 snapshot must NEVER delete post-wipe log/2/1!"
+            );
+        }
+    }
+
+    assert!(
+        dev1.generation > prev_gen,
+        "Device 1 must detect legacy epoch 0 -> non-zero epoch wipe (mode={mode})"
+    );
+    assert_eq!(dev1.epoch, post_epoch);
+    assert_eq!(
+        dev1.note_text(2),
+        dev2.note_text(2),
+        "Device 1 must fetch post-wipe note 2 even when sequence numbers match (mode={mode})"
+    );
+
+    // Finish bidirectional convergence.
+    for _ in 0..4 {
+        assert_eq!(dev1.step(), Status::Reached);
+        assert_eq!(dev2.step(), Status::Reached);
+    }
+    assert_eq!(dev1.note_text(1), dev2.note_text(1));
+    assert_eq!(dev1.note_text(2), dev2.note_text(2));
+    assert_eq!(dev1.note_text(3), dev2.note_text(3));
+    if mode == 1 {
+        assert_eq!(dev2.note_text(3), local_text);
+    }
+}
+
 

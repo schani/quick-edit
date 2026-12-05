@@ -188,16 +188,22 @@ impl Store {
         })
     }
 
-    /// The saved workspace; `None` if there is none or it's unreadable.
-    pub fn read_workspace(&self) -> Option<Vec<u8>> {
+    /// The saved workspace; `Ok(None)` if it doesn't exist or was corrupt and set aside.
+    /// Non-`NotFound` filesystem errors are returned so transient I/O errors don't trigger a rebuild.
+    pub fn read_workspace(&self) -> Result<Option<Vec<u8>>> {
         let path = self.workspace_path();
-        let sealed = fs::read(&path).ok()?;
-        self.open_sealed(&sealed, b"workspace")
+        let sealed = match fs::read(&path) {
+            Ok(sealed) => sealed,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(self
+            .open_sealed(&sealed, b"workspace")
             .inspect_err(|err| {
                 log::error!("unreadable workspace file: {err:#}");
                 set_aside(&path);
             })
-            .ok()
+            .ok())
     }
 
     /// Moves `workspace.qe` aside after it decrypted cleanly but failed to parse.

@@ -421,7 +421,7 @@ impl Global for Model {}
 
 pub(crate) fn load_workspace_and_state(store: &Store) -> Result<(Workspace, State, bool)> {
     let state = store.load_state()?;
-    let workspace = store.read_workspace().and_then(|bytes| {
+    let workspace = store.read_workspace()?.and_then(|bytes| {
         Workspace::load(Some(&bytes))
             .inspect_err(|err| {
                 log::error!("unreadable workspace: {err:#}");
@@ -894,16 +894,15 @@ impl Model {
 
     fn archive_doc(&mut self, tab_id: TabId, cx: &mut App) {
         self.fresh_tabs.remove(&tab_id);
-        let (text, has_history) = match self.docs.remove(&tab_id) {
+        let (is_empty, has_history) = match self.docs.remove(&tab_id) {
             Some(doc) => doc.update(cx, |doc, cx| {
                 doc.save(cx);
-                (doc.text(cx), doc.has_history())
+                match doc.text(cx) {
+                    Some(text) => (text.is_empty(), doc.has_history()),
+                    None => stored_doc_status(&self.store, tab_id),
+                }
             }),
-            None => (None, !self.store.doc_is_empty(tab_id)),
-        };
-        let is_empty = match &text {
-            Some(text) => text.is_empty(),
-            None => self.store.doc_is_empty(tab_id),
+            None => stored_doc_status(&self.store, tab_id),
         };
         if is_empty {
             if has_history {
@@ -939,15 +938,17 @@ impl Model {
             .map(|&id| match self.docs.get(&id) {
                 Some(doc) => {
                     let doc = doc.read(cx);
-                    (
-                        id,
-                        doc.text(cx).is_some_and(|t| t.is_empty()),
-                        doc.has_history(),
-                    )
+                    match doc.text(cx) {
+                        Some(text) => (id, text.is_empty(), doc.has_history()),
+                        None => {
+                            let (empty, history) = stored_doc_status(&self.store, id);
+                            (id, empty, history)
+                        }
+                    }
                 }
                 None => {
-                    let empty = self.store.doc_is_empty(id);
-                    (id, empty, !empty)
+                    let (empty, history) = stored_doc_status(&self.store, id);
+                    (id, empty, history)
                 }
             })
             .collect();
@@ -971,6 +972,24 @@ impl Model {
         self.menus_changed(cx);
         self.save_state_now(cx);
     }
+}
+
+/// Inspects a stored note on disk, returning `(is_empty, has_history)`.
+/// Unreadable or corrupt files are treated as `(false, true)` so they are never discarded.
+pub(crate) fn stored_doc_status(store: &Store, id: TabId) -> (bool, bool) {
+    let bytes = match store.read_doc(id) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return (true, false),
+        Err(_) => return (false, true),
+    };
+    let doc = LoroDoc::new();
+    if doc.import(&bytes).is_err() {
+        return (false, true);
+    }
+    (
+        doc.get_text(TEXT).is_empty(),
+        !doc.oplog_vv().is_empty(),
+    )
 }
 
 /// Notes used to be stored as plain text.
