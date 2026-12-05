@@ -85,6 +85,21 @@ pub enum ServerFault {
         method: Option<&'static str>,
         key_prefix: String,
     },
+    /// Serve a matching `GET`/`PUT` 200 response with explicit raw `ETag` header lines
+    /// (allowing wildcard `*`, interior `\t`, conflicting duplicates, or identical duplicates).
+    RawEtags {
+        method: Option<&'static str>,
+        key_prefix: String,
+        etags: Vec<String>,
+    },
+    /// Return an HTTP 3xx redirect (e.g. 301/302/303/307/308) with `Location` instead of
+    /// executing the request, simulating a captive portal or misconfigured S3 endpoint.
+    Redirect {
+        method: Option<&'static str>,
+        key_prefix: String,
+        status: u16,
+        location: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +136,7 @@ pub struct S3Bucket {
     state: Arc<Mutex<BucketState>>,
     requests: Arc<AtomicU64>,
     not_modified: Arc<AtomicU64>,
+    portal_hits: Arc<AtomicU64>,
     addr: SocketAddr,
     _shutdown: Arc<ShutdownGuard>,
 }
@@ -141,11 +157,13 @@ impl S3Bucket {
         let state = Arc::new(Mutex::new(BucketState::default()));
         let requests = Arc::new(AtomicU64::new(0));
         let not_modified = Arc::new(AtomicU64::new(0));
+        let portal_hits = Arc::new(AtomicU64::new(0));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let state_bg = state.clone();
         let reqs_bg = requests.clone();
         let nm_bg = not_modified.clone();
+        let portal_bg = portal_hits.clone();
         let addr = runtime().block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -166,8 +184,9 @@ impl S3Bucket {
                             let state = state_bg.clone();
                             let reqs = reqs_bg.clone();
                             let nm = nm_bg.clone();
+                            let portal = portal_bg.clone();
                             tokio::spawn(async move {
-                                let _ = handle_s3_conn(stream, state, reqs, nm).await;
+                                let _ = handle_s3_conn(stream, state, reqs, nm, portal).await;
                             });
                         }
                     }
@@ -180,6 +199,7 @@ impl S3Bucket {
             state,
             requests,
             not_modified,
+            portal_hits,
             addr,
             _shutdown: Arc::new(ShutdownGuard { tx: shutdown_tx }),
         }
@@ -187,6 +207,10 @@ impl S3Bucket {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn portal_hits(&self) -> u64 {
+        self.portal_hits.load(Ordering::Relaxed)
     }
 
     pub fn inject_fault(&self, fault: ServerFault) {
@@ -407,6 +431,7 @@ async fn handle_s3_conn(
     state: Arc<Mutex<BucketState>>,
     requests: Arc<AtomicU64>,
     not_modified: Arc<AtomicU64>,
+    portal_hits: Arc<AtomicU64>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
@@ -456,6 +481,10 @@ async fn handle_s3_conn(
 
     // Strip query string and leading `/<bucket>/` to get the object key.
     let path = target.split('?').next().unwrap_or(target);
+    if path == "/portal" {
+        portal_hits.fetch_add(1, Ordering::Relaxed);
+        return write_response(&mut stream, 200, Some("\"portal\""), b"<html>login</html>").await;
+    }
     let trimmed = path.trim_start_matches('/');
     let key = match trimmed.split_once('/') {
         Some((_bucket, key)) => percent_decode(key),
@@ -478,6 +507,16 @@ async fn handle_s3_conn(
             | ServerFault::EmptyEtag {
                 method: m,
                 key_prefix,
+            }
+            | ServerFault::RawEtags {
+                method: m,
+                key_prefix,
+                ..
+            }
+            | ServerFault::Redirect {
+                method: m,
+                key_prefix,
+                ..
             } => m.is_none_or(|expected| expected == method) && key.starts_with(key_prefix),
             ServerFault::DropAfterCommit { key_prefix }
             | ServerFault::BeforePut { key_prefix, .. } => {
@@ -494,6 +533,12 @@ async fn handle_s3_conn(
 
     if let Some(ServerFault::HttpStatus { status, .. }) = fault {
         return write_response(&mut stream, status, None, &[]).await;
+    }
+    if let Some(ServerFault::Redirect {
+        status, location, ..
+    }) = fault
+    {
+        return write_redirect(&mut stream, status, &location).await;
     }
     if let Some(ServerFault::Truncate404Body { .. }) = fault {
         let full = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -527,7 +572,9 @@ async fn handle_s3_conn(
             match obj {
                 None => write_response(&mut stream, 404, None, &[]).await,
                 Some(mut obj) => {
-                    if if_none_match.as_deref() == Some(obj.etag.as_str()) {
+                    if if_none_match.as_deref() == Some("*")
+                        || if_none_match.as_deref() == Some(obj.etag.as_str())
+                    {
                         not_modified.fetch_add(1, Ordering::Relaxed);
                         return write_response(&mut stream, 304, Some(&obj.etag), &[]).await;
                     }
@@ -554,6 +601,9 @@ async fn handle_s3_conn(
                         Some(ServerFault::EmptyEtag { .. }) => {
                             write_response(&mut stream, 200, Some("   "), &obj.body).await
                         }
+                        Some(ServerFault::RawEtags { etags, .. }) => {
+                            write_response_raw_etags(&mut stream, 200, &etags, &obj.body).await
+                        }
                         _ => write_response(&mut stream, 200, Some(&obj.etag), &obj.body).await,
                     }
                 }
@@ -568,6 +618,7 @@ async fn handle_s3_conn(
                 } else if let Some(expected) = &if_match {
                     match existing_etag.as_deref() {
                         None => Some(guard.if_match_missing_status),
+                        Some(_) if expected == "*" => None,
                         Some(cur) if cur != expected.as_str() => Some(412),
                         Some(_) => None,
                     }
@@ -598,12 +649,15 @@ async fn handle_s3_conn(
                         let _ = stream.set_reset_linger();
                         return Ok(());
                     }
-                    let resp_etag = if matches!(fault, Some(ServerFault::EmptyEtag { .. })) {
-                        "   "
-                    } else {
-                        etag.as_str()
-                    };
-                    write_response(&mut stream, status, Some(resp_etag), &[]).await
+                    match fault {
+                        Some(ServerFault::EmptyEtag { .. }) => {
+                            write_response(&mut stream, status, Some("   "), &[]).await
+                        }
+                        Some(ServerFault::RawEtags { etags, .. }) => {
+                            write_response_raw_etags(&mut stream, status, &etags, &[]).await
+                        }
+                        _ => write_response(&mut stream, status, Some(etag.as_str()), &[]).await,
+                    }
                 }
             }
         }
@@ -613,6 +667,48 @@ async fn handle_s3_conn(
         }
         _ => write_response(&mut stream, 405, None, &[]).await,
     }
+}
+
+async fn write_redirect(stream: &mut TcpStream, status: u16, location: &str) -> io::Result<()> {
+    let reason = match status {
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        _ => "Redirect",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn write_response_raw_etags(
+    stream: &mut TcpStream,
+    status: u16,
+    etags: &[String],
+    body: &[u8],
+) -> io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        _ => "Error",
+    };
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+    for etag in etags {
+        head.push_str(&format!("ETag: {etag}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    stream.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
 }
 
 async fn write_response(

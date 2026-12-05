@@ -1142,6 +1142,7 @@ impl Remote {
             cipher: XChaCha20Poly1305::new(&code.key()?.into()),
             agent: ureq::Agent::config_builder()
                 .http_status_as_error(false)
+                .max_redirects(0)
                 .timeout_global(Some(timeout))
                 .build()
                 .into(),
@@ -1293,14 +1294,19 @@ fn transient(err: &anyhow::Error) -> bool {
 }
 
 fn etag<B>(response: &ureq::http::Response<B>) -> Result<String> {
-    let value = response
-        .headers()
-        .get("etag")
+    let mut values = response.headers().get_all("etag").iter();
+    let first = values
+        .next()
         .ok_or_else(|| anyhow!("no ETag"))?
         .to_str()?
         .trim();
-    if value.is_empty() {
-        bail!("empty ETag");
+    if first.is_empty() || first == "*" || first.chars().any(char::is_control) {
+        bail!("invalid ETag");
     }
-    Ok(value.to_string())
+    for other in values {
+        if other.to_str()?.trim() != first {
+            bail!("conflicting ETags");
+        }
+    }
+    Ok(first.to_string())
 }

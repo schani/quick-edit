@@ -7702,3 +7702,255 @@ fn hegel_netem_fresh_device_orphan_log_cleaned_when_peer_wins_empty_bucket_epoch
     assert_eq!(dev_a.note_text(2), text_b);
 }
 
+/// Regression test: `Remote` must NEVER follow HTTP 301/302/303/307/308 redirects (e.g. a
+/// captive portal or misconfigured S3 endpoint redirecting to a `200 OK` + `ETag` page).
+/// Following a 301/302/303 converts `PUT`/`DELETE` into `GET`, falsely reporting upload/head/
+/// delete success while losing data, and 307/308 leaks presigned SigV4 URLs and payloads.
+#[hegel::test(test_cases = 16)]
+fn hegel_netem_http_redirects_never_followed_or_treated_as_success(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let status = tc.draw(gs::sampled_from(vec![301u16, 302, 303, 307, 308]));
+    let absolute_location = tc.draw(gs::booleans());
+    let text_a = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0x3021, 1);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0x3022, 50);
+
+    let location = if absolute_location {
+        format!("http://{}/portal", bucket.addr())
+    } else {
+        "/portal".to_string()
+    };
+    let expected_http = format!("HTTP {status}");
+
+    // 1. Redirect on `PUT log/...`: must fail with `HTTP <status>`, never hit `/portal`,
+    //    and never falsely advance `uploaded` or emit `Event::Uploaded`.
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    bucket.inject_fault(ServerFault::Redirect {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}log/"),
+        status,
+        location: location.clone(),
+    });
+    match dev_a.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains(&expected_http),
+            "expected {expected_http} on redirected PUT log; got {msg}"
+        ),
+        other => panic!("redirected PUT log must fail; got {other:?}"),
+    }
+    assert_eq!(bucket.portal_hits(), 0, "redirect must never be followed");
+    assert_eq!(dev_a.uploaded, 0);
+    assert!(!bucket.objects().contains_key(&format!("{TEST_PREFIX}head")));
+
+    // 2. Redirect on `PUT head`: must fail, never hit `/portal`, and never advance `uploaded`.
+    bucket.inject_fault(ServerFault::Redirect {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        status,
+        location: location.clone(),
+    });
+    match dev_a.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains(&expected_http),
+            "expected {expected_http} on redirected PUT head; got {msg}"
+        ),
+        other => panic!("redirected PUT head must fail; got {other:?}"),
+    }
+    assert_eq!(bucket.portal_hits(), 0, "redirect must never be followed");
+    assert_eq!(dev_a.uploaded, 0);
+    assert!(!bucket.objects().contains_key(&format!("{TEST_PREFIX}head")));
+
+    // Clear: Device A now commits batch 1 (and requests snapshot because snapshot_after == 1).
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.uploaded, 1);
+
+    // 3. Redirect on `GET head` for Device B: must fail cleanly without hitting `/portal`.
+    bucket.inject_fault(ServerFault::Redirect {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        status,
+        location: location.clone(),
+    });
+    match dev_b.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains(&expected_http),
+            "expected {expected_http} on redirected GET head; got {msg}"
+        ),
+        other => panic!("redirected GET head must fail; got {other:?}"),
+    }
+    assert_eq!(bucket.portal_hits(), 0, "redirect must never be followed");
+    assert!(dev_b.seen.is_empty());
+
+    // 4. Redirect on `PUT snap/` and `DELETE log/`: neither may follow `/portal`, and the
+    //    redirected `DELETE` must keep the covered log queued until the redirect clears.
+    bucket.inject_fault(ServerFault::Redirect {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+        status,
+        location: location.clone(),
+    });
+    match dev_a.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains(&expected_http),
+            "expected {expected_http} on redirected PUT snap; got {msg}"
+        ),
+        other => panic!("redirected PUT snap must fail; got {other:?}"),
+    }
+    assert_eq!(bucket.portal_hits(), 0, "redirect must never be followed");
+
+    let covered_log = format!("{TEST_PREFIX}{}", log_key(1, 1));
+    bucket.inject_fault(ServerFault::Redirect {
+        method: Some("DELETE"),
+        key_prefix: covered_log.clone(),
+        status,
+        location,
+    });
+    match dev_a.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains(&expected_http),
+            "expected {expected_http} on redirected DELETE; got {msg}"
+        ),
+        other => panic!("redirected DELETE must fail; got {other:?}"),
+    }
+    assert_eq!(bucket.portal_hits(), 0, "redirect must never be followed");
+    assert!(
+        bucket.objects().contains_key(&covered_log),
+        "redirected DELETE must not have removed the log object"
+    );
+
+    // Next step retries the queued delete and completes compaction cleanly.
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert!(
+        !bucket.objects().contains_key(&covered_log),
+        "covered log must be deleted once redirect clears"
+    );
+
+    // 5. Device B catches up from snapshot and bidirectional sync converges.
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_a);
+
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.note_text(2), text_b);
+    assert_eq!(bucket.portal_hits(), 0);
+}
+
+/// Regression test: invalid `ETag` headers — wildcard `*` (which turns future `If-None-Match`
+/// into permanent 304 blindness and `If-Match` into broken CAS), interior `\t` control chars,
+/// whitespace-only values, and conflicting duplicate `ETag` headers — must all be rejected
+/// cleanly without corrupting cached `head` state.
+#[hegel::test(test_cases = 16)]
+fn hegel_netem_invalid_etags_rejected_without_breaking_cas_or_polling(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+    let text_a1 = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(12));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(12));
+    let text_a2 = tc.draw(gs::text().alphabet("mnopqr").min_size(1).max_size(12));
+
+    let bad_etags: Vec<String> = match kind {
+        0 => vec!["*".into()],
+        1 => vec!["\"v1\tv2\"".into()],
+        2 => vec!["   ".into()],
+        _ => vec!["\"v1\"".into(), "\"v2\"".into()],
+    };
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xE701, 50);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0xE702, 50);
+
+    // 1. Bad ETag on `PUT head` for Device A must fail cleanly (and drop cached head).
+    dev_a.notes[&1].get_text("text").insert(0, &text_a1).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    bucket.inject_fault(ServerFault::RawEtags {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        etags: bad_etags.clone(),
+    });
+    let status = dev_a.step();
+    assert!(
+        matches!(status, Status::Failed(_)),
+        "invalid ETag {bad_etags:?} on PUT head must fail; got {status:?}"
+    );
+    assert_eq!(dev_a.step(), Status::Reached);
+
+    // 2. Bad ETag on `GET head` for Device B must fail cleanly and NOT cache `*` or bad ETag.
+    bucket.inject_fault(ServerFault::RawEtags {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        etags: bad_etags.clone(),
+    });
+    let status = dev_b.step();
+    assert!(
+        matches!(status, Status::Failed(_)),
+        "invalid ETag {bad_etags:?} on GET head must fail; got {status:?}"
+    );
+    assert!(dev_b.seen.is_empty());
+
+    // 3. Device B recovers cleanly (not stuck in `If-None-Match: *` -> 304!) and receives A1.
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_a1);
+
+    // 4. Subsequent concurrent edits from both devices converge with intact CAS.
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+
+    dev_a.notes[&3].get_text("text").insert(0, &text_a2).unwrap();
+    dev_a.notes[&3].commit();
+    dev_a.enqueue_upload(DocKey::Note(3));
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_b.step(), Status::Reached);
+
+    assert_eq!(dev_a.note_text(1), text_a1);
+    assert_eq!(dev_b.note_text(1), text_a1);
+    assert_eq!(dev_a.note_text(2), text_b);
+    assert_eq!(dev_b.note_text(2), text_b);
+    assert_eq!(dev_a.note_text(3), text_a2);
+    assert_eq!(dev_b.note_text(3), text_a2);
+}
+
+/// Verifies that identical duplicate `ETag` headers (e.g. from a proxy repeating the same
+/// header) are tolerated cleanly while still converging across devices.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_duplicate_identical_etag_header_tolerated_and_converges(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xD001, 50);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0xD002, 50);
+
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev_a.step(), Status::Reached);
+
+    let real_etag = bucket.objects()[&format!("{TEST_PREFIX}head")].etag.clone();
+    bucket.inject_fault(ServerFault::RawEtags {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        etags: vec![real_etag.clone(), format!(" {real_etag} ")],
+    });
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_a);
+
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.note_text(2), text_b);
+}
+
+

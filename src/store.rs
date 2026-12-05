@@ -115,6 +115,24 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
+    pub fn open_locked_for_test(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(root.join("docs"))?;
+        fs::create_dir_all(root.join("archive"))?;
+        let cipher = OnceLock::new();
+        let _ = cipher.set(Err("keychain locked".into()));
+        Ok(Self {
+            root,
+            keychain_suffix: String::new(),
+            state_writes: Arc::default(),
+            doc_moves: Arc::default(),
+            key: Arc::new(KeyCell {
+                fetch: Mutex::new(None),
+                cipher,
+            }),
+        })
+    }
+
     fn cipher(&self) -> Result<&XChaCha20Poly1305> {
         self.key
             .cipher
@@ -195,6 +213,7 @@ impl Store {
     /// The saved workspace; `Ok(None)` if it doesn't exist or was corrupt and set aside.
     /// Non-`NotFound` filesystem errors are returned so transient I/O errors don't trigger a rebuild.
     pub fn read_workspace(&self) -> Result<Option<Vec<u8>>> {
+        self.unlock()?;
         let path = self.workspace_path();
         let sealed = match fs::read(&path) {
             Ok(sealed) => sealed,

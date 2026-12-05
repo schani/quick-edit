@@ -3800,3 +3800,195 @@ fn store_read_doc_survives_concurrent_archive_and_unarchive() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression test: `Store::read_workspace` must fail with `Err` when the encryption key is
+/// unavailable rather than treating the keychain failure as a corrupt file and moving an
+/// intact `workspace.qe` aside to `workspace.unreadable-*`.
+#[test]
+fn store_read_workspace_with_unavailable_key_preserves_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-locked-workspace-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let key = [0x42; 32];
+    let store = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+
+    let mut state = State {
+        windows: vec![WindowState {
+            id: 10,
+            tabs: vec![
+                TabState {
+                    id: 101,
+                    title: "Alpha".into(),
+                    ..Default::default()
+                },
+                TabState {
+                    id: 102,
+                    title: "Beta".into(),
+                    ..Default::default()
+                },
+            ],
+            active_tab: 101,
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        }],
+        ..State::default()
+    };
+    state.normalize();
+    let mut ws = Workspace::load(None).unwrap();
+    ws.update(&state).unwrap();
+    store
+        .save_state(&serde_json::to_vec(&state).unwrap(), &ws.snapshot().unwrap())
+        .unwrap();
+
+    // Open with an unavailable encryption key: both `read_workspace` and
+    // `load_workspace_and_state` must fail without touching `workspace.qe`.
+    let locked = crate::store::Store::open_locked_for_test(dir.clone()).unwrap();
+    assert!(
+        locked.read_workspace().is_err(),
+        "read_workspace must propagate unavailable key error"
+    );
+    assert!(
+        crate::model::load_workspace_and_state(&locked).is_err(),
+        "load_workspace_and_state must propagate unavailable key error"
+    );
+    assert!(
+        dir.join("workspace.qe").is_file(),
+        "workspace.qe must not be moved aside when the key is unavailable"
+    );
+    let unreadable: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("unreadable"))
+        .collect();
+    assert!(
+        unreadable.is_empty(),
+        "no workspace.unreadable-* backup may be created on key error; found {unreadable:?}"
+    );
+
+    // Reopening with the real key loads the intact workspace cleanly with `rebuilt == false`.
+    let unlocked = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+    let (_ws, loaded, rebuilt) = crate::model::load_workspace_and_state(&unlocked).unwrap();
+    assert!(!rebuilt, "intact workspace must not be rebuilt");
+    assert_eq!(loaded.windows.len(), 1);
+    assert_eq!(
+        loaded.windows[0]
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![101, 102]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Property test: `byte_edits` produced from concurrent multi-byte UTF-8 Loro text diffs,
+/// when coalesced contiguously (as `language::Buffer::edit` does) and applied to a real
+/// `text::Buffer`, must always produce the exact `LoroText` string without falling back.
+#[hegel::test(test_cases = 60)]
+fn hegel_byte_edits_and_coalescing_match_loro_diff_on_concurrent_utf8(tc: TestCase) {
+    use loro::ContainerTrait as _;
+
+    let alphabet = "abcéü🚀\n ";
+    let base_text = tc.draw(gs::text().alphabet(alphabet).min_size(0).max_size(24));
+    let local_ops = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+    let remote_ops = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+
+    let doc_local = LoroDoc::new();
+    doc_local.set_peer_id(1).unwrap();
+    if !base_text.is_empty() {
+        doc_local.get_text("text").insert(0, &base_text).unwrap();
+        doc_local.commit();
+    }
+    let snapshot = doc_local.export(ExportMode::Snapshot).unwrap();
+
+    let doc_remote = LoroDoc::new();
+    doc_remote.set_peer_id(2).unwrap();
+    doc_remote.import(&snapshot).unwrap();
+
+    let apply_random_text_ops = |doc: &LoroDoc, count: usize| {
+        let text = doc.get_text("text");
+        for _ in 0..count {
+            let cur = text.to_string();
+            let char_len = cur.chars().count();
+            let do_delete = char_len > 0 && tc.draw(gs::booleans());
+            if do_delete {
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(char_len - 1));
+                let del = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(1)
+                        .max_value((char_len - pos).min(6)),
+                );
+                let byte_start = cur.char_indices().nth(pos).map_or(cur.len(), |(i, _)| i);
+                let byte_end = cur
+                    .char_indices()
+                    .nth(pos + del)
+                    .map_or(cur.len(), |(i, _)| i);
+                text.delete_utf8(byte_start, byte_end - byte_start).unwrap();
+            } else {
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(char_len));
+                let ins = tc.draw(gs::text().alphabet(alphabet).min_size(1).max_size(6));
+                let byte_pos = cur.char_indices().nth(pos).map_or(cur.len(), |(i, _)| i);
+                text.insert_utf8(byte_pos, &ins).unwrap();
+            }
+            doc.commit();
+        }
+    };
+
+    apply_random_text_ops(&doc_local, local_ops);
+    apply_random_text_ops(&doc_remote, remote_ops);
+
+    let old = doc_local.get_text("text").to_string();
+    let mut buffer = text::Buffer::new(
+        text::ReplicaId::LOCAL,
+        text::BufferId::new(1).unwrap(),
+        old.as_str(),
+    );
+
+    let before = doc_local.state_frontiers();
+    let remote_update = doc_remote.export(ExportMode::Snapshot).unwrap();
+    doc_local.import(&remote_update).unwrap();
+
+    let text_id = doc_local.get_text("text").id();
+    let diff = doc_local
+        .diff(&before, &doc_local.state_frontiers())
+        .unwrap();
+    let raw_edits: Vec<(std::ops::Range<usize>, String)> = diff
+        .iter()
+        .filter(|(id, _)| **id == text_id)
+        .flat_map(|(_, d)| match d {
+            loro::event::Diff::Text(deltas) => crate::model::byte_edits(&old, deltas),
+            _ => Vec::new(),
+        })
+        .collect();
+
+    // Coalesce contiguous edits exactly as `language::Buffer::edit` does before `text::Buffer::edit`.
+    let mut coalesced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (range, new_text) in raw_edits {
+        if range.is_empty() && new_text.is_empty() {
+            continue;
+        }
+        if let Some((prev_range, prev_text)) = coalesced.last_mut()
+            && prev_range.end >= range.start
+        {
+            prev_range.end = prev_range.end.max(range.end);
+            prev_text.push_str(&new_text);
+        } else {
+            coalesced.push((range, new_text));
+        }
+    }
+
+    if !coalesced.is_empty() {
+        buffer.edit(coalesced);
+    }
+
+    assert_eq!(
+        buffer.text(),
+        doc_local.get_text("text").to_string(),
+        "byte_edits + coalescing must match LoroText exactly after concurrent UTF-8 merges"
+    );
+}
+
+
