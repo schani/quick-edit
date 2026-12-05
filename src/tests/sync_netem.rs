@@ -1830,7 +1830,6 @@ impl PersistentDevice {
                         self.note_received(DocKey::Note(id), &range);
                     }
                     if !ws_updates.is_empty() {
-                        self.workspace.update(&self.ws_state).unwrap();
                         let range = self.workspace.import(&ws_updates).unwrap();
                         self.note_received(DocKey::Workspace, &range);
                         let local = std::mem::take(&mut self.ws_state);
@@ -1844,7 +1843,9 @@ impl PersistentDevice {
                                 self.store.unarchive_doc(t.id).unwrap();
                             }
                         }
-                        self.save_workspace();
+                        let state_bytes = serde_json::to_vec(&self.ws_state).unwrap();
+                        let ws_bytes = self.workspace.snapshot().unwrap();
+                        self.store.save_state(&state_bytes, &ws_bytes).unwrap();
                     }
                     self.seen = seen;
                     self.save_sync_state();
@@ -1890,7 +1891,8 @@ impl PersistentDevice {
     /// - 0: clean restart from disk
     /// - 1: roll `sync.qe` back by 1 step (crash before `sync.qe` flush)
     /// - 2: corrupt `sync.qe` (forces fresh `device_id` rejoin from existing bucket + disk!)
-    fn crash_and_restart(&mut self, mode: u8, next_device_id: &mut u64) {
+    /// - 3: corrupt `workspace.qe` (forces `Workspace` rebuild from `state.qe` with fresh PeerID!)
+    fn crash_and_restart(&mut self, mode: u8, next_device_id: &mut u64) -> Option<Vec<u8>> {
         match mode {
             1 => {
                 if let Some(prev) = &self.prev_sync_state {
@@ -1899,6 +1901,9 @@ impl PersistentDevice {
             }
             2 => {
                 let _ = std::fs::write(self.dir.join("sync.qe"), b"corrupt-sync-state");
+            }
+            3 => {
+                let _ = std::fs::write(self.dir.join("workspace.qe"), b"corrupt-workspace");
             }
             _ => {}
         }
@@ -1912,11 +1917,17 @@ impl PersistentDevice {
             }
             None => (Workspace::load(None).unwrap(), state, true),
         };
-        workspace.doc().set_peer_id(self.id * 1000).unwrap();
         ws_state.normalize();
-        if rebuilt {
+        let rebuilt_upd = if rebuilt {
+            *next_device_id += 1;
+            workspace.doc().set_peer_id(*next_device_id * 1000).unwrap();
             workspace.update(&ws_state).unwrap();
-        }
+            store.delete_sync_state();
+            Some(workspace.doc().export(ExportMode::all_updates()).unwrap())
+        } else {
+            workspace.doc().set_peer_id(self.id * 1000).unwrap();
+            None
+        };
         let (device_id, seen, uploaded, known) = match store
             .read_sync_state()
             .and_then(|b| serde_json::from_slice::<PersistedSync>(&b).ok())
@@ -1963,6 +1974,7 @@ impl PersistentDevice {
         for key in keys {
             self.enqueue_upload(key);
         }
+        rebuilt_upd
     }
 }
 
@@ -1977,6 +1989,7 @@ struct CrashNetemCluster {
     devices: Vec<PersistentDevice>,
     oracle_notes: BTreeMap<u64, LoroDoc>,
     oracle_workspace: Workspace,
+    ws_file_destroyed: bool,
     next_id: u64,
     next_device_id: u64,
 }
@@ -2034,6 +2047,8 @@ impl CrashNetemCluster {
                 dev.ws_state = dev.workspace.project(State::default());
                 dev.ws_state.normalize();
                 dev.save_workspace();
+                // Mirror `Model::start_sync`: enqueue initial workspace so the bucket holds it.
+                dev.enqueue_upload(DocKey::Workspace);
                 dev
             })
             .collect();
@@ -2046,6 +2061,7 @@ impl CrashNetemCluster {
             devices,
             oracle_notes,
             oracle_workspace: seed_ws,
+            ws_file_destroyed: false,
             next_id: 100,
             next_device_id: 10,
         }
@@ -2065,17 +2081,19 @@ impl CrashNetemCluster {
                 }
             }
             if all_done {
-                let oracle_ws = canonical_ws(&self.oracle_workspace.project(State::default()));
                 let notes_ok = NOTE_IDS.iter().all(|id| {
                     let expected = self.oracle_notes[id].get_text("text").to_string();
                     self.devices
                         .iter()
                         .all(|d| d.loro_doc(DocKey::Note(*id)).get_text("text").to_string() == expected)
                 });
+                let ws0 = canonical_ws(&self.devices[0].ws_state);
                 let ws_ok = self
                     .devices
                     .iter()
-                    .all(|d| canonical_ws(&d.ws_state) == oracle_ws);
+                    .all(|d| canonical_ws(&d.ws_state) == ws0)
+                    && (self.ws_file_destroyed
+                        || ws0 == canonical_ws(&self.oracle_workspace.project(State::default())));
                 if notes_ok && ws_ok {
                     break;
                 }
@@ -2088,11 +2106,41 @@ impl CrashNetemCluster {
                 assert_eq!(actual, expected, "crash/restart divergence on note {id}, device {}", d.id);
             }
         }
-        let oracle_ws = canonical_ws(&self.oracle_workspace.project(State::default()));
+        let expected_ws = if self.ws_file_destroyed {
+            canonical_ws(&self.devices[0].ws_state)
+        } else {
+            canonical_ws(&self.oracle_workspace.project(State::default()))
+        };
         for d in &self.devices {
+            let mut seen_w = BTreeSet::new();
+            let mut seen_t = BTreeSet::new();
+            for w in &d.ws_state.windows {
+                assert!(
+                    seen_w.insert(w.id),
+                    "duplicate window {} on device {}",
+                    w.id,
+                    d.id
+                );
+                for t in &w.tabs {
+                    assert!(
+                        seen_t.insert(t.id),
+                        "duplicate live tab {} on device {}",
+                        t.id,
+                        d.id
+                    );
+                }
+            }
+            for a in &d.ws_state.archived {
+                assert!(
+                    !seen_t.contains(&a.id),
+                    "tab {} is both live and archived on device {}",
+                    a.id,
+                    d.id
+                );
+            }
             assert_eq!(
                 canonical_ws(&d.ws_state),
-                oracle_ws,
+                expected_ws,
                 "crash/restart divergence on workspace, device {}",
                 d.id
             );
@@ -2120,8 +2168,8 @@ impl CrashNetemCluster {
 }
 
 /// Full Hegel + `tokio-netem` state machine combining encrypted on-disk `Store`,
-/// crash/restart (with stale `sync.qe`), extreme 3-byte TCP fragmentation, wire corruption,
-/// and `DropAfterCommit` across `head`, `log/`, and `snap/`.
+/// crash/restart (with stale `sync.qe` or corrupted `workspace.qe`), extreme 3-byte TCP
+/// fragmentation, wire corruption, and `DropAfterCommit` across `head`, `log/`, and `snap/`.
 #[hegel::test(test_cases = 20)]
 fn hegel_netem_crash_restart_and_extreme_fragmentation_state_machine(tc: TestCase) {
     let seed = tc.draw(gs::integers::<u64>());
@@ -2249,10 +2297,14 @@ fn hegel_netem_crash_restart_and_extreme_fragmentation_state_machine(tc: TestCas
         fn crash_and_restart(&mut self, tc: TestCase) {
             let mut c = self.0.lock().unwrap();
             let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(c.devices.len() - 1));
-            let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+            let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
             let mut next_dev = c.next_device_id;
-            c.devices[di].crash_and_restart(mode, &mut next_dev);
+            let rebuilt_upd = c.devices[di].crash_and_restart(mode, &mut next_dev);
             c.next_device_id = next_dev;
+            if let Some(upd) = rebuilt_upd {
+                c.ws_file_destroyed = true;
+                c.oracle_workspace.import(&[upd]).unwrap();
+            }
         }
 
         #[rule(weight = 3)]
@@ -2843,5 +2895,137 @@ fn hegel_netem_wrong_key_rejected_cleanly(tc: TestCase) {
     assert_eq!(dev2.note_text(1), text_a);
     assert_eq!(dev2.note_text(2), text_b);
 }
+
+/// Stresses multi-kilobyte Unicode/Markdown notes and 30–100+ KB compacted snapshots
+/// across 3 devices over `tokio-netem` with TCP slicing, latency, mid-stream connection
+/// resets, wire corruption, `DropAfterCommit`, and HTTP `429`/`503` faults.
+#[hegel::test(test_cases = 8)]
+fn hegel_netem_large_multi_chunk_notes_and_snapshots(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bucket = S3Bucket::start();
+    let mut devices = vec![
+        Device::new(1, &bucket, seed.wrapping_add(1), 3),
+        Device::new(2, &bucket, seed.wrapping_add(2), 3),
+        Device::new(3, &bucket, seed.wrapping_add(3), 3),
+    ];
+    let oracle_notes: BTreeMap<u64, LoroDoc> =
+        NOTE_IDS.into_iter().map(|id| (id, LoroDoc::new())).collect();
+
+    // Generate large multi-paragraph Markdown + Unicode chunks (several KB per edit)
+    // so both individual `log/` objects and compacted `snap/` bundles span many TCP segments.
+    let rounds = tc.draw(gs::integers::<usize>().min_value(8).max_value(14));
+    for round in 0..rounds {
+        let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+        let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(2))];
+        let line = tc.draw(
+            gs::text()
+                .alphabet("QuickEdit Markdown #*` 0123456789日本語🚀✨\n")
+                .min_size(16)
+                .max_size(48),
+        );
+        let repeat = tc.draw(gs::integers::<usize>().min_value(90).max_value(180));
+        let mut big_chunk = String::with_capacity(line.len() * repeat + 32);
+        big_chunk.push_str(&format!("\n## Section {round}-{di}\n"));
+        for _ in 0..repeat {
+            big_chunk.push_str(&line);
+        }
+
+        {
+            let doc = devices[di].notes.get(&note_id).unwrap();
+            let text = doc.get_text("text");
+            let len = text.to_string().chars().count();
+            let pos = if len == 0 {
+                0
+            } else {
+                tc.draw(gs::integers::<usize>().min_value(0).max_value(len))
+            };
+            text.insert(pos, &big_chunk).unwrap();
+            doc.commit();
+            let upd = doc.export(ExportMode::all_updates()).unwrap();
+            oracle_notes.get(&note_id).unwrap().import(&upd).unwrap();
+            devices[di].enqueue_upload(DocKey::Note(note_id));
+        }
+
+        // Apply harsh `tokio-netem` impairments and S3 faults while large transfers are in flight.
+        let link = &devices[di].link;
+        link.slice_bytes.set(if tc.draw(gs::booleans()) { 128 } else { 512 });
+        link.delay.set(Duration::from_millis(tc.draw(gs::integers::<u64>().min_value(0).max_value(2))));
+        let _ = link.terminate_prob.set(if tc.draw(gs::booleans()) { 0.12 } else { 0.0 });
+        let _ = link.corrupt_prob.set(if tc.draw(gs::booleans()) { 0.05 } else { 0.0 });
+
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) {
+            0 => bucket.inject_fault(ServerFault::DropAfterCommit {
+                key_prefix: format!("{TEST_PREFIX}head"),
+            }),
+            1 => bucket.inject_fault(ServerFault::DropAfterCommit {
+                key_prefix: format!("{TEST_PREFIX}snap/"),
+            }),
+            2 => bucket.inject_fault(ServerFault::HttpStatus {
+                method: None,
+                key_prefix: TEST_PREFIX.into(),
+                status: 429,
+            }),
+            3 => bucket.inject_fault(ServerFault::HttpStatus {
+                method: None,
+                key_prefix: TEST_PREFIX.into(),
+                status: 503,
+            }),
+            _ => {}
+        }
+
+        for d in &mut devices {
+            let _ = d.step();
+        }
+    }
+
+    // Heal all links and drive all 3 devices to full convergence and compaction cleanup.
+    bucket.clear_faults();
+    for d in &devices {
+        d.link.heal();
+    }
+    for _ in 0..80 {
+        let mut idle = true;
+        for d in &mut devices {
+            let st = d.step();
+            if st != Status::Reached || d.worker.pending_len() > 0 {
+                idle = false;
+            }
+        }
+        let notes_ok = NOTE_IDS.iter().all(|id| {
+            let exp = oracle_notes[id].get_text("text").to_string();
+            devices.iter().all(|d| d.note_text(*id) == exp)
+        });
+        if idle && notes_ok {
+            break;
+        }
+    }
+
+    let mut total_bytes = 0usize;
+    for id in NOTE_IDS {
+        let exp = oracle_notes[&id].get_text("text").to_string();
+        total_bytes += exp.len();
+        for d in &devices {
+            assert_eq!(
+                d.note_text(id),
+                exp,
+                "large note {id} diverged on device {}",
+                d.id
+            );
+        }
+    }
+    assert!(
+        total_bytes >= 10_000,
+        "expected multi-KB total note payload, got only {total_bytes} bytes"
+    );
+
+    // Verify all bucket objects remain encrypted, decryptable, and leak-free.
+    let expected_keys = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_keys: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_keys, expected_keys,
+        "leaked objects remain after large multi-chunk sync & compaction"
+    );
+}
+
 
 

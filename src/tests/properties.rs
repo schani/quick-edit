@@ -1454,10 +1454,13 @@ fn store_aad_isolation_and_corrupt_file_recovery(tc: TestCase) {
     std::fs::write(dir.join("sync.qe"), &garbage).unwrap();
     assert!(store.read_sync_state().is_none());
 
-    // 4. Legacy plain-text migration via `convert_docs` + `note_from_text` is lossless & idempotent.
+    // 4. Legacy plain-text migration via `convert_docs` + `note_from_text` is lossless & idempotent,
+    //    even if an unrelated corrupt `.qe` file is sitting in `docs/`.
     let mig_id = id2 + 100;
+    let corrupt_id = id2 + 101;
     store.write_doc(mig_id, plain_text.as_bytes()).unwrap();
     let _ = std::fs::remove_file(dir.join("docs").join(format!("{id1}.qe")));
+    std::fs::write(dir.join("docs").join(format!("{corrupt_id}.qe")), b"corrupt-note").unwrap();
     store.convert_docs(note_from_text).unwrap();
     let migrated = store.read_doc(mig_id).unwrap().unwrap();
     let doc = LoroDoc::new();
@@ -1468,9 +1471,179 @@ fn store_aad_isolation_and_corrupt_file_recovery(tc: TestCase) {
     let doc2 = LoroDoc::new();
     doc2.import(&store.read_doc(mig_id).unwrap().unwrap()).unwrap();
     assert_eq!(doc2.get_text("text").to_string(), plain_text);
+    let _ = std::fs::remove_file(dir.join("docs").join(format!("{corrupt_id}.qe")));
+
+    // 5. If both `docs/{id}.qe` and `archive/{id}.qe` somehow exist simultaneously,
+    //    `doc_ids()` must not return duplicate IDs and `unarchive_doc()` must clean up the stale archive copy.
+    let dup_id = id2 + 200;
+    store.write_doc(dup_id, b"live-version").unwrap();
+    let live_sealed = std::fs::read(dir.join("docs").join(format!("{dup_id}.qe"))).unwrap();
+    std::fs::write(dir.join("archive").join(format!("{dup_id}.qe")), &live_sealed).unwrap();
+    let ids = store.doc_ids().unwrap();
+    assert_eq!(
+        ids.iter().filter(|&&id| id == dup_id).count(),
+        1,
+        "doc_ids() must deduplicate IDs present in both docs/ and archive/"
+    );
+    store.unarchive_doc(dup_id).unwrap();
+    assert!(
+        !dir.join("archive").join(format!("{dup_id}.qe")).exists(),
+        "unarchive_doc must remove stale archive copy when live doc already exists"
+    );
+    assert_eq!(store.read_doc(dup_id).unwrap().as_deref(), Some(b"live-version".as_slice()));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// If one device's `workspace.qe` is corrupted/lost and rebuilt from `state.qe` (creating
+/// brand-new Loro `TreeID`s for existing window & tab IDs) while another device still holds
+/// the original `Workspace` (and makes concurrent edits), merging must NOT create duplicate
+/// windows, duplicate tabs, or undeletable ghost `TreeID`s.
+#[hegel::test(test_cases = 25)]
+fn workspace_rebuild_corruption_deduplicates_and_converges(tc: TestCase) {
+    let initial = State {
+        windows: vec![
+            WindowState {
+                id: 10,
+                tabs: vec![
+                    TabState { id: 101, ..Default::default() },
+                    TabState { id: 102, ..Default::default() },
+                ],
+                active_tab: 101,
+                open: true,
+                bounds: None,
+                last_activated: 1,
+            },
+            WindowState {
+                id: 20,
+                tabs: vec![TabState { id: 201, ..Default::default() }],
+                active_tab: 201,
+                open: true,
+                bounds: None,
+                last_activated: 2,
+            },
+        ],
+        archived: vec![ArchivedTab {
+            id: 301,
+            archived_at: 500,
+        }],
+        ..Default::default()
+    };
+
+    // Device 1 & Device 2 start from the same initial workspace.
+    let mut ws1 = Workspace::load(None).unwrap();
+    ws1.doc().set_peer_id(1).unwrap();
+    ws1.update(&initial).unwrap();
+    let snap = ws1.snapshot().unwrap();
+
+    let mut ws2 = Workspace::load(Some(&snap)).unwrap();
+    ws2.doc().set_peer_id(2).unwrap();
+
+    let st1 = ws1.project(State::default());
+    let mut st2 = ws2.project(initial);
+
+    // Device 1 loses/corrupts `workspace.qe` and rebuilds it from `state.qe` (just like `Model::init`).
+    let mut ws1 = Workspace::load(None).unwrap();
+    ws1.doc().set_peer_id(1001).unwrap();
+    ws1.update(&st1).unwrap();
+
+    // Concurrently, Device 2 performs random workspace mutations on the original tree.
+    let op = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+    match op {
+        0 => {
+            // Add a new tab to window 10.
+            st2.windows[0].tabs.push(TabState {
+                id: 103,
+                ..Default::default()
+            });
+        }
+        1 => {
+            // Archive tab 102 from window 10.
+            let t = st2.windows[0].tabs.remove(1);
+            st2.archived.push(ArchivedTab {
+                id: t.id,
+                archived_at: 999,
+            });
+        }
+        2 => {
+            // Unarchive tab 301 into window 20.
+            let a = st2.archived.remove(0);
+            st2.windows[1].tabs.push(TabState {
+                id: a.id,
+                ..Default::default()
+            });
+        }
+        _ => {
+            // Move tab 102 from window 10 to window 20.
+            let t = st2.windows[0].tabs.remove(1);
+            st2.windows[1].tabs.push(t);
+        }
+    }
+    ws2.update(&st2).unwrap();
+
+    // Bidirectional merge (just like S3 sync).
+    let u1 = ws1.doc().export(ExportMode::all_updates()).unwrap();
+    let u2 = ws2.doc().export(ExportMode::all_updates()).unwrap();
+    ws1.import(&[u2]).unwrap();
+    ws2.import(&[u1]).unwrap();
+
+    let mut p1 = ws1.project(st1);
+    let p2 = ws2.project(st2);
+
+    // Neither device may have duplicate windows, duplicate tabs, or a tab both live & archived.
+    for (label, st) in [("dev1", &p1), ("dev2", &p2)] {
+        let mut seen_w = BTreeSet::new();
+        let mut seen_t = BTreeSet::new();
+        for w in &st.windows {
+            assert!(seen_w.insert(w.id), "{label}: duplicate window {}", w.id);
+            for t in &w.tabs {
+                assert!(seen_t.insert(t.id), "{label}: duplicate live tab {}", t.id);
+            }
+        }
+        let mut seen_a = BTreeSet::new();
+        for a in &st.archived {
+            assert!(seen_a.insert(a.id), "{label}: duplicate archived tab {}", a.id);
+            assert!(
+                !seen_t.contains(&a.id),
+                "{label}: tab {} is both live and archived",
+                a.id
+            );
+        }
+    }
+
+    let canon = |st: &State| {
+        let mut ws: Vec<(u64, Vec<u64>)> = st
+            .windows
+            .iter()
+            .map(|w| (w.id, w.tabs.iter().map(|t| t.id).collect()))
+            .collect();
+        ws.sort_by_key(|(id, _)| *id);
+        let mut ar: Vec<(u64, u64)> = st.archived.iter().map(|a| (a.id, a.archived_at)).collect();
+        ar.sort();
+        (ws, ar)
+    };
+    assert_eq!(canon(&p1), canon(&p2), "devices diverged after workspace.qe rebuild");
+
+    // Now Device 1 saves its projected state and deletes window 20 — NO duplicate ghost
+    // nodes may survive in the Loro tree!
+    p1.windows.retain(|w| w.id != 20);
+    ws1.update(&p1).unwrap();
+    let u1_clean = ws1.doc().export(ExportMode::all_updates()).unwrap();
+    ws2.import(&[u1_clean]).unwrap();
+
+    let final1 = ws1.project(p1);
+    let final2 = ws2.project(p2);
+    assert!(
+        !final1.windows.iter().any(|w| w.id == 20),
+        "window 20 ghost survived on dev1"
+    );
+    assert!(
+        !final2.windows.iter().any(|w| w.id == 20),
+        "window 20 ghost survived on dev2"
+    );
+    assert_eq!(canon(&final1), canon(&final2));
+}
+
 
 
 

@@ -391,8 +391,13 @@ impl Model {
     }
 
     fn apply_remote_workspace(&mut self, updates: &[Vec<u8>], cx: &mut App) -> Result<()> {
-        // Local changes go into the tree first so the merge keeps them.
-        self.workspace.update(&self.state)?;
+        // Flush pending local edits into the tree first so the merge keeps them; if there
+        // are none, keep the receive path a pure CRDT merge so arrival order cannot
+        // synthesize divergent local ops or echo-upload back to the bucket.
+        let had_local_edits = self.save_state_task.take().is_some();
+        if had_local_edits {
+            self.workspace.update(&self.state)?;
+        }
         let range = self.workspace.import(updates)?;
         self.note_received(DocKey::Workspace, &range);
         let local = std::mem::take(&mut self.state);
@@ -429,8 +434,15 @@ impl Model {
             }
         }
         self.structure_generation += 1;
-        self.menus_changed(cx);
-        self.save_state_now(cx);
+        self.menu_generation += 1;
+        if had_local_edits {
+            self.sync_changed(DocKey::Workspace, cx);
+        }
+        let state = serde_json::to_vec(&self.state)?;
+        let workspace = self.workspace.snapshot()?;
+        if let Err(err) = self.store.save_state(&state, &workspace) {
+            log::error!("saving state: {err:#}");
+        }
         Ok(())
     }
 

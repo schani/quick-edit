@@ -376,6 +376,9 @@ impl Model {
         state.normalize();
         if rebuilt {
             workspace.update(&state)?;
+            // A rebuilt Workspace has none of the bucket's prior Loro history; clear
+            // `sync.qe` so `start_sync` re-pulls remote workspace state and converges.
+            store.delete_sync_state();
         }
         cx.set_global(Model {
             store,

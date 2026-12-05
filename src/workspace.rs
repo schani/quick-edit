@@ -21,8 +21,8 @@ const TAB: &str = "tab";
 
 pub struct Workspace {
     doc: LoroDoc,
-    /// Live nodes by window or tab id.
-    nodes: HashMap<u64, TreeID>,
+    /// Canonical live node per `(is_window, id)`.
+    nodes: HashMap<(bool, u64), TreeID>,
 }
 
 impl Workspace {
@@ -42,11 +42,23 @@ impl Workspace {
 
     fn index(&mut self) {
         let tree = self.tree();
-        self.nodes = tree
-            .get_nodes(false)
-            .into_iter()
-            .filter_map(|node| Some((meta_i64(&tree, node.id, ID)? as u64, node.id)))
-            .collect();
+        self.nodes.clear();
+        for node in tree.get_nodes(false) {
+            let Some(id) = meta_i64(&tree, node.id, ID).map(|id| id as u64) else {
+                continue;
+            };
+            let is_window = meta_str(&tree, node.id, KIND).as_deref() == Some(WINDOW);
+            // Deterministic canonical choice across peers when duplicate TreeIDs exist
+            // for the same logical ID (e.g. after a `workspace.qe` corruption rebuild).
+            self.nodes
+                .entry((is_window, id))
+                .and_modify(|existing| {
+                    if (node.id.peer, node.id.counter) < (existing.peer, existing.counter) {
+                        *existing = node.id;
+                    }
+                })
+                .or_insert(node.id);
+        }
     }
 
     fn tree(&self) -> LoroTree {
@@ -83,32 +95,46 @@ impl Workspace {
             last_save_dir: local.last_save_dir,
             ..State::default()
         };
+        let mut window_indices: HashMap<u64, usize> = HashMap::new();
+        let mut seen_live_tabs: HashSet<TabId> = HashSet::new();
+        let mut archived: HashMap<TabId, u64> = HashMap::new();
+        let mut archived_order: Vec<TabId> = Vec::new();
         for root in tree.roots() {
             let Some(id) = meta_i64(&tree, root, ID).map(|id| id as u64) else {
                 continue;
             };
             if meta_str(&tree, root, KIND).as_deref() == Some(WINDOW) {
-                let tabs: Vec<TabState> = tree
+                let mut root_tabs: Vec<TabState> = tree
                     .children(root)
                     .unwrap_or_default()
                     .into_iter()
                     .filter_map(|node| meta_i64(&tree, node, ID))
-                    .map(|id| {
-                        let id = id as u64;
-                        tabs.remove(&id).unwrap_or(TabState {
-                            id,
+                    .map(|id| id as u64)
+                    .filter(|&tab_id| seen_live_tabs.insert(tab_id))
+                    .map(|tab_id| {
+                        tabs.remove(&tab_id).unwrap_or(TabState {
+                            id: tab_id,
                             ..TabState::default()
                         })
                     })
                     .collect();
-                if tabs.is_empty() {
+                if let Some(&idx) = window_indices.get(&id) {
+                    state.windows[idx].tabs.append(&mut root_tabs);
                     continue;
                 }
+                if root_tabs.is_empty() {
+                    continue;
+                }
+                let idx = state.windows.len();
+                window_indices.insert(id, idx);
                 state.windows.push(match windows.remove(&id) {
-                    Some(window) => WindowState { tabs, ..window },
+                    Some(window) => WindowState {
+                        tabs: root_tabs,
+                        ..window
+                    },
                     None => WindowState {
                         id,
-                        tabs,
+                        tabs: root_tabs,
                         active_tab: 0,
                         open: false,
                         bounds: None,
@@ -116,9 +142,21 @@ impl Workspace {
                     },
                 });
             } else {
+                let ts = meta_i64(&tree, root, ARCHIVED_AT).unwrap_or(0) as u64;
+                archived
+                    .entry(id)
+                    .and_modify(|existing| *existing = (*existing).max(ts))
+                    .or_insert_with(|| {
+                        archived_order.push(id);
+                        ts
+                    });
+            }
+        }
+        for id in archived_order {
+            if !seen_live_tabs.contains(&id) {
                 state.archived.push(ArchivedTab {
                     id,
-                    archived_at: meta_i64(&tree, root, ARCHIVED_AT).unwrap_or(0) as u64,
+                    archived_at: archived[&id],
                 });
             }
         }
@@ -128,40 +166,41 @@ impl Workspace {
     /// Brings the tree in line with `state`.
     pub fn update(&mut self, state: &State) -> Result<()> {
         let tree = self.tree();
-        let mut live = HashSet::new();
+        let mut kept: HashSet<TreeID> = HashSet::new();
         let mut windows = Vec::with_capacity(state.windows.len());
         for window in &state.windows {
-            live.insert(window.id);
             let parent = self.node(&tree, window.id, WINDOW, None)?;
+            kept.insert(parent);
             let mut wanted = Vec::with_capacity(window.tabs.len());
             for tab in &window.tabs {
-                live.insert(tab.id);
-                wanted.push(self.node(&tree, tab.id, TAB, Some(parent))?);
+                let node = self.node(&tree, tab.id, TAB, Some(parent))?;
+                kept.insert(node);
+                wanted.push(node);
             }
             windows.push((parent, wanted));
         }
         for tab in &state.archived {
-            live.insert(tab.id);
             let node = self.node(&tree, tab.id, TAB, None)?;
+            kept.insert(node);
             if meta_i64(&tree, node, ARCHIVED_AT) != Some(tab.archived_at as i64) {
                 tree.get_meta(node)?
                     .insert(ARCHIVED_AT, tab.archived_at as i64)?;
             }
         }
-        // Delete removed nodes before aligning child order so deleting/archiving a tab
-        // doesn't shift subsequent siblings and emit spurious `mov_to` ops.
-        // Tabs before windows, so no node is deleted along with its parent first.
-        let mut gone: Vec<(u64, TreeID)> = self
-            .nodes
-            .iter()
-            .filter(|(id, _)| !live.contains(id))
-            .map(|(&id, &node)| (id, node))
+        // Delete removed and non-canonical duplicate nodes before aligning child order so
+        // deleting/archiving a tab doesn't shift subsequent siblings and emit spurious
+        // `mov_to` ops. Tabs before windows, so no node is deleted with its parent first.
+        let mut gone: Vec<TreeID> = tree
+            .get_nodes(false)
+            .into_iter()
+            .map(|n| n.id)
+            .filter(|id| !kept.contains(id))
             .collect();
-        gone.sort_by_key(|&(_, node)| meta_str(&tree, node, KIND).as_deref() == Some(WINDOW));
-        for (id, node) in gone {
+        gone.sort_by_key(|&node| meta_str(&tree, node, KIND).as_deref() == Some(WINDOW));
+        for node in gone {
             tree.delete(node)?;
-            self.nodes.remove(&id);
         }
+        self.nodes.retain(|_, node| kept.contains(node));
         for (parent, wanted) in windows {
             if tree.children(parent).unwrap_or_default() != wanted {
                 for (index, &node) in wanted.iter().enumerate() {
@@ -184,7 +223,8 @@ impl Workspace {
         kind: &str,
         parent: Option<TreeID>,
     ) -> Result<TreeID> {
-        if let Some(&node) = self.nodes.get(&id) {
+        let key = (kind == WINDOW, id);
+        if let Some(&node) = self.nodes.get(&key) {
             if tree.parent(node) != Some(TreeParentId::from(parent)) {
                 tree.mov(node, parent)?;
             }
@@ -194,7 +234,7 @@ impl Workspace {
         let meta = tree.get_meta(node)?;
         meta.insert(KIND, kind)?;
         meta.insert(ID, id as i64)?;
-        self.nodes.insert(id, node);
+        self.nodes.insert(key, node);
         Ok(node)
     }
 }

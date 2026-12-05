@@ -238,9 +238,16 @@ impl Store {
         )
     }
 
-    /// Every stored document, live and archived.
+    /// Every stored document, live and archived (deduplicated if both exist).
     pub fn doc_ids(&self) -> Result<Vec<TabId>> {
-        Ok(self.doc_files()?.into_iter().map(|(id, _)| id).collect())
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        for (id, _) in self.doc_files()? {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     fn doc_files(&self) -> Result<Vec<(TabId, PathBuf)>> {
@@ -262,13 +269,22 @@ impl Store {
     }
 
     /// Rewrites every document, live and archived, through `convert`, which returns
-    /// `None` to leave one as it is.
+    /// `None` to leave one as it is. Unreadable individual files are logged and skipped
+    /// so a single corrupt note doesn't prevent startup.
     pub fn convert_docs(&self, convert: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>) -> Result<()> {
+        self.unlock()?;
         for (id, path) in self.doc_files()? {
             let aad = doc_aad(id);
-            let bytes = self.open_sealed(&fs::read(&path)?, &aad)?;
-            if let Some(bytes) = convert(&bytes).with_context(|| format!("document {id}"))? {
-                write_atomic(&path, &self.seal(&bytes, &aad)?)?;
+            let result = fs::read(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|sealed| self.open_sealed(&sealed, &aad))
+                .and_then(|bytes| convert(&bytes))
+                .and_then(|converted| match converted {
+                    Some(bytes) => write_atomic(&path, &self.seal(&bytes, &aad)?),
+                    None => Ok(()),
+                });
+            if let Err(err) = result {
+                log::error!("converting document {id}: {err:#}");
             }
         }
         Ok(())
@@ -284,6 +300,10 @@ impl Store {
 
     pub fn write_sync_state(&self, bytes: &[u8]) -> Result<()> {
         write_atomic(&self.sync_path(), &self.seal(bytes, b"sync")?)
+    }
+
+    pub fn delete_sync_state(&self) {
+        let _ = fs::remove_file(self.sync_path());
     }
 
     pub fn sync_code(&self) -> Result<Option<String>> {
@@ -305,8 +325,12 @@ impl Store {
     pub fn unarchive_doc(&self, id: TabId) -> Result<()> {
         let from = self.archive_path(id);
         let to = self.doc_path(id);
-        if from.exists() && !to.exists() {
-            fs::rename(&from, &to)?;
+        if from.exists() {
+            if to.exists() {
+                fs::remove_file(&from)?;
+            } else {
+                fs::rename(&from, &to)?;
+            }
         }
         Ok(())
     }
