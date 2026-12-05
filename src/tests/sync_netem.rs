@@ -6567,4 +6567,263 @@ fn hegel_netem_pending_causal_update_freezes_seen_and_blocks_compaction_until_re
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression test: a mid-stream network drop (TCP RST) while reading a `404` response body
+/// (on `GET head` or `PUT head If-Match`) MUST surface as transient `Status::Unreachable`,
+/// NEVER silently fall through as `Got::Missing` and trigger a false external bucket wipe!
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_truncated_404_body_is_transient_not_false_wipe(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let fault_on_put_head = tc.draw(gs::booleans());
+    let delay_ms = tc.draw(gs::integers::<u64>().min_value(0).max_value(5));
+    let slice_bytes = tc.draw(gs::integers::<usize>().min_value(0).max_value(64));
+    let text_a = tc.draw(
+        gs::text()
+            .alphabet("abc123 \n")
+            .min_size(1)
+            .max_size(32),
+    );
+    let text_b = tc.draw(
+        gs::text()
+            .alphabet("xyz789!🦀")
+            .min_size(1)
+            .max_size(32),
+    );
+    let text_a2 = tc.draw(
+        gs::text()
+            .alphabet("def456")
+            .min_size(1)
+            .max_size(24),
+    );
+
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed ^ 0x404a, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0x404b, 50);
+    if delay_ms > 0 {
+        a.link.delay.set(Duration::from_millis(delay_ms));
+    }
+    if slice_bytes > 0 {
+        a.link.slice_bytes.set(slice_bytes);
+    }
+
+    let append_note = |dev: &mut Device, note_id: u64, s: &str| {
+        let doc = dev.notes.get(&note_id).unwrap();
+        let len = doc.get_text("text").len_unicode();
+        doc.get_text("text").insert(len, s).unwrap();
+        doc.commit();
+        dev.enqueue_upload(DocKey::Note(note_id));
+    };
+
+    append_note(&mut a, 1, &text_a);
+    assert_eq!(a.step(), Status::Reached);
+    append_note(&mut b, 2, &text_b);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(a.step(), Status::Reached);
+
+    let saved_epoch = a.epoch;
+    let saved_seen = a.seen.clone();
+    let saved_uploaded = a.uploaded;
+    let saved_generation = a.generation;
+    assert_ne!(saved_epoch, 0);
+    assert_eq!(saved_uploaded, 1);
+
+    if fault_on_put_head {
+        append_note(&mut a, 1, &text_a2);
+        bucket.inject_fault(ServerFault::Truncate404Body {
+            method: Some("PUT"),
+            key_prefix: format!("{TEST_PREFIX}head"),
+        });
+    } else {
+        bucket.inject_fault(ServerFault::Truncate404Body {
+            method: Some("GET"),
+            key_prefix: format!("{TEST_PREFIX}head"),
+        });
+    }
+
+    assert_eq!(
+        a.step(),
+        Status::Unreachable,
+        "truncated 404 body must be treated as transient Unreachable, never Got::Missing or Failed"
+    );
+    assert_eq!(a.epoch, saved_epoch, "truncated 404 must not reset epoch");
+    assert_eq!(a.seen, saved_seen, "truncated 404 must not reset seen");
+    assert_eq!(
+        a.uploaded, saved_uploaded,
+        "truncated 404 must not reset uploaded"
+    );
+    assert_eq!(
+        a.generation, saved_generation,
+        "truncated 404 must not bump wipe generation"
+    );
+
+    // Next step succeeds cleanly with zero wipe/re-upload storm and exact convergence.
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(a.epoch, saved_epoch);
+    assert_eq!(a.generation, saved_generation);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), a.note_text(1));
+    assert_eq!(a.note_text(2), text_b);
+    if fault_on_put_head {
+        assert_eq!(a.uploaded, 2);
+        assert_eq!(b.note_text(1), format!("{text_a}{text_a2}"));
+    } else {
+        assert_eq!(a.uploaded, 1);
+    }
+}
+
+/// Regression test: on a legacy `epoch == 0` bucket, if `Worker::snapshot` hits a transient
+/// error on `replace_head` (without committing), and on the next retry hits a transient error
+/// re-PUTting the snapshot object before another peer supersedes it, `pending.attempted` must
+/// have been cleared so the final supersession cleanup deletes ONLY the orphaned snapshot
+/// object and does not issue redundant DELETEs for already-compacted logs `1..=old_covers`.
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_legacy_epoch0_snapshot_put_failure_clears_stale_attempted(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let old_covered = tc.draw(gs::integers::<u64>().min_value(3).max_value(8));
+    let text_a = tc.draw(
+        gs::text()
+            .alphabet("abc123")
+            .min_size(1)
+            .max_size(24),
+    );
+    let text_b = tc.draw(
+        gs::text()
+            .alphabet("xyz789")
+            .min_size(1)
+            .max_size(24),
+    );
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Seed a legacy `epoch == 0` bucket with snapshot `snap/s1` covering `{2: old_covered}`
+    // and one newer log `log/2/(old_covered + 1)` + `log/1/1`.
+    let doc1 = LoroDoc::new();
+    doc1.set_peer_id(101).unwrap();
+    doc1.get_text("text").insert(0, &text_a).unwrap();
+    doc1.commit();
+
+    let doc2 = LoroDoc::new();
+    doc2.set_peer_id(202).unwrap();
+    doc2.get_text("text").insert(0, &text_b).unwrap();
+    doc2.commit();
+
+    let s1_batch = Batch(vec![(DocKey::Note(2), doc2.export(ExportMode::Snapshot).unwrap())]);
+    bucket.put_raw(
+        format!("{TEST_PREFIX}snap/s1"),
+        seal_with(&cipher, &s1_batch.encode(), b"snap/s1").unwrap(),
+    );
+    let log1_key = log_key(1, 1);
+    let log1_batch = Batch(vec![(DocKey::Note(1), doc1.export(ExportMode::all_updates()).unwrap())]);
+    bucket.put_raw(
+        format!("{TEST_PREFIX}{log1_key}"),
+        seal_with(&cipher, &log1_batch.encode(), log1_key.as_bytes()).unwrap(),
+    );
+    let log2_key = log_key(2, old_covered + 1);
+    let log2_batch = Batch(vec![(DocKey::Note(2), doc2.export(ExportMode::all_updates()).unwrap())]);
+    bucket.put_raw(
+        format!("{TEST_PREFIX}{log2_key}"),
+        seal_with(&cipher, &log2_batch.encode(), log2_key.as_bytes()).unwrap(),
+    );
+
+    let head1 = Head {
+        epoch: 0,
+        logs: BTreeMap::from([(1, 1), (2, old_covered + 1)]),
+        snapshot: Some(crate::bucket::Snapshot {
+            key: "snap/s1".into(),
+            covers: BTreeMap::from([(2, old_covered)]),
+        }),
+    };
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &serde_json::to_vec(&head1).unwrap(), b"head").unwrap(),
+    );
+
+    let link = bucket.new_netem_link(seed ^ 0x5050);
+    let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+    let (tx, _rx) = mpsc::unbounded();
+    let mut worker = Worker::new_for_test(
+        &code,
+        1,
+        BTreeMap::from([(2, old_covered + 1)]),
+        0,
+        1,
+        tx,
+        1,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mut status = None;
+
+    let snap_batch = Batch(vec![
+        (DocKey::Note(1), doc1.export(ExportMode::Snapshot).unwrap()),
+        (DocKey::Note(2), doc2.export(ExportMode::Snapshot).unwrap()),
+    ]);
+    worker.push_command(Command::Snapshot {
+        batch: snap_batch.clone(),
+        covers: BTreeMap::from([(1, 1), (2, old_covered + 1)]),
+        epoch: 0,
+        generation: 0,
+    });
+
+    // Attempt 1: PUT snap/<rand> succeeds, then PUT head fails transiently WITHOUT committing.
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        status: 503,
+    });
+    assert_eq!(worker.step_once(&mut status), Status::Unreachable);
+
+    // Attempt 2: GET head sees `snap/s1` unchanged, then legacy re-PUT `snap/<rand>` fails with 503.
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+        status: 503,
+    });
+    assert_eq!(worker.step_once(&mut status), Status::Unreachable);
+
+    // Peer 2 now publishes a superseding snapshot `snap/s2` covering `{1: 1, 2: old_covered + 2}`
+    // and deletes `snap/s1` and the covered logs.
+    bucket.put_raw(
+        format!("{TEST_PREFIX}snap/s2"),
+        seal_with(&cipher, &snap_batch.encode(), b"snap/s2").unwrap(),
+    );
+    bucket.remove_raw(&format!("{TEST_PREFIX}snap/s1"));
+    bucket.remove_raw(&format!("{TEST_PREFIX}{log1_key}"));
+    bucket.remove_raw(&format!("{TEST_PREFIX}{log2_key}"));
+    let head2 = Head {
+        epoch: 0,
+        logs: BTreeMap::from([(1, 1), (2, old_covered + 2)]),
+        snapshot: Some(crate::bucket::Snapshot {
+            key: "snap/s2".into(),
+            covers: BTreeMap::from([(1, 1), (2, old_covered + 2)]),
+        }),
+    };
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &serde_json::to_vec(&head2).unwrap(), b"head").unwrap(),
+    );
+
+    // Attempt 3: worker sees `snap/s2` superseded its pending snapshot.
+    // Expected requests: GET head (refresh_head) + DELETE snap/<rand> + GET head (304 in poll)
+    // + GET snap/s2 (since seen[2] == old_covered + 1 < old_covered + 2) = 4 requests total!
+    // If stale `pending.attempted` remained true with `prev_replaced == None`, it would have
+    // issued an extra `1 + (old_covered + 1)` redundant DELETE requests for already-deleted logs!
+    let reqs_before = bucket.request_count();
+    assert_eq!(worker.step_once(&mut status), Status::Reached);
+    let reqs_used = bucket.request_count() - reqs_before;
+    assert!(
+        reqs_used <= 5,
+        "supersession after failed legacy PUT should NOT issue redundant log DELETEs (used {reqs_used} requests for old_covered={old_covered})"
+    );
+
+    // Bucket must contain ONLY `head` and `snap/s2` (worker deleted its orphaned `snap/<rand>`).
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual, expected,
+        "orphaned pending snapshot must be cleaned up with zero leftover objects"
+    );
+}
+
+
 

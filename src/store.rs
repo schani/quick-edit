@@ -276,6 +276,7 @@ impl Store {
                     .filter(|ext| *ext == "qe")
                     .and(path.file_stem())
                     .and_then(|stem| stem.to_str()?.parse::<TabId>().ok())
+                    .filter(|&id| id != 0)
                 {
                     files.push((id, path));
                 }

@@ -657,7 +657,7 @@ impl Model {
 
     pub fn window_activated(&mut self, window_id: WindowId, cx: &mut App) {
         self.set_sync_active(true);
-        self.state.activation_counter += 1;
+        self.state.activation_counter = self.state.activation_counter.saturating_add(1);
         let counter = self.state.activation_counter;
         if let Some(window) = self.state.window_mut(window_id) {
             window.last_activated = counter;

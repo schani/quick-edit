@@ -1253,22 +1253,11 @@ fn wrap_window_frame(
         return content.into_any_element();
     };
     let is_resizable = window.is_resizable();
-    let radius = |rounded| if rounded { CSD_ROUNDING } else { px(0.) };
-    let corner_radii = Corners {
-        top_left: radius(!tiling.top && !tiling.left),
-        top_right: radius(!tiling.top && !tiling.right),
-        bottom_left: radius(!tiling.bottom && !tiling.left),
-        bottom_right: radius(!tiling.bottom && !tiling.right),
-    };
-    let shadow_inset = if tiling.is_tiled() {
-        px(0.)
-    } else {
-        CSD_SHADOW
-    };
+    let (shadow_inset, corner_radii) = csd_frame_layout(tiling);
     window.set_client_inset(shadow_inset);
     window.set_client_corner_radii(corner_radii);
 
-    struct GlobalResizeEdge(ResizeEdge);
+    struct GlobalResizeEdge(Option<ResizeEdge>);
     impl gpui::Global for GlobalResizeEdge {}
 
     div()
@@ -1279,15 +1268,12 @@ fn wrap_window_frame(
         .rounded_tr(corner_radii.top_right)
         .rounded_bl(corner_radii.bottom_left)
         .rounded_br(corner_radii.bottom_right)
-        .when(!tiling.top, |d| d.pt(CSD_SHADOW))
-        .when(!tiling.bottom, |d| d.pb(CSD_SHADOW))
-        .when(!tiling.left, |d| d.pl(CSD_SHADOW))
-        .when(!tiling.right, |d| d.pr(CSD_SHADOW))
+        .p(shadow_inset)
         .when(is_resizable && !tiling.is_tiled(), |d| {
             d.on_mouse_move(move |event, window, cx| {
                 let size = window.window_bounds().get_bounds().size;
                 let new_edge = resize_edge(event.position, CSD_SHADOW, size, tiling);
-                if new_edge != cx.try_global::<GlobalResizeEdge>().map(|e| e.0) {
+                if new_edge != cx.try_global::<GlobalResizeEdge>().and_then(|e| e.0) {
                     window.refresh();
                 }
             })
@@ -1345,10 +1331,11 @@ fn wrap_window_frame(
                     move |_, hitbox, window, cx| {
                         let mouse = window.mouse_position();
                         let size = window.window_bounds().get_bounds().size;
-                        let Some(edge) = resize_edge(mouse, CSD_SHADOW, size, tiling) else {
+                        let edge = resize_edge(mouse, CSD_SHADOW, size, tiling);
+                        cx.set_global(GlobalResizeEdge(edge));
+                        let Some(edge) = edge else {
                             return;
                         };
-                        cx.set_global(GlobalResizeEdge(edge));
                         window.set_cursor_style(
                             match edge {
                                 ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
@@ -1371,6 +1358,22 @@ fn wrap_window_frame(
             )
         })
         .into_any_element()
+}
+
+pub(crate) fn csd_frame_layout(tiling: Tiling) -> (Pixels, Corners<Pixels>) {
+    let radius = |rounded| if rounded { CSD_ROUNDING } else { px(0.) };
+    let corner_radii = Corners {
+        top_left: radius(!tiling.top && !tiling.left),
+        top_right: radius(!tiling.top && !tiling.right),
+        bottom_left: radius(!tiling.bottom && !tiling.left),
+        bottom_right: radius(!tiling.bottom && !tiling.right),
+    };
+    let shadow_inset = if tiling.is_tiled() {
+        px(0.)
+    } else {
+        CSD_SHADOW
+    };
+    (shadow_inset, corner_radii)
 }
 
 pub(crate) fn resize_edge(

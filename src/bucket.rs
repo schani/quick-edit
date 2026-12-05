@@ -804,7 +804,10 @@ impl Worker {
                 return Ok(());
             }
             let pending = match &mut self.pending_snapshot {
-                Some(pending) => pending,
+                Some(pending) => {
+                    pending.attempted = false;
+                    pending
+                }
                 slot @ None => slot.insert(PendingSnapshot {
                     key: format!("snap/{:016x}", getrandom::u64()?),
                     uploaded_epoch: None,
@@ -1029,10 +1032,14 @@ impl Remote {
                 Ok(Got::Found(bytes, etag))
             }
             304 => Ok(Got::NotModified),
-            404 if is_no_such_bucket(&mut response) => {
-                Err(HttpStatus(404)).context(format!("bucket {} does not exist", self.bucket.name()))
+            404 => {
+                if is_no_such_bucket(&mut response)? {
+                    Err(HttpStatus(404))
+                        .context(format!("bucket {} does not exist", self.bucket.name()))
+                } else {
+                    Ok(Got::Missing)
+                }
             }
-            404 => Ok(Got::Missing),
             status => Err(HttpStatus(status)).context(format!("reading {key}")),
         }
     }
@@ -1059,11 +1066,17 @@ impl Remote {
             200 | 201 => Ok(Some(etag(&response)?)),
             412 => Ok(None),
             409 if !matches!(cond, Cond::None) => Ok(None),
-            404 if is_no_such_bucket(&mut response) => {
-                Err(HttpStatus(404)).context(format!("bucket {} does not exist", self.bucket.name()))
+            404 => {
+                if is_no_such_bucket(&mut response)? {
+                    Err(HttpStatus(404))
+                        .context(format!("bucket {} does not exist", self.bucket.name()))
+                } else if matches!(cond, Cond::IfMatch(_)) {
+                    // AWS S3 returns 404 NoSuchKey when PutObject with If-Match targets a missing key.
+                    Ok(None)
+                } else {
+                    Err(HttpStatus(404)).context(format!("writing {key}"))
+                }
             }
-            // AWS S3 returns 404 NoSuchKey when PutObject with If-Match targets a missing key.
-            404 if matches!(cond, Cond::IfMatch(_)) => Ok(None),
             status => Err(HttpStatus(status)).context(format!("writing {key}")),
         }
     }
@@ -1077,26 +1090,33 @@ impl Remote {
             .call()?;
         match response.status().as_u16() {
             200 | 204 => Ok(()),
-            404 if is_no_such_bucket(&mut response) => {
-                Err(HttpStatus(404)).context(format!("bucket {} does not exist", self.bucket.name()))
+            404 => {
+                if is_no_such_bucket(&mut response)? {
+                    Err(HttpStatus(404))
+                        .context(format!("bucket {} does not exist", self.bucket.name()))
+                } else {
+                    Ok(())
+                }
             }
-            404 => Ok(()),
             status => Err(HttpStatus(status)).context(format!("deleting {key}")),
         }
     }
 }
 
 /// Distinguishes S3 `404 NoSuchBucket` (missing/deleted bucket) from `404 NoSuchKey` (missing object).
-fn is_no_such_bucket(response: &mut ureq::http::Response<ureq::Body>) -> bool {
+/// Fails transiently if the response body is interrupted mid-stream so a network drop on 404
+/// cannot be misclassified as a confirmed `Got::Missing` bucket wipe.
+fn is_no_such_bucket(response: &mut ureq::http::Response<ureq::Body>) -> Result<bool> {
     use std::io::Read;
     let mut buf = Vec::new();
-    let _ = response
+    response
         .body_mut()
         .as_reader()
         .take(4096)
-        .read_to_end(&mut buf);
+        .read_to_end(&mut buf)
+        .map_err(|err| Transient(format!("reading 404 response: {err}")))?;
     const TAG: &[u8] = b"<Code>NoSuchBucket</Code>";
-    buf.windows(TAG.len()).any(|w| w == TAG)
+    Ok(buf.windows(TAG.len()).any(|w| w == TAG))
 }
 
 /// A status the bucket answered with that it shouldn't have.

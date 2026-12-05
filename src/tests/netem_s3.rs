@@ -61,6 +61,11 @@ pub enum ServerFault {
     DropAfterCommit { key_prefix: String },
     /// On a matching `GET` (200), send HTTP headers + part of the body, then reset the TCP socket.
     TruncateGetBody { key_prefix: String },
+    /// On any matching request, send a `404 Not Found` header + partial XML body, then reset the TCP socket.
+    Truncate404Body {
+        method: Option<&'static str>,
+        key_prefix: String,
+    },
     /// On a matching `GET` (200), flip a byte in the sealed ciphertext body before sending.
     CorruptGetBody { key_prefix: String },
     /// Before serving a matching `GET`, run a synchronous hook (e.g., simulating another
@@ -460,6 +465,10 @@ async fn handle_s3_conn(
                 method: m,
                 key_prefix,
                 ..
+            }
+            | ServerFault::Truncate404Body {
+                method: m,
+                key_prefix,
             } => m.is_none_or(|expected| expected == method) && key.starts_with(key_prefix),
             ServerFault::DropAfterCommit { key_prefix }
             | ServerFault::BeforePut { key_prefix, .. } => {
@@ -476,6 +485,20 @@ async fn handle_s3_conn(
 
     if let Some(ServerFault::HttpStatus { status, .. }) = fault {
         return write_response(&mut stream, status, None, &[]).await;
+    }
+    if let Some(ServerFault::Truncate404Body { .. }) = fault {
+        let full = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>";
+        let header = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            full.len()
+        );
+        let _ = stream.write_all(header.as_bytes()).await;
+        // Write only the XML preamble (before `<Code>NoSuchBucket</Code>`), then TCP RST.
+        let _ = stream.write_all(&full[..24]).await;
+        let _ = stream.flush().await;
+        let _ = stream.set_reset_linger();
+        return Ok(());
     }
     if let Some(ServerFault::BeforeGet { hook, .. } | ServerFault::BeforePut { hook, .. }) = &fault
     {

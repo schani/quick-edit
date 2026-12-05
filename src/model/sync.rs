@@ -151,7 +151,7 @@ impl Model {
             .store
             .read_sync_state()
             .and_then(|bytes| serde_json::from_slice::<SyncState>(&bytes).ok())
-            .filter(|state| state.bucket == bucket);
+            .filter(|state| state.bucket == bucket && state.device != 0);
         let state = saved.unwrap_or_else(|| SyncState {
             bucket,
             device: new_id(),
@@ -451,6 +451,7 @@ impl Model {
         for (key, bytes) in batches.into_iter().flat_map(|batch| batch.0) {
             match key {
                 DocKey::Workspace => workspace.push(bytes),
+                DocKey::Note(0) => log::warn!("sync: ignoring note with invalid id 0"),
                 DocKey::Note(id) => notes.entry(id).or_default().push(bytes),
             }
         }
@@ -549,7 +550,10 @@ impl Model {
         // synthesize divergent local ops or echo-upload back to the bucket.
         let had_local_edits = self.save_state_task.take().is_some();
         if had_local_edits {
-            self.workspace.update(&self.state)?;
+            if let Err(err) = self.workspace.update(&self.state) {
+                self.mark_dirty(cx);
+                return Err(err);
+            }
         }
         let prev_live: HashSet<u64> = self
             .state
@@ -558,7 +562,15 @@ impl Model {
             .flat_map(|w| w.tabs.iter().map(|t| t.id))
             .collect();
         let prev_archived: HashSet<u64> = self.state.archived.iter().map(|t| t.id).collect();
-        let (range, has_pending) = self.workspace.import(updates)?;
+        let (range, has_pending) = match self.workspace.import(updates) {
+            Ok(result) => result,
+            Err(err) => {
+                if had_local_edits {
+                    self.mark_dirty(cx);
+                }
+                return Err(err);
+            }
+        };
         self.note_received(DocKey::Workspace, &range);
         let local = std::mem::take(&mut self.state);
         self.state = self.workspace.project(local);
@@ -604,9 +616,7 @@ impl Model {
         }
         let state = serde_json::to_vec(&self.state)?;
         let workspace = self.workspace.snapshot()?;
-        if let Err(err) = self.store.save_state(&state, &workspace) {
-            log::error!("saving state: {err:#}");
-        }
+        self.store.save_state(&state, &workspace)?;
         Ok(has_pending)
     }
 

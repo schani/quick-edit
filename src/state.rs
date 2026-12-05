@@ -116,6 +116,8 @@ impl State {
                 }
             }
             if let Some(&idx) = seen_windows.get(&window.id) {
+                windows[idx].open |= window.open;
+                windows[idx].last_activated = windows[idx].last_activated.max(window.last_activated);
                 windows[idx].tabs.extend(unique_tabs);
                 continue;
             }
@@ -126,6 +128,7 @@ impl State {
         }
 
         for window in &mut windows {
+            self.activation_counter = self.activation_counter.max(window.last_activated);
             if window.bounds.is_some_and(|b| !b.is_valid()) {
                 window.bounds = None;
             }

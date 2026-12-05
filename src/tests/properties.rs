@@ -2723,3 +2723,157 @@ fn resize_edge_never_returns_tiled_side(tc: TestCase) {
     }
 }
 
+/// Property test: `State::normalize` always keeps `activation_counter >= max(window.last_activated)`
+/// and preserves `open` / max `last_activated` when merging duplicate window IDs (including
+/// near `u64::MAX`, where `saturating_add(1)` cannot panic).
+#[hegel::test(test_cases = 100)]
+fn state_normalize_enforces_activation_counter_and_merges_duplicate_windows(tc: TestCase) {
+    let initial_counter = tc.draw(gs::integers::<u64>().min_value(0).max_value(50));
+    let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+    let use_max_sentinel = tc.draw(gs::booleans());
+
+    let mut state = State {
+        activation_counter: initial_counter,
+        ..State::default()
+    };
+    let mut expected_open: std::collections::HashMap<u64, bool> = std::collections::HashMap::new();
+    let mut expected_last: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+
+    for i in 0..count {
+        // Intentionally draw from a small ID space (1..=3) to force duplicate window IDs.
+        let win_id = tc.draw(gs::integers::<u64>().min_value(1).max_value(3));
+        let open = tc.draw(gs::booleans());
+        let last_activated = if use_max_sentinel && i == 0 {
+            u64::MAX
+        } else {
+            tc.draw(gs::integers::<u64>().min_value(0).max_value(200))
+        };
+        *expected_open.entry(win_id).or_insert(false) |= open;
+        let entry = expected_last.entry(win_id).or_insert(0);
+        *entry = (*entry).max(last_activated);
+
+        state.windows.push(WindowState {
+            id: win_id,
+            tabs: vec![TabState {
+                id: 100 + i as u64,
+                ..TabState::default()
+            }],
+            active_tab: 100 + i as u64,
+            open,
+            bounds: None,
+            last_activated,
+        });
+    }
+
+    state.normalize();
+
+    assert_eq!(state.windows.len(), expected_open.len());
+    for win in &state.windows {
+        assert_eq!(
+            win.open, expected_open[&win.id],
+            "duplicate window merge must preserve open=true"
+        );
+        assert_eq!(
+            win.last_activated, expected_last[&win.id],
+            "duplicate window merge must preserve max(last_activated)"
+        );
+        assert!(
+            state.activation_counter >= win.last_activated,
+            "activation_counter ({}) must be >= window.last_activated ({})",
+            state.activation_counter,
+            win.last_activated
+        );
+    }
+    // `Model::window_activated` uses saturating_add(1), which must never panic or wrap.
+    let next = state.activation_counter.saturating_add(1);
+    assert!(next >= state.activation_counter);
+}
+
+/// Property test: `Store::doc_ids` and `Store::convert_docs` ignore stray invalid `0.qe`
+/// files in both `docs/` and `archive/` while still discovering and converting all valid IDs.
+#[hegel::test(test_cases = 30)]
+fn store_doc_ids_and_convert_docs_ignore_zero_id_files(tc: TestCase) {
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-zero-id-store-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let key = [0x42u8; 32];
+    let store = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+
+    let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    let mut expected_ids = BTreeSet::new();
+    for i in 1..=(count as u64) {
+        let archived = tc.draw(gs::booleans());
+        let text = tc.draw(gs::text().alphabet("abc123\n").min_size(1).max_size(32));
+        store.write_doc(i, text.as_bytes()).unwrap();
+        if archived {
+            store.archive_doc(i).unwrap();
+        }
+        expected_ids.insert(i);
+    }
+
+    // Plant invalid `0.qe` files in both `docs/` and `archive/`.
+    std::fs::write(dir.join("docs").join("0.qe"), b"bogus-zero-live").unwrap();
+    std::fs::write(dir.join("archive").join("0.qe"), b"bogus-zero-archived").unwrap();
+
+    let discovered: BTreeSet<u64> = store.doc_ids().unwrap().into_iter().collect();
+    assert_eq!(discovered, expected_ids, "doc_ids must exclude 0.qe");
+
+    let converted_count = std::cell::Cell::new(0usize);
+    store
+        .convert_docs(|bytes| {
+            converted_count.set(converted_count.get() + 1);
+            note_from_text(bytes)
+        })
+        .unwrap();
+    assert_eq!(
+        converted_count.get(),
+        expected_ids.len(),
+        "convert_docs must skip 0.qe and convert every valid doc"
+    );
+    // Verify valid docs converted cleanly to Loro snapshots.
+    for id in expected_ids {
+        let bytes = store.read_doc(id).unwrap().unwrap();
+        let doc = LoroDoc::new();
+        doc.import(&bytes).expect("converted doc is valid Loro");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Property test: `window_view::csd_frame_layout` always sets `shadow_inset == 0` whenever
+/// ANY edge is tiled (so partially-tiled CSD windows never get transparent shadow padding on
+/// untiled edges) and rounds each corner iff neither adjacent edge is tiled.
+#[hegel::test(test_cases = 64)]
+fn csd_frame_layout_matches_tiling_invariants(tc: TestCase) {
+    use gpui::{Tiling, px};
+
+    let tiling = Tiling {
+        top: tc.draw(gs::booleans()),
+        left: tc.draw(gs::booleans()),
+        bottom: tc.draw(gs::booleans()),
+        right: tc.draw(gs::booleans()),
+    };
+
+    let (shadow_inset, radii) = crate::window_view::csd_frame_layout(tiling);
+    if tiling.is_tiled() {
+        assert_eq!(
+            shadow_inset,
+            px(0.),
+            "partially or fully tiled CSD window must have zero shadow_inset (tiling={tiling:?})"
+        );
+    } else {
+        assert!(
+            shadow_inset > px(0.),
+            "untiled CSD window must have positive shadow_inset"
+        );
+    }
+
+    assert_eq!(radii.top_left > px(0.), !tiling.top && !tiling.left);
+    assert_eq!(radii.top_right > px(0.), !tiling.top && !tiling.right);
+    assert_eq!(radii.bottom_left > px(0.), !tiling.bottom && !tiling.left);
+    assert_eq!(radii.bottom_right > px(0.), !tiling.bottom && !tiling.right);
+}
+
+
