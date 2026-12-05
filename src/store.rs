@@ -239,7 +239,7 @@ impl Store {
     }
 
     pub fn doc_is_empty(&self, id: TabId) -> bool {
-        !self.existing_doc_path(id).exists()
+        !self.doc_path(id).exists() && !self.archive_path(id).exists()
     }
 
     pub fn write_doc(&self, id: TabId, bytes: &[u8]) -> Result<()> {

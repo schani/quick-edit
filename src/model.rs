@@ -5,7 +5,7 @@ mod sync;
 
 pub use sync::SyncStatus;
 #[cfg(test)]
-pub(crate) use sync::apply_to_stored_note;
+pub(crate) use sync::{apply_to_stored_note, find_unsynced_notes};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -235,9 +235,9 @@ impl Doc {
                     _ => Vec::new(),
                 })
                 .collect::<Vec<_>>();
-            let raw = text.to_string();
-            let mut expected = raw.clone();
-            if expected.contains('\r') {
+            let mut expected = text.to_string();
+            let had_cr = expected.contains('\r');
+            if had_cr {
                 text::LineEnding::normalize(&mut expected);
             }
             buffer.update(cx, |buffer, cx| {
@@ -249,7 +249,7 @@ impl Doc {
                     buffer.set_text(expected.clone(), cx);
                 }
             });
-            if expected != raw {
+            if had_cr {
                 // Normalize CR/CRLF from legacy peers so `self.note` stays aligned with `buffer`.
                 let _ = text.update(&expected, Default::default());
                 self.note.commit();

@@ -301,10 +301,7 @@ impl Sync {
                     pending: VecDeque::new(),
                     to_delete: VecDeque::new(),
                     pending_upload_n: None,
-                    pending_snapshot_key: None,
-                    pending_snapshot_uploaded_epoch: None,
-                    pending_replaced_snapshot: None,
-                    pending_snapshot_attempted: false,
+                    pending_snapshot: None,
                     snapshot_wanted: false,
                     snapshot_after,
                 }
@@ -349,6 +346,19 @@ pub(crate) fn log_key(device: u64, n: u64) -> String {
     format!("log/{device:016x}/{n}")
 }
 
+/// Retry state for the `Command::Snapshot` at the front of `Worker::pending`.
+struct PendingSnapshot {
+    /// Object key chosen for this snapshot, reused across retries.
+    key: String,
+    /// Bucket epoch in which `key` was uploaded (`None` if not yet uploaded, or
+    /// uploaded under legacy `epoch == 0` where we re-upload on retry).
+    uploaded_epoch: Option<u64>,
+    /// Whether an earlier `replace_head` returned an ambiguous error (may have committed).
+    attempted: bool,
+    /// Previous snapshot observed in `head` before that ambiguous `replace_head`.
+    replaced: Option<Snapshot>,
+}
+
 pub(crate) struct Worker {
     remote: Remote,
     device: u64,
@@ -364,15 +374,7 @@ pub(crate) struct Worker {
     /// Sequence number of the log object uploaded for the `Command::Upload` at the front
     /// of `pending`, kept across retries so a post-wipe retry cleans up higher orphans.
     pending_upload_n: Option<u64>,
-    /// Key chosen for the snapshot at the front of `pending`, reused across retries.
-    pending_snapshot_key: Option<String>,
-    /// Bucket epoch in which `pending_snapshot_key` was uploaded (`None` if not yet uploaded
-    /// or uploaded under legacy `epoch == 0` where we re-upload on retry).
-    pending_snapshot_uploaded_epoch: Option<u64>,
-    /// Previous snapshot observed before a `replace_head` whose outcome was ambiguous.
-    pending_replaced_snapshot: Option<Snapshot>,
-    /// Whether `replace_head` was previously attempted for the pending snapshot with an ambiguous outcome.
-    pending_snapshot_attempted: bool,
+    pending_snapshot: Option<PendingSnapshot>,
     snapshot_wanted: bool,
     snapshot_after: u64,
 }
@@ -399,10 +401,7 @@ impl Worker {
             pending: VecDeque::new(),
             to_delete: VecDeque::new(),
             pending_upload_n: None,
-            pending_snapshot_key: None,
-            pending_snapshot_uploaded_epoch: None,
-            pending_replaced_snapshot: None,
-            pending_snapshot_attempted: false,
+            pending_snapshot: None,
             snapshot_wanted: false,
             snapshot_after,
         })
@@ -494,10 +493,7 @@ impl Worker {
                     epoch,
                 } => {
                     self.snapshot(batch.encode(), covers.clone(), *epoch)?;
-                    self.pending_snapshot_key = None;
-                    self.pending_snapshot_uploaded_epoch = None;
-                    self.pending_replaced_snapshot = None;
-                    self.pending_snapshot_attempted = false;
+                    self.pending_snapshot = None;
                     self.snapshot_wanted = false;
                 }
                 Command::CancelSnapshot => {
@@ -624,13 +620,16 @@ impl Worker {
             if wrong_epoch {
                 // Bucket was wiped and recreated in a new epoch; never publish a pre-wipe
                 // snapshot or delete post-wipe logs under this epoch.
-                if let Some(key) = self.pending_snapshot_key.clone() {
-                    self.to_delete.push_back(key);
+                if let Some(pending) = self.pending_snapshot.take() {
+                    self.to_delete.push_back(pending.key);
                 }
                 return Ok(());
             }
             let old = head.snapshot.clone();
-            let prev_replaced = self.pending_replaced_snapshot.take();
+            let prev_replaced = self
+                .pending_snapshot
+                .as_mut()
+                .and_then(|pending| pending.replaced.take());
             if let Some(prev) = &prev_replaced
                 && old.as_ref().map(|s| s.key.as_str()) != Some(prev.key.as_str())
             {
@@ -638,9 +637,9 @@ impl Worker {
                 // `prev`); ensure the superseded snapshot is deleted.
                 self.to_delete.push_back(prev.key.clone());
             }
-            if let Some(existing_key) = &self.pending_snapshot_key
+            if let Some(pending) = &self.pending_snapshot
                 && let Some(cur) = &old
-                && cur.key == *existing_key
+                && cur.key == pending.key
             {
                 // Our previous attempt already committed `head` before its response was lost.
                 // Queue only the logs newly covered since the snapshot we replaced.
@@ -680,53 +679,53 @@ impl Worker {
             if superseded {
                 // Someone else's newer or equivalent snapshot got there first (or the
                 // bucket has nothing covered by this snapshot).
-                if let Some(key) = self.pending_snapshot_key.clone() {
-                    self.to_delete.push_back(key);
-                }
-                if self.pending_snapshot_attempted {
-                    // Our earlier ambiguous `replace_head` may have committed before being
-                    // superseded; the superseding snapshot only deleted logs above our
-                    // `covers`, so ensure logs between `prev` and `min(covers, old_covers)`
-                    // are cleaned up.
-                    let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
-                    for (&device, &n) in &clamped_covers {
-                        let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
-                        let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
-                        for k in from..=up_to {
-                            self.to_delete.push_back(log_key(device, k));
+                if let Some(pending) = self.pending_snapshot.take() {
+                    self.to_delete.push_back(pending.key);
+                    if pending.attempted {
+                        // Our earlier ambiguous `replace_head` may have committed before being
+                        // superseded; the superseding snapshot only deleted logs above our
+                        // `covers`, so ensure logs between `prev` and `min(covers, old_covers)`
+                        // are cleaned up.
+                        let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
+                        for (&device, &n) in &clamped_covers {
+                            let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
+                            let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
+                            for k in from..=up_to {
+                                self.to_delete.push_back(log_key(device, k));
+                            }
                         }
                     }
                 }
                 return Ok(());
             }
-            let key = match &self.pending_snapshot_key {
-                Some(existing) => existing.clone(),
-                None => {
-                    let fresh = format!("snap/{:016x}", getrandom::u64()?);
-                    self.pending_snapshot_key = Some(fresh.clone());
-                    self.pending_snapshot_uploaded_epoch = None;
-                    fresh
-                }
+            let pending = match &mut self.pending_snapshot {
+                Some(pending) => pending,
+                slot @ None => slot.insert(PendingSnapshot {
+                    key: format!("snap/{:016x}", getrandom::u64()?),
+                    uploaded_epoch: None,
+                    attempted: false,
+                    replaced: None,
+                }),
             };
-            let need_put =
-                head.epoch == 0 || self.pending_snapshot_uploaded_epoch != Some(head.epoch);
-            if need_put {
+            let key = pending.key.clone();
+            if head.epoch == 0 || pending.uploaded_epoch != Some(head.epoch) {
                 self.remote.put(&key, &batch, Cond::None)?;
-                self.pending_snapshot_uploaded_epoch = (head.epoch != 0).then_some(head.epoch);
+                pending.uploaded_epoch = (head.epoch != 0).then_some(head.epoch);
             }
             head.snapshot = Some(Snapshot {
-                key: key.clone(),
+                key,
                 covers: clamped_covers.clone(),
             });
-            self.pending_replaced_snapshot = old.clone();
-            self.pending_snapshot_attempted = true;
+            pending.replaced = old.clone();
+            pending.attempted = true;
             if !self.replace_head(head, etag)? {
-                self.pending_replaced_snapshot = None;
-                self.pending_snapshot_attempted = false;
+                if let Some(pending) = &mut self.pending_snapshot {
+                    pending.replaced = None;
+                    pending.attempted = false;
+                }
                 continue;
             }
-            self.pending_replaced_snapshot = None;
-            self.pending_snapshot_attempted = false;
+            self.pending_snapshot = None;
             for (&device, &n) in &clamped_covers {
                 let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
                 for k in from..=n {

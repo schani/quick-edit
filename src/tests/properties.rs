@@ -2169,8 +2169,109 @@ fn workspace_project_ignores_malformed_kind_nodes() {
     );
 }
 
+#[hegel::test(test_cases = 20)]
+fn find_unsynced_notes_filters_open_synced_empty_and_corrupt(tc: TestCase) {
+    use std::collections::{HashMap, HashSet};
 
+    use crate::{model::find_unsynced_notes, store::Store};
+    use loro::VersionVector;
 
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-find-unsynced-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = Store::open_for_test(dir.clone(), [0x5a; 32]).unwrap();
 
+    let n_notes: usize = tc.draw(gs::integers().min_value(1).max_value(10));
+    let mut open: HashSet<u64> = HashSet::new();
+    let mut sent: HashMap<DocKey, VersionVector> = HashMap::new();
+    let mut expected: HashSet<u64> = HashSet::new();
 
+    for i in 0..n_notes {
+        let id = (i as u64) + 1;
+        let kind: u8 = tc.draw(gs::integers().min_value(0).max_value(5));
+        let archived: bool = tc.draw(gs::booleans());
+        let is_open: bool = tc.draw(gs::booleans());
+        if is_open {
+            open.insert(id);
+        }
+        match kind {
+            // 0: unsynced note (never in `sent`)
+            0 => {
+                let doc = LoroDoc::new();
+                doc.get_text("text").insert(0, "unsynced").unwrap();
+                doc.commit();
+                store
+                    .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                if archived {
+                    store.archive_doc(id).unwrap();
+                }
+                if !is_open {
+                    expected.insert(id);
+                }
+            }
+            // 1: note edited after last synced version
+            1 => {
+                let doc = LoroDoc::new();
+                doc.get_text("text").insert(0, "v1").unwrap();
+                doc.commit();
+                sent.insert(DocKey::Note(id), doc.oplog_vv());
+                doc.get_text("text").insert(2, " v2").unwrap();
+                doc.commit();
+                store
+                    .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                if archived {
+                    store.archive_doc(id).unwrap();
+                }
+                if !is_open {
+                    expected.insert(id);
+                }
+            }
+            // 2: fully synced note (in `sent` at current VV)
+            2 => {
+                let doc = LoroDoc::new();
+                doc.get_text("text").insert(0, "synced").unwrap();
+                doc.commit();
+                sent.insert(DocKey::Note(id), doc.oplog_vv());
+                store
+                    .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                if archived {
+                    store.archive_doc(id).unwrap();
+                }
+            }
+            // 3: empty-history note on disk (must not trigger upload)
+            3 => {
+                let doc = LoroDoc::new();
+                store
+                    .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                if archived {
+                    store.archive_doc(id).unwrap();
+                }
+            }
+            // 4: corrupt encrypted file (must be logged & skipped, not abort scan)
+            4 => {
+                let subdir = if archived { "archive" } else { "docs" };
+                std::fs::write(dir.join(subdir).join(format!("{id}.qe")), b"corrupt").unwrap();
+            }
+            // 5: corrupt Loro payload inside valid ciphertext (must be skipped)
+            _ => {
+                store.write_doc(id, b"not-valid-loro-bytes").unwrap();
+                if archived {
+                    store.archive_doc(id).unwrap();
+                }
+            }
+        }
+    }
 
+    let found: HashSet<u64> = find_unsynced_notes(&store, &open, &sent)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(found, expected);
+}

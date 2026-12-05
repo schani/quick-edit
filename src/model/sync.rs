@@ -50,6 +50,7 @@ pub struct Session {
     in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
     changed: HashSet<DocKey>,
     upload_task: Option<Task<()>>,
+    scan_task: Option<Task<()>>,
     /// How the last attempt to reach the bucket went, once there was one.
     reached: Option<Status>,
     /// What `status` returned last.
@@ -90,6 +91,19 @@ impl Session {
             Some(Status::Reached) => SyncStatus::UpToDate,
             None => SyncStatus::Connecting,
         }
+    }
+
+    fn reset_for_wipe(&mut self, epoch: u64, uploaded: u64) {
+        self.state.epoch = epoch;
+        self.state.uploaded = uploaded;
+        self.state.seen.clear();
+        self.known.clear();
+        self.sent.clear();
+        for entry in &mut self.in_flight {
+            entry.clear();
+        }
+        self.remote_apply_failed = false;
+        self.scan_task = None;
     }
 }
 
@@ -164,27 +178,49 @@ impl Model {
             in_flight: VecDeque::new(),
             changed: HashSet::new(),
             upload_task: None,
+            scan_task: None,
             reached: None,
             shown: SyncStatus::Connecting,
             remote_apply_failed: false,
             _events: events,
         });
-        // Whatever the bucket doesn't have yet — always scan stored docs too, since
-        // closed or inactive tabs may have saved edits that weren't uploaded before exit.
-        self.queue_all_docs(cx)?;
+        // Whatever the bucket doesn't have yet — open docs immediately, and closed stored
+        // notes on a background thread so startup doesn't decrypt every note on the UI thread.
+        self.queue_all_docs(cx);
         self.refresh_titles(&HashSet::new(), cx);
         self.menus_changed(cx);
         Ok(())
     }
 
-    fn queue_all_docs(&mut self, cx: &mut App) -> Result<()> {
-        let mut keys = vec![DocKey::Workspace];
-        keys.extend(self.store.doc_ids()?.into_iter().map(DocKey::Note));
-        keys.extend(self.docs.keys().copied().map(DocKey::Note));
-        for key in keys {
-            self.sync_changed(key, cx);
+    fn queue_all_docs(&mut self, cx: &mut App) {
+        let open: HashSet<u64> = self.docs.keys().copied().collect();
+        self.sync_changed(DocKey::Workspace, cx);
+        for &id in &open {
+            self.sync_changed(DocKey::Note(id), cx);
         }
-        Ok(())
+        let Some(session) = &mut self.sync else {
+            return;
+        };
+        let store = self.store.clone();
+        let sent = session.sent.clone();
+        session.scan_task = Some(cx.spawn(async move |cx| {
+            let unsynced = cx
+                .background_spawn(async move { find_unsynced_notes(&store, &open, &sent) })
+                .await;
+            match unsynced {
+                Ok(ids) if !ids.is_empty() => {
+                    cx.update(|cx| {
+                        Model::update(cx, |model, cx| {
+                            for id in ids {
+                                model.sync_changed(DocKey::Note(id), cx);
+                            }
+                        });
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => log::error!("sync: scanning stored notes: {err:#}"),
+            }
+        }));
     }
 
     pub fn sync_session(&self) -> Option<&Session> {
@@ -294,18 +330,8 @@ impl Model {
                 let prev_epoch = session.state.epoch;
                 let wiped = prev_epoch != 0 && epoch != 0 && epoch != prev_epoch;
                 if wiped {
-                    session.state.epoch = epoch;
-                    session.state.uploaded = seq;
-                    session.state.seen.clear();
-                    session.known.clear();
-                    session.sent.clear();
-                    for entry in &mut session.in_flight {
-                        entry.clear();
-                    }
-                    session.remote_apply_failed = false;
-                    if let Err(err) = self.queue_all_docs(cx) {
-                        log::error!("sync: queuing docs after bucket reset: {err:#}");
-                    }
+                    session.reset_for_wipe(epoch, seq);
+                    self.queue_all_docs(cx);
                 } else {
                     for (key, vv) in batch {
                         session.known.entry(key).or_default().merge(&vv);
@@ -326,15 +352,7 @@ impl Model {
                 let prev_epoch = session.state.epoch;
                 let wiped = prev_epoch != 0 && epoch != prev_epoch;
                 if wiped {
-                    session.state.epoch = epoch;
-                    session.state.uploaded = 0;
-                    session.state.seen.clear();
-                    session.known.clear();
-                    session.sent.clear();
-                    for entry in &mut session.in_flight {
-                        entry.clear();
-                    }
-                    session.remote_apply_failed = false;
+                    session.reset_for_wipe(epoch, 0);
                 } else if epoch != 0 {
                     session.state.epoch = epoch;
                 }
@@ -349,27 +367,18 @@ impl Model {
                                 .retain(|d, s| seen.get(d).is_some_and(|&n| *s <= n));
                         }
                     }
-                    if wiped {
-                        if let Err(err) = self.queue_all_docs(cx) {
-                            log::error!("sync: queuing docs after bucket reset: {err:#}");
+                } else {
+                    let applied = self.apply_remote(batches, cx);
+                    if let Some(session) = &mut self.sync {
+                        if !applied {
+                            session.remote_apply_failed = true;
+                        } else if !session.remote_apply_failed {
+                            session.state.seen = seen;
                         }
-                        self.sync_status_changed();
-                    }
-                    self.save_sync_state();
-                    return;
-                }
-                let applied = self.apply_remote(batches, cx);
-                if let Some(session) = &mut self.sync {
-                    if !applied {
-                        session.remote_apply_failed = true;
-                    } else if !session.remote_apply_failed {
-                        session.state.seen = seen;
                     }
                 }
                 if wiped {
-                    if let Err(err) = self.queue_all_docs(cx) {
-                        log::error!("sync: queuing docs after bucket reset: {err:#}");
-                    }
+                    self.queue_all_docs(cx);
                     self.sync_status_changed();
                 }
                 self.save_sync_state();
@@ -507,6 +516,13 @@ impl Model {
         if had_local_edits {
             self.workspace.update(&self.state)?;
         }
+        let prev_live: HashSet<u64> = self
+            .state
+            .windows
+            .iter()
+            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .collect();
+        let prev_archived: HashSet<u64> = self.state.archived.iter().map(|t| t.id).collect();
         let range = self.workspace.import(updates)?;
         self.note_received(DocKey::Workspace, &range);
         let local = std::mem::take(&mut self.state);
@@ -533,12 +549,16 @@ impl Model {
             }
         }
         for tab in &self.state.archived {
-            if let Err(err) = self.store.archive_doc(tab.id) {
+            if !prev_archived.contains(&tab.id)
+                && let Err(err) = self.store.archive_doc(tab.id)
+            {
                 log::error!("archiving doc {}: {err:#}", tab.id);
             }
         }
         for &id in &live {
-            if let Err(err) = self.store.unarchive_doc(id) {
+            if !prev_live.contains(&id)
+                && let Err(err) = self.store.unarchive_doc(id)
+            {
                 log::error!("unarchiving doc {id}: {err:#}");
             }
         }
@@ -596,6 +616,41 @@ impl Model {
             }
         }
     }
+}
+
+/// Scans closed stored notes on disk and returns those with operations not yet in `sent`.
+pub(crate) fn find_unsynced_notes(
+    store: &crate::store::Store,
+    open: &HashSet<u64>,
+    sent: &HashMap<DocKey, VersionVector>,
+) -> Result<Vec<u64>> {
+    let mut unsynced = Vec::new();
+    for id in store.doc_ids()? {
+        if open.contains(&id) {
+            continue;
+        }
+        let bytes = match store.read_doc(id) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(err) => {
+                log::error!("sync: reading note {id}: {err:#}");
+                continue;
+            }
+        };
+        let doc = LoroDoc::new();
+        if let Err(err) = doc.import(&bytes) {
+            log::error!("sync: importing note {id}: {err:#}");
+            continue;
+        }
+        let to = doc.oplog_vv();
+        let already_sent = sent
+            .get(&DocKey::Note(id))
+            .map_or_else(|| to.is_empty(), |from| from.includes_vv(&to));
+        if !already_sent {
+            unsynced.push(id);
+        }
+    }
+    Ok(unsynced)
 }
 
 pub(crate) fn apply_to_stored_note(
