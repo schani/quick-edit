@@ -616,7 +616,10 @@ impl Model {
         }
         let state = serde_json::to_vec(&self.state)?;
         let workspace = self.workspace.snapshot()?;
-        self.store.save_state(&state, &workspace)?;
+        if let Err(err) = self.store.save_state(&state, &workspace) {
+            self.mark_dirty(cx);
+            return Err(err);
+        }
         Ok(has_pending)
     }
 

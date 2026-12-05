@@ -494,12 +494,12 @@ mod keychain {
             string::CFString,
         };
         use security_framework_sys::{
-            base::errSecItemNotFound,
+            base::{errSecDuplicateItem, errSecItemNotFound},
             item::{
                 kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword,
                 kSecReturnData, kSecValueData,
             },
-            keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete},
+            keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemUpdate},
         };
 
         fn query(pairs: &[(CFString, CFType)]) -> CFDictionary<CFString, CFType> {
@@ -537,19 +537,28 @@ mod keychain {
             let status =
                 unsafe { SecItemCopyMatching(query(&pairs).as_concrete_TypeRef(), &mut result) };
             match status {
-                0 => Ok(Some(
+                0 if !result.is_null() => Ok(Some(
                     unsafe { CFData::wrap_under_create_rule(result.cast()) }.to_vec(),
                 )),
+                0 => Err(anyhow!("keychain returned empty data")),
                 s if s == errSecItemNotFound => Ok(None),
                 s => Err(anyhow!("keychain error {s}")),
             }
         }
 
         pub fn store(account: &str, data: &[u8]) -> Result<()> {
-            let status =
-                unsafe { SecItemDelete(query(&item_query(account)).as_concrete_TypeRef()) };
-            if status != 0 && status != errSecItemNotFound {
-                return Err(anyhow!("keychain error {status}"));
+            let search = query(&item_query(account));
+            let update = query(&[unsafe {
+                (
+                    CFString::wrap_under_get_rule(kSecValueData),
+                    CFData::from_buffer(data).into_CFType(),
+                )
+            }]);
+            match unsafe { SecItemUpdate(search.as_concrete_TypeRef(), update.as_concrete_TypeRef()) }
+            {
+                0 => return Ok(()),
+                s if s == errSecItemNotFound => {}
+                status => return Err(anyhow!("storing in the keychain failed ({status})")),
             }
             let mut pairs = item_query(account);
             pairs.push(unsafe {
@@ -560,6 +569,14 @@ mod keychain {
             });
             match unsafe { SecItemAdd(query(&pairs).as_concrete_TypeRef(), std::ptr::null_mut()) } {
                 0 => Ok(()),
+                s if s == errSecDuplicateItem => {
+                    match unsafe {
+                        SecItemUpdate(search.as_concrete_TypeRef(), update.as_concrete_TypeRef())
+                    } {
+                        0 => Ok(()),
+                        status => Err(anyhow!("storing in the keychain failed ({status})")),
+                    }
+                }
                 status => Err(anyhow!("storing in the keychain failed ({status})")),
             }
         }

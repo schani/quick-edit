@@ -2876,4 +2876,127 @@ fn csd_frame_layout_matches_tiling_invariants(tc: TestCase) {
     assert_eq!(radii.bottom_right > px(0.), !tiling.bottom && !tiling.right);
 }
 
+/// Property test: `SyncCode::parse` rejects unsafe bucket names and path-traversal prefixes,
+/// and `Head::decode` rejects snapshot keys outside `snap/<single-segment>` (so a malformed
+/// `head` can never read/delete `head`, logs, outside prefixes, or turn `DeleteObject` on `""`
+/// into `DeleteBucket`).
+#[hegel::test(test_cases = 64)]
+fn hegel_sync_code_and_head_reject_path_traversal_and_unsafe_keys(tc: TestCase) {
+    use std::collections::BTreeMap;
 
+    use crate::bucket::{Head, Snapshot};
+
+    let host = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789-")
+            .min_size(1)
+            .max_size(12),
+    );
+    let endpoint = format!("https://{host}.example.com");
+    let valid_bucket = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789-")
+            .min_size(1)
+            .max_size(12),
+    );
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+
+    let bad_buckets = [
+        "",
+        "   ",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "my bucket",
+        "bucket\tname",
+        "/leading",
+        "trailing/",
+    ];
+    for bad in bad_buckets {
+        let code = SyncCode::for_test(endpoint.clone(), bad.into(), String::new(), key);
+        assert!(
+            SyncCode::parse(&code.encode()).is_err(),
+            "SyncCode::parse must reject unsafe bucket {bad:?}"
+        );
+    }
+
+    let seg = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789_-")
+            .min_size(1)
+            .max_size(8),
+    );
+    let bad_prefixes = [
+        ".".to_string(),
+        "..".to_string(),
+        format!("./{seg}/"),
+        format!("../{seg}/"),
+        format!("{seg}/../other/"),
+        format!("{seg}/."),
+        format!("{seg}/.."),
+        format!("{seg}\\sub/"),
+    ];
+    for bad in &bad_prefixes {
+        let code = SyncCode::for_test(endpoint.clone(), valid_bucket.clone(), bad.clone(), key);
+        assert!(
+            SyncCode::parse(&code.encode()).is_err(),
+            "SyncCode::parse must reject unsafe prefix {bad:?}"
+        );
+    }
+
+    // Valid prefixes containing dots inside segment names (not `.` or `..`) must be accepted.
+    for good in [
+        String::new(),
+        format!("{seg}/"),
+        format!("{seg}.v1/notes/"),
+        format!("..{seg}/"),
+    ] {
+        let code = SyncCode::for_test(endpoint.clone(), valid_bucket.clone(), good.clone(), key);
+        assert!(
+            SyncCode::parse(&code.encode()).is_ok(),
+            "SyncCode::parse should accept valid prefix {good:?}"
+        );
+    }
+
+    let bad_snap_keys = [
+        "".to_string(),
+        "head".to_string(),
+        ".".to_string(),
+        "..".to_string(),
+        "../other-bucket/secret".to_string(),
+        "log/0000000000000001/1".to_string(),
+        "snap/".to_string(),
+        "snap/.".to_string(),
+        "snap/..".to_string(),
+        format!("snap/{seg}/nested"),
+        format!("snap/{seg}\\nested"),
+        format!("/snap/{seg}"),
+    ];
+    for bad in &bad_snap_keys {
+        let head = Head {
+            epoch: 1,
+            logs: BTreeMap::from([(1, 1)]),
+            snapshot: Some(Snapshot {
+                key: bad.clone(),
+                covers: BTreeMap::from([(1, 1)]),
+            }),
+        };
+        let bytes = serde_json::to_vec(&head).unwrap();
+        assert!(
+            Head::decode(&bytes).is_err(),
+            "Head::decode must reject unsafe snapshot key {bad:?}"
+        );
+    }
+
+    let good_head = Head {
+        epoch: 1,
+        logs: BTreeMap::from([(1, 1)]),
+        snapshot: Some(Snapshot {
+            key: format!("snap/{seg}"),
+            covers: BTreeMap::from([(1, 1)]),
+        }),
+    };
+    let decoded = Head::decode(&serde_json::to_vec(&good_head).unwrap()).unwrap();
+    assert_eq!(decoded.snapshot.unwrap().key, format!("snap/{seg}"));
+}

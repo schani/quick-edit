@@ -270,7 +270,7 @@ impl Doc {
             self.update_title(cx);
         }
         self.dirty = true;
-        self.persist(notify_sync, cx);
+        self.persist(notify_sync, cx)?;
         Ok((status.success, has_pending))
     }
 
@@ -285,17 +285,17 @@ impl Doc {
 
     /// Persists pending edits now.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        self.persist(true, cx);
+        let _ = self.persist(true, cx);
     }
 
-    fn persist(&mut self, emit_saved: bool, cx: &mut Context<Self>) {
+    fn persist(&mut self, emit_saved: bool, cx: &mut Context<Self>) -> Result<()> {
         self.pending_save = None;
         if let Ok(true) = self.mirror_edits(cx) {
             self.dirty = true;
         }
         if self.dirty {
             let Some(text) = self.text(cx) else {
-                return;
+                return Ok(());
             };
             self.dirty = false;
             let note_text = self.note.get_text(TEXT);
@@ -326,9 +326,11 @@ impl Doc {
                 Err(err) => {
                     log::error!("saving doc {}: {err:#}", self.id);
                     self.dirty = true;
+                    return Err(err);
                 }
             }
         }
+        Ok(())
     }
 }
 

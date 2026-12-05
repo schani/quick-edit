@@ -470,7 +470,7 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !cx.has_active_drag() {
+        if event.button != MouseButton::Left || !cx.has_active_drag() {
             return;
         }
         let Some(drag) = TabDrag::take(cx) else {

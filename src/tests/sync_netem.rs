@@ -6825,5 +6825,226 @@ fn hegel_netem_legacy_epoch0_snapshot_put_failure_clears_stale_attempted(tc: Tes
     );
 }
 
+/// Property test under `tokio-netem`: a malformed `head` carrying an unsafe `snapshot.key`
+/// (`""`, `"head"`, `"../..."`, `"snap/.."`, `"snap/a/b"`, `"log/..."`) is rejected on decode
+/// during both `poll()` and `snapshot()`, returning `Status::Failed` without issuing any
+/// `GET` or `DELETE` against `head`, the bucket root, or objects outside `snap/`.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_malformed_head_snapshot_key_never_deletes_head_or_bucket(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bad_keys = [
+        "",
+        "head",
+        "../other-bucket/victim",
+        "snap/",
+        "snap/..",
+        "snap/a/b",
+        "log/0000000000000002/1",
+    ];
+    let bad_key = bad_keys[tc.draw(gs::integers::<usize>().min_value(0).max_value(bad_keys.len() - 1))];
 
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    // Use empty prefix so `snapshot.key == ""` would target the bucket root itself if unvalidated.
+    let link = bucket.new_netem_link(seed);
+    let code = link.sync_code(TEST_BUCKET, "", TEST_KEY);
 
+    let head = Head {
+        epoch: 100,
+        logs: BTreeMap::from([(1, 1), (2, 2)]),
+        snapshot: Some(crate::bucket::Snapshot {
+            key: bad_key.into(),
+            covers: BTreeMap::from([(2, 1)]),
+        }),
+    };
+    let head_sealed = seal_with(&cipher, &serde_json::to_vec(&head).unwrap(), b"head").unwrap();
+    let victim_key = "log/0000000000000002/1".to_string();
+    let victim_bytes = b"must-not-be-deleted".to_vec();
+    bucket.put_raw("head".into(), head_sealed);
+    bucket.put_raw(victim_key.clone(), victim_bytes.clone());
+
+    let (tx, _rx) = mpsc::unbounded();
+    let mut worker = Worker::new_for_test(
+        &code,
+        1,
+        Seen::new(),
+        100,
+        1,
+        tx,
+        50,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mut status = None;
+
+    // 1. Polling a malformed head must fail permanently and leave bucket untouched.
+    assert!(
+        matches!(worker.step_once(&mut status), Status::Failed(_)),
+        "poll on malformed snapshot key {bad_key:?} must report Status::Failed"
+    );
+
+    // 2. Snapshot compaction over a malformed head must ALSO fail before deleting `old.key`.
+    worker.push_command(Command::Snapshot {
+        batch: Batch(vec![(DocKey::Workspace, b"snap".to_vec())]),
+        covers: BTreeMap::from([(1, 1), (2, 2)]),
+        epoch: 100,
+        generation: 0,
+    });
+    assert!(
+        matches!(worker.step_once(&mut status), Status::Failed(_)),
+        "snapshot over malformed snapshot key {bad_key:?} must report Status::Failed"
+    );
+
+    let objects = bucket.objects();
+    assert!(
+        objects.contains_key("head"),
+        "head must never be deleted by malformed snapshot key {bad_key:?}"
+    );
+    assert_eq!(
+        objects.get(&victim_key).map(|o| o.body.as_slice()),
+        Some(victim_bytes.as_slice()),
+        "victim object must remain untouched"
+    );
+    assert_eq!(
+        objects.len(),
+        2,
+        "no unexpected objects should have been uploaded or deleted"
+    );
+}
+
+/// Property test under `tokio-netem`: `u64::MAX` sequence numbers in `head.logs` and
+/// `head.snapshot.covers` never panic or wrap to `0` during `upload()` (sequence increment,
+/// backlog summation) or `snapshot()` (covered-log deletion range).
+#[hegel::test(test_cases = 8)]
+fn hegel_netem_u64_max_sequence_and_backlog_never_overflow(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bucket_a = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let link_a = bucket_a.new_netem_link(seed);
+    let code_a = link_a.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+
+    // Case A: device 1 is already at u64::MAX in head -> upload must fail cleanly without panic
+    // or wrapping to log/<dev>/0.
+    let overflow_head = Head {
+        epoch: 55,
+        logs: BTreeMap::from([(1, u64::MAX)]),
+        snapshot: None,
+    };
+    bucket_a.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &serde_json::to_vec(&overflow_head).unwrap(), b"head").unwrap(),
+    );
+    let (tx, _rx) = mpsc::unbounded();
+    let mut worker_a = Worker::new_for_test(
+        &code_a,
+        1,
+        Seen::new(),
+        55,
+        u64::MAX,
+        tx,
+        50,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mut status_a = None;
+    worker_a.push_command(Command::Upload {
+        batch: Batch(vec![(DocKey::Note(1), b"x".to_vec())]),
+        generation: 0,
+    });
+    assert!(
+        matches!(worker_a.step_once(&mut status_a), Status::Failed(_)),
+        "uploading past u64::MAX must fail cleanly instead of panicking or wrapping"
+    );
+    assert!(
+        !bucket_a
+            .objects()
+            .contains_key(&format!("{TEST_PREFIX}{}", log_key(1, 0))),
+        "sequence must never wrap to log/<dev>/0"
+    );
+
+    // Case B + C: peers 2 and 3 have huge uncovered sequences whose sum exceeds u64::MAX, AND
+    // peer 2 is already covered up to u64::MAX in the existing snapshot. Device 1 uploads
+    // batch 1 (testing saturating backlog -> WantSnapshot) and then commits a new snapshot
+    // covering `{1: 1, 2: u64::MAX}` (testing overflow-safe `queue_log_deletes` when `prev == u64::MAX`).
+    let bucket = S3Bucket::start();
+    let link = bucket.new_netem_link(seed ^ 0x42);
+    let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+    let existing_snap = Batch(vec![(DocKey::Workspace, b"old-snap".to_vec())]);
+    bucket.put_raw(
+        format!("{TEST_PREFIX}snap/old1"),
+        seal_with(&cipher, &existing_snap.encode(), b"snap/old1").unwrap(),
+    );
+    let huge_head = Head {
+        epoch: 77,
+        logs: BTreeMap::from([
+            (2, u64::MAX),
+            (3, u64::MAX - 5),
+            (4, u64::MAX - 10),
+        ]),
+        snapshot: Some(crate::bucket::Snapshot {
+            key: "snap/old1".into(),
+            covers: BTreeMap::from([(2, u64::MAX)]),
+        }),
+    };
+    bucket.put_raw(
+        format!("{TEST_PREFIX}head"),
+        seal_with(&cipher, &serde_json::to_vec(&huge_head).unwrap(), b"head").unwrap(),
+    );
+
+    let (tx_b, mut rx_b) = mpsc::unbounded();
+    let mut worker_b = Worker::new_for_test(
+        &code,
+        1,
+        BTreeMap::from([(2, u64::MAX), (3, u64::MAX - 5), (4, u64::MAX - 10)]),
+        77,
+        0,
+        tx_b,
+        50,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mut status_b = None;
+    worker_b.push_command(Command::Upload {
+        batch: Batch(vec![(DocKey::Note(1), b"hello".to_vec())]),
+        generation: 0,
+    });
+    assert_eq!(worker_b.step_once(&mut status_b), Status::Reached);
+    let mut saw_want_snapshot = false;
+    while let Ok(ev) = rx_b.try_recv() {
+        if matches!(ev, Event::WantSnapshot) {
+            saw_want_snapshot = true;
+        }
+    }
+    assert!(
+        saw_want_snapshot,
+        "saturating backlog exceeding u64::MAX must still trigger WantSnapshot"
+    );
+
+    // Commit a snapshot whose covers includes `(2, u64::MAX)` where `old_covers[2] == u64::MAX`.
+    worker_b.push_command(Command::Snapshot {
+        batch: Batch(vec![(DocKey::Note(1), b"snap-hello".to_vec())]),
+        covers: BTreeMap::from([(1, 1), (2, u64::MAX)]),
+        epoch: 77,
+        generation: 0,
+    });
+    assert_eq!(worker_b.step_once(&mut status_b), Status::Reached);
+
+    // Verify `snap/old1` and `log/<1>/1` were deleted cleanly and the new snapshot is live.
+    let objs = bucket.objects();
+    assert!(!objs.contains_key(&format!("{TEST_PREFIX}snap/old1")));
+    assert!(!objs.contains_key(&format!("{TEST_PREFIX}{}", log_key(1, 1))));
+    let head_now: Head = serde_json::from_slice(
+        &open_with(
+            &cipher,
+            &objs.get(&format!("{TEST_PREFIX}head")).unwrap().body,
+            b"head",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let snap_now = head_now.snapshot.expect("new snapshot committed");
+    assert_ne!(snap_now.key, "snap/old1");
+    assert_eq!(snap_now.covers.get(&1), Some(&1));
+    assert_eq!(snap_now.covers.get(&2), Some(&u64::MAX));
+    assert!(objs.contains_key(&format!("{TEST_PREFIX}{}", snap_now.key)));
+}

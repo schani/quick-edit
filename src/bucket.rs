@@ -73,15 +73,26 @@ impl SyncCode {
     }
 
     fn bucket(&self) -> Result<Bucket> {
+        if self.bucket.trim().is_empty()
+            || matches!(self.bucket.as_str(), "." | "..")
+            || self
+                .bucket
+                .chars()
+                .any(|c| matches!(c, '/' | '\\') || c.is_whitespace())
+        {
+            bail!("invalid sync bucket name");
+        }
+        if self.prefix.contains('\\')
+            || self.prefix.split('/').any(|s| matches!(s, "." | ".."))
+        {
+            bail!("invalid sync prefix");
+        }
         let endpoint = self.endpoint.parse().context("sync endpoint")?;
         let bucket = Bucket::new(endpoint, UrlStyle::Path, self.bucket.clone(), "auto")?;
         if !matches!(bucket.base_url().scheme(), "http" | "https")
             || bucket.base_url().host().is_none()
         {
             bail!("sync endpoint must be an http(s) URL");
-        }
-        if self.bucket.trim().is_empty() {
-            bail!("sync bucket is empty");
         }
         Ok(bucket)
     }
@@ -353,6 +364,16 @@ pub(crate) struct Head {
 }
 
 impl Head {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        let head: Self = serde_json::from_slice(bytes)?;
+        if let Some(snapshot) = &head.snapshot
+            && !is_valid_snapshot_key(&snapshot.key)
+        {
+            bail!("invalid snapshot key in head");
+        }
+        Ok(head)
+    }
+
     fn device_seq(&self, device: u64) -> u64 {
         let log_n = self.logs.get(&device).copied().unwrap_or(0);
         let snap_n = self
@@ -362,6 +383,16 @@ impl Head {
             .unwrap_or(0);
         log_n.max(snap_n)
     }
+}
+
+fn is_valid_snapshot_key(key: &str) -> bool {
+    let Some(name) = key.strip_prefix("snap/") else {
+        return false;
+    };
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name.contains('/')
+        && !name.contains('\\')
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -608,6 +639,14 @@ impl Worker {
         Ok(())
     }
 
+    fn queue_log_deletes(&mut self, device: u64, after: u64, up_to: u64) {
+        if after < up_to {
+            for k in (after + 1)..=up_to {
+                self.to_delete.push_back(log_key(device, k));
+            }
+        }
+    }
+
     fn head(&mut self) -> Result<(Head, Option<String>)> {
         if let Some((head, etag)) = &self.head {
             return Ok((head.clone(), Some(etag.clone())));
@@ -627,7 +666,7 @@ impl Worker {
                 Ok((Head::default(), None))
             }
             Got::Found(bytes, etag) => {
-                let head: Head = serde_json::from_slice(&bytes)?;
+                let head = Head::decode(&bytes)?;
                 self.head = Some((head.clone(), etag.clone()));
                 Ok((head, Some(etag)))
             }
@@ -678,7 +717,10 @@ impl Worker {
             if etag.is_none() && head.epoch == 0 {
                 head.epoch = fresh_epoch(self.epoch)?;
             }
-            let n = head.device_seq(self.device) + 1;
+            let n = head
+                .device_seq(self.device)
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("device batch sequence overflow"))?;
             // Re-PUT if the bucket was wiped (`etag.is_none()`), moved to a different epoch,
             // is a legacy `epoch == 0` bucket, or our sequence number changed; otherwise a
             // wipe between `PUT log/<dev>/1` and `PUT head` would leave a dangling `head`.
@@ -703,14 +745,10 @@ impl Worker {
                 uploaded_in_head = Some((head.epoch, n));
             }
             head.logs.insert(self.device, n);
-            let backlog: u64 = head
-                .logs
-                .iter()
-                .map(|(device, n)| {
-                    let covered = head.snapshot.as_ref().and_then(|s| s.covers.get(device));
-                    n - covered.copied().unwrap_or(0).min(*n)
-                })
-                .sum();
+            let backlog = head.logs.iter().fold(0u64, |acc, (device, n)| {
+                let covered = head.snapshot.as_ref().and_then(|s| s.covers.get(device));
+                acc.saturating_add(n - covered.copied().unwrap_or(0).min(*n))
+            });
             let epoch = head.epoch;
             if self.replace_head(head, etag)? {
                 let want_snapshot = backlog >= self.snapshot_after && !self.snapshot_wanted;
@@ -761,10 +799,8 @@ impl Worker {
                 // Queue only the logs newly covered since the snapshot we replaced.
                 let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
                 for (&device, &n) in &cur.covers {
-                    let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
-                    for k in from..=n {
-                        self.to_delete.push_back(log_key(device, k));
-                    }
+                    let prev = prev_covers.get(&device).copied().unwrap_or(0);
+                    self.queue_log_deletes(device, prev, n);
                 }
                 return Ok(());
             }
@@ -793,11 +829,9 @@ impl Worker {
                         // are cleaned up.
                         let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
                         for (&device, &n) in &covers {
-                            let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
+                            let prev = prev_covers.get(&device).copied().unwrap_or(0);
                             let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
-                            for k in from..=up_to {
-                                self.to_delete.push_back(log_key(device, k));
-                            }
+                            self.queue_log_deletes(device, prev, up_to);
                         }
                     }
                 }
@@ -835,10 +869,8 @@ impl Worker {
             }
             self.pending_snapshot = None;
             for (&device, &n) in &covers {
-                let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
-                for k in from..=n {
-                    self.to_delete.push_back(log_key(device, k));
-                }
+                let prev = old_covers.get(&device).copied().unwrap_or(0);
+                self.queue_log_deletes(device, prev, n);
             }
             if let Some(old) = old {
                 self.to_delete.push_back(old.key);
@@ -875,7 +907,7 @@ impl Worker {
                     return Ok(());
                 }
                 Got::Found(bytes, etag) => {
-                    let head: Head = serde_json::from_slice(&bytes)?;
+                    let head = Head::decode(&bytes)?;
                     self.head = Some((head.clone(), etag.clone()));
                     (head, etag)
                 }
