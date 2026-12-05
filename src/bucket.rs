@@ -556,10 +556,7 @@ impl Worker {
     }
 
     fn epoch_changed(&self, head: &Head) -> bool {
-        (self.epoch != 0 && head.epoch != self.epoch)
-            || (self.epoch == 0
-                && head.epoch != 0
-                && (self.uploaded > 0 || !self.seen.is_empty()))
+        self.epoch != 0 && head.epoch != self.epoch
     }
 
     fn rolled_back_against(&self, head: &Head) -> bool {
@@ -978,7 +975,7 @@ impl Worker {
                 },
                 Got::Missing => {
                     self.head = None;
-                    if self.epoch != 0 || self.rolled_back_against(&Head::default()) {
+                    if self.epoch != 0 {
                         self.seen.clear();
                         self.epoch = 0;
                         self.uploaded = 0;
