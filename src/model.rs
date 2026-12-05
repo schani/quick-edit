@@ -607,12 +607,12 @@ impl Model {
         self.save_state_now(cx);
     }
 
-    pub fn flush_window(&mut self, window_id: WindowId, cx: &mut App) {
+    fn flush_window_docs(&mut self, window_id: WindowId, cx: &mut App) -> bool {
         if cx.active_window().is_none() {
             self.set_sync_active(false);
         }
         let Some(window) = self.state.window(window_id) else {
-            return;
+            return false;
         };
         let saved: Vec<TabId> = window
             .tabs
@@ -625,7 +625,13 @@ impl Model {
         for id in saved {
             self.sync_changed(DocKey::Note(id), cx);
         }
-        self.save_state_now(cx);
+        true
+    }
+
+    pub fn flush_window(&mut self, window_id: WindowId, cx: &mut App) {
+        if self.flush_window_docs(window_id, cx) {
+            self.save_state_now(cx);
+        }
     }
 
     pub fn doc(&mut self, tab_id: TabId, cx: &mut App) -> Entity<Doc> {
@@ -948,7 +954,7 @@ impl Model {
     }
 
     fn archive_doc(&mut self, tab_id: TabId, cx: &mut App) {
-        self.fresh_tabs.remove(&tab_id);
+        let fresh = self.fresh_tabs.remove(&tab_id);
         let (is_empty, has_history, saved) = match self.docs.remove(&tab_id) {
             Some(doc) => doc.update(cx, |doc, cx| {
                 let saved = doc.save(cx);
@@ -958,6 +964,7 @@ impl Model {
                 };
                 (is_empty, has_history, saved)
             }),
+            None if fresh => (true, false, false),
             None => {
                 let (is_empty, has_history) = stored_doc_status(&self.store, tab_id);
                 (is_empty, has_history, false)
@@ -994,7 +1001,9 @@ impl Model {
         if self.quitting {
             return;
         }
-        self.flush_window(window_id, cx);
+        if !self.flush_window_docs(window_id, cx) {
+            return;
+        }
         let Some(window) = self.state.window(window_id) else {
             return;
         };
@@ -1013,6 +1022,9 @@ impl Model {
                     empty_tabs.push((id, doc.has_history()));
                     continue;
                 }
+            } else if self.fresh_tabs.contains(&id) {
+                empty_tabs.push((id, false));
+                continue;
             }
             unloaded.push(id);
         }

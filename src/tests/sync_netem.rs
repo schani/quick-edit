@@ -140,77 +140,86 @@ impl Device {
 
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
-            match event {
-                Event::Uploaded { seq, epoch } => {
-                    let batch = self.in_flight.pop_front().unwrap_or_default();
-                    let prev_epoch = self.epoch;
-                    let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
-                        || (prev_epoch == 0
-                            && epoch != 0
-                            && (self.uploaded > 0 || !self.seen.is_empty()))
-                        || seq <= self.uploaded;
-                    if wiped {
-                        self.epoch = epoch;
-                        self.uploaded = seq;
-                        self.seen.clear();
-                        self.known.clear();
-                        self.sent.clear();
-                        for entry in &mut self.in_flight {
-                            entry.clear();
-                        }
-                        self.enqueue_upload(DocKey::Workspace);
-                        for note_id in NOTE_IDS {
-                            self.enqueue_upload(DocKey::Note(note_id));
-                        }
-                    } else {
-                        for (key, vv) in batch {
-                            self.known.entry(key).or_default().merge(&vv);
-                        }
-                        self.uploaded = seq;
-                        if self.epoch == 0 && epoch != 0 {
-                            self.epoch = epoch;
-                        }
+            self.handle_event(event, true);
+        }
+    }
+
+    /// Handles a single worker event. Returns true if it was `Event::WantSnapshot`.
+    fn handle_event(&mut self, event: Event, auto_snapshot: bool) -> bool {
+        match event {
+            Event::Uploaded { seq, epoch } => {
+                let batch = self.in_flight.pop_front().unwrap_or_default();
+                let prev_epoch = self.epoch;
+                let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
+                    || (prev_epoch == 0
+                        && epoch != 0
+                        && (self.uploaded > 0 || !self.seen.is_empty()))
+                    || seq <= self.uploaded;
+                if wiped {
+                    self.epoch = epoch;
+                    self.uploaded = seq;
+                    self.seen.clear();
+                    self.known.clear();
+                    self.sent.clear();
+                    for entry in &mut self.in_flight {
+                        entry.clear();
                     }
-                }
-                Event::UploadDropped => {
-                    self.in_flight.pop_front();
-                }
-                Event::Remote {
-                    batches,
-                    seen,
-                    epoch,
-                    generation,
-                } => {
-                    let wiped = generation != self.generation;
-                    if wiped {
-                        self.epoch = epoch;
-                        self.uploaded = 0;
-                        self.generation = generation;
-                        self.known.clear();
-                        self.sent.clear();
-                        for entry in &mut self.in_flight {
-                            entry.clear();
-                        }
-                    } else if epoch != 0 {
+                    self.enqueue_upload(DocKey::Workspace);
+                    for note_id in NOTE_IDS {
+                        self.enqueue_upload(DocKey::Note(note_id));
+                    }
+                } else {
+                    for (key, vv) in batch {
+                        self.known.entry(key).or_default().merge(&vv);
+                    }
+                    self.uploaded = seq;
+                    if self.epoch == 0 && epoch != 0 {
                         self.epoch = epoch;
                     }
-                    self.apply_remote(batches);
-                    self.seen = seen;
-                    if wiped {
-                        self.enqueue_upload(DocKey::Workspace);
-                        for note_id in NOTE_IDS {
-                            self.enqueue_upload(DocKey::Note(note_id));
-                        }
-                    }
-                }
-                Event::WantSnapshot => {
-                    self.enqueue_snapshot();
-                }
-                Event::Status(status) => {
-                    self.last_status = Some(status);
                 }
             }
+            Event::UploadDropped => {
+                self.in_flight.pop_front();
+            }
+            Event::Remote {
+                batches,
+                seen,
+                epoch,
+                generation,
+            } => {
+                let wiped = generation != self.generation;
+                if wiped {
+                    self.epoch = epoch;
+                    self.uploaded = 0;
+                    self.generation = generation;
+                    self.known.clear();
+                    self.sent.clear();
+                    for entry in &mut self.in_flight {
+                        entry.clear();
+                    }
+                } else if epoch != 0 {
+                    self.epoch = epoch;
+                }
+                self.apply_remote(batches);
+                self.seen = seen;
+                if wiped {
+                    self.enqueue_upload(DocKey::Workspace);
+                    for note_id in NOTE_IDS {
+                        self.enqueue_upload(DocKey::Note(note_id));
+                    }
+                }
+            }
+            Event::WantSnapshot => {
+                if auto_snapshot {
+                    self.enqueue_snapshot();
+                }
+                return true;
+            }
+            Event::Status(status) => {
+                self.last_status = Some(status);
+            }
         }
+        false
     }
 
     fn note_received(&mut self, key: DocKey, range: &VersionRange) {
@@ -265,7 +274,7 @@ impl Device {
         }
     }
 
-    fn enqueue_snapshot(&mut self) {
+    fn build_snapshot_batch(&self) -> Batch {
         let mut batch = Batch::default();
         batch.0.push((
             DocKey::Workspace,
@@ -282,6 +291,11 @@ impl Device {
                 ));
             }
         }
+        batch
+    }
+
+    fn enqueue_snapshot(&mut self) {
+        let batch = self.build_snapshot_batch();
         let mut covers = self.seen.clone();
         covers.insert(self.id, self.uploaded);
         self.worker.push_command(Command::Snapshot {
@@ -4035,7 +4049,9 @@ fn hegel_netem_cancel_snapshot_unwedges_compaction(tc: TestCase) {
     );
 
     // Simulate `Model::send_snapshot` hitting a local error and sending `CancelSnapshot`.
-    a.worker.push_command(Command::CancelSnapshot);
+    a.worker.push_command(Command::CancelSnapshot {
+        generation: a.generation,
+    });
     let (st, wanted) = step_collect_want_snapshot(&mut a);
     assert_eq!(st, Status::Reached);
     assert!(!wanted);
@@ -5921,7 +5937,7 @@ fn hegel_netem_pending_causal_update_freezes_seen_and_blocks_compaction_until_re
                     remote_apply_failed,
                     "WantSnapshot must observe remote_apply_failed == true"
                 );
-                worker.push_command(Command::CancelSnapshot);
+                worker.push_command(Command::CancelSnapshot { generation: 0 });
                 cancelled_snapshot = true;
             }
             _ => {}
@@ -5954,7 +5970,7 @@ fn hegel_netem_pending_causal_update_freezes_seen_and_blocks_compaction_until_re
                 remote_apply_failed,
                 "WantSnapshot must observe remote_apply_failed == true"
             );
-            worker.push_command(Command::CancelSnapshot);
+            worker.push_command(Command::CancelSnapshot { generation: 0 });
             cancelled_snapshot = true;
         }
     }
@@ -8127,6 +8143,327 @@ fn hegel_netem_three_device_concurrent_network_impairment_with_compactions_and_w
     );
 }
 
+#[hegel::test(test_cases = 20)]
+fn hegel_netem_stale_snapshot_and_cancel_do_not_clobber_new_generation(tc: TestCase) {
+    // Regression test for cross-generation `snapshot_wanted` clobber:
+    // If a stale `Command::Snapshot { generation: 0 }` or `Command::CancelSnapshot { generation: 0 }`
+    // arrives *after* a wipe has bumped the worker to `generation: 1` and `generation: 1` has
+    // already emitted `Event::WantSnapshot`, the stale command must NOT clear `snapshot_wanted`
+    // (which would otherwise cause a spurious duplicate `Event::WantSnapshot` on the next upload).
+    let seed = tc.draw(gs::integers::<u64>());
+    let send_stale_snapshot = tc.draw(gs::booleans());
+    let pre_wipe_text = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
+            .min_size(1)
+            .max_size(12),
+    );
+    let post_wipe_a = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
+            .min_size(1)
+            .max_size(12),
+    );
+    let post_wipe_b = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
+            .min_size(1)
+            .max_size(12),
+    );
+    let post_wipe_c = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
+            .min_size(1)
+            .max_size(12),
+    );
+    let post_wipe_d = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
+            .min_size(1)
+            .max_size(12),
+    );
 
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed, 2);
+    let mut b = Device::new(2, &bucket, seed ^ 0xBEEF, 2);
 
+    let step_want_snapshot = |dev: &mut Device| -> (Status, usize) {
+        let st = dev.worker.step_once(&mut dev.worker_status);
+        dev.last_status = Some(st.clone());
+        let mut wants = 0usize;
+        while let Ok(ev) = dev.events.try_recv() {
+            if dev.handle_event(ev, false) {
+                wants += 1;
+            }
+        }
+        (st, wants)
+    };
+
+    // Generation 0: upload 2 batches so `a` hits `snapshot_after = 2` and receives WantSnapshot.
+    a.notes[&1].get_text("text").insert(0, &pre_wipe_text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(step_want_snapshot(&mut a), (Status::Reached, 0));
+
+    a.notes[&2].get_text("text").insert(0, "gen0-second").unwrap();
+    a.notes[&2].commit();
+    a.enqueue_upload(DocKey::Note(2));
+    assert_eq!(step_want_snapshot(&mut a), (Status::Reached, 1));
+
+    // Capture a stale generation-0 snapshot payload before the wipe happens.
+    let stale_epoch = a.epoch;
+    let mut stale_covers = a.seen.clone();
+    stale_covers.insert(a.id, a.uploaded);
+    let stale_batch = a.build_snapshot_batch();
+    assert_eq!(a.generation, 0);
+
+    // Wipe the bucket and let `b` establish a fresh epoch.
+    bucket.clear_objects();
+    b.notes[&3].get_text("text").insert(0, "fresh-epoch").unwrap();
+    b.notes[&3].commit();
+    b.enqueue_upload(DocKey::Note(3));
+    assert_eq!(b.step(), Status::Reached);
+
+    // `a` polls, detects the wipe, and advances to generation 1.
+    assert_eq!(step_want_snapshot(&mut a), (Status::Reached, 0));
+    assert_eq!(a.generation, 1);
+
+    // In generation 1, `a` uploads 2 edits so `backlog >= 2` and `snapshot_wanted` becomes true.
+    a.notes[&1].get_text("text").insert(0, &post_wipe_a).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(step_want_snapshot(&mut a), (Status::Reached, 1));
+
+    // Now inject the stale generation-0 command (`Snapshot` or `CancelSnapshot`)!
+    if send_stale_snapshot {
+        a.worker.push_command(Command::Snapshot {
+            batch: stale_batch,
+            covers: stale_covers,
+            epoch: stale_epoch,
+            generation: 0,
+        });
+    } else {
+        a.worker
+            .push_command(Command::CancelSnapshot { generation: 0 });
+    }
+    assert_eq!(step_want_snapshot(&mut a), (Status::Reached, 0));
+
+    // Upload another generation-1 edit: MUST NOT emit a duplicate WantSnapshot because
+    // generation 1's snapshot request is still pending!
+    a.notes[&1].get_text("text").insert(0, &post_wipe_b).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    let (st, wants) = step_want_snapshot(&mut a);
+    assert_eq!(st, Status::Reached);
+    assert_eq!(
+        wants, 0,
+        "stale gen-0 Snapshot/CancelSnapshot must not clear gen-1 snapshot_wanted"
+    );
+
+    // Now send a genuine generation-1 CancelSnapshot and verify a subsequent upload DOES ask again.
+    a.worker
+        .push_command(Command::CancelSnapshot { generation: 1 });
+    assert_eq!(step_want_snapshot(&mut a), (Status::Reached, 0));
+
+    a.notes[&2].get_text("text").insert(0, &post_wipe_c).unwrap();
+    a.notes[&2].commit();
+    a.enqueue_upload(DocKey::Note(2));
+    let (st, wants) = step_want_snapshot(&mut a);
+    assert_eq!(st, Status::Reached);
+    assert_eq!(
+        wants, 1,
+        "genuine gen-1 CancelSnapshot must allow subsequent gen-1 upload to emit WantSnapshot"
+    );
+
+    // Fulfill the generation-1 snapshot, add one more edit, and verify full convergence + clean bucket.
+    a.enqueue_snapshot();
+    assert_eq!(step_want_snapshot(&mut a), (Status::Reached, 0));
+
+    b.notes[&3].get_text("text").insert(0, &post_wipe_d).unwrap();
+    b.notes[&3].commit();
+    b.enqueue_upload(DocKey::Note(3));
+
+    for _ in 0..8 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+    }
+
+    assert_eq!(a.epoch, b.epoch);
+    for &id in &NOTE_IDS {
+        assert_eq!(a.note_text(id), b.note_text(id), "note {id} must converge");
+    }
+    let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_objs, expected_objs,
+        "bucket must have zero leaked objects after stale gen-0 snapshot/cancel"
+    );
+}
+
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_mixed_stale_generation_commands_under_drop_after_commit(tc: TestCase) {
+    // Stress-test a queued mix of stale generation-0 `Upload`, `Snapshot`, and `CancelSnapshot`
+    // commands interleaved with post-wipe generation-1 commands under `tokio-netem` TCP slicing,
+    // transient 503s, and `DropAfterCommit` on `PUT log`, `PUT snap`, and `PUT head`.
+    // Verifies 1-to-1 `in_flight` / `UploadDropped` accounting, zero leaked objects, and full
+    // multi-device convergence including a fresh joiner.
+    let seed = tc.draw(gs::integers::<u64>());
+    let fault_choice = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let slice_bytes = tc.draw(gs::integers::<usize>().min_value(17).max_value(64));
+    let gen0_text = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz")
+            .min_size(1)
+            .max_size(10),
+    );
+    let gen1_a = tc.draw(
+        gs::text()
+            .alphabet("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            .min_size(1)
+            .max_size(10),
+    );
+    let gen1_b = tc.draw(
+        gs::text()
+            .alphabet("0123456789")
+            .min_size(1)
+            .max_size(10),
+    );
+
+    let bucket = S3Bucket::start();
+    let mut a = Device::new(1, &bucket, seed, 2);
+    let mut b = Device::new(2, &bucket, seed ^ 0x5A5A, 2);
+
+    a.link.slice_bytes.set(slice_bytes);
+    b.link.slice_bytes.set(slice_bytes);
+
+    // Generation 0: both devices upload so epoch is established and `a` has a valid gen-0 snapshot.
+    a.notes[&1].get_text("text").insert(0, &gen0_text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Reached);
+
+    b.notes[&2].get_text("text").insert(0, "b-gen0").unwrap();
+    b.notes[&2].commit();
+    b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(a.step(), Status::Reached);
+
+    let stale_epoch = a.epoch;
+    let mut stale_covers = a.seen.clone();
+    stale_covers.insert(a.id, a.uploaded);
+    let stale_snap = a.build_snapshot_batch();
+    let stale_upload_doc = LoroDoc::new();
+    stale_upload_doc.set_peer_id(999).unwrap();
+    stale_upload_doc.get_text("text").insert(0, "stale").unwrap();
+    stale_upload_doc.commit();
+    let stale_upload_bytes = stale_upload_doc.export(ExportMode::all_updates()).unwrap();
+
+    // Wipe the bucket and let `b` establish a brand-new epoch.
+    bucket.clear_objects();
+    b.notes[&2].get_text("text").insert(0, &gen1_b).unwrap();
+    b.notes[&2].commit();
+    b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(b.step(), Status::Reached);
+
+    // Queue a stale gen-0 Upload BEFORE `a` discovers the wipe (like the UI queuing an edit
+    // concurrently with a remote wipe). Track it in `a.in_flight` just like `Session`.
+    a.in_flight.push_back(vec![]);
+    a.worker.push_command(Command::Upload {
+        batch: Batch(vec![(DocKey::Note(3), stale_upload_bytes.clone())]),
+        generation: 0,
+    });
+    a.worker.push_command(Command::Snapshot {
+        batch: stale_snap.clone(),
+        covers: stale_covers.clone(),
+        epoch: stale_epoch,
+        generation: 0,
+    });
+    a.worker
+        .push_command(Command::CancelSnapshot { generation: 0 });
+
+    // Inject a DropAfterCommit or 503 fault during post-wipe recovery & compaction!
+    match fault_choice {
+        0 => bucket.inject_fault(ServerFault::DropAfterCommit {
+            key_prefix: format!("{TEST_PREFIX}log/"),
+        }),
+        1 => bucket.inject_fault(ServerFault::DropAfterCommit {
+            key_prefix: format!("{TEST_PREFIX}head"),
+        }),
+        _ => bucket.inject_fault(ServerFault::HttpStatus {
+            method: Some("PUT"),
+            key_prefix: format!("{TEST_PREFIX}snap/"),
+            status: 503,
+        }),
+    }
+
+    // Step `a` through wipe detection, stale command dropping, and re-upload of local docs.
+    for _ in 0..8 {
+        let _ = a.step();
+    }
+    assert!(
+        a.generation >= 1,
+        "device `a` must detect the wipe and advance generation"
+    );
+
+    // Enqueue a genuine gen-1 edit + another late stale gen-0 Snapshot & Upload (testing
+    // generation mismatch after generation 1 is already active).
+    a.notes[&1].get_text("text").insert(0, &gen1_a).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    a.in_flight.push_back(vec![]);
+    a.worker.push_command(Command::Upload {
+        batch: Batch(vec![(DocKey::Note(3), stale_upload_bytes)]),
+        generation: 0,
+    });
+    a.worker.push_command(Command::Snapshot {
+        batch: stale_snap,
+        covers: stale_covers,
+        epoch: stale_epoch,
+        generation: 0,
+    });
+
+    bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+    });
+
+    // Drive both devices to quiescence and clear TCP slicing only for final verification check.
+    for _ in 0..16 {
+        let _ = a.step();
+        let _ = b.step();
+    }
+    bucket.clear_faults();
+    for _ in 0..6 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+    }
+
+    assert_eq!(
+        a.in_flight.len(),
+        0,
+        "in_flight accounting must remain balanced (1-to-1 UploadDropped for dropped gen-0 uploads)"
+    );
+    assert_eq!(b.in_flight.len(), 0);
+    assert_eq!(a.worker.pending_len(), 0);
+    assert_eq!(b.worker.pending_len(), 0);
+
+    // Fresh joiner must converge identically with both devices.
+    let mut joiner = Device::new(3, &bucket, seed ^ 0xCAFE, 2);
+    for _ in 0..4 {
+        assert_eq!(joiner.step(), Status::Reached);
+    }
+
+    assert_eq!(a.epoch, b.epoch);
+    assert_eq!(a.epoch, joiner.epoch);
+    for &id in &NOTE_IDS {
+        assert_eq!(a.note_text(id), b.note_text(id), "a vs b note {id}");
+        assert_eq!(a.note_text(id), joiner.note_text(id), "a vs joiner note {id}");
+    }
+
+    let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_objs, expected_objs,
+        "bucket must have zero leaked objects after mixed stale-generation commands + DropAfterCommit"
+    );
+}
 

@@ -3497,10 +3497,13 @@ fn hegel_title_of_sanitizes_control_chars_and_bare_cr(tc: TestCase) {
     );
     if raw
         .chars()
-        .all(|c| c == '#' || c.is_whitespace() || c.is_control())
+        .all(|c| c.is_whitespace() || c.is_control())
     {
         assert!(title.is_empty());
     }
+    // Leading Markdown heading markers are stripped, while hashes in heading content stay.
+    assert_eq!(title_of("  ###  \r\n"), "");
+    assert_eq!(title_of("# #todo"), "#todo");
     // Bare CR separates lines cleanly and never leaks into the title.
     assert_eq!(title_of("\0\x07\r## Hello\x1bWorld\rSecond"), "Hello World");
 }
@@ -4604,6 +4607,395 @@ fn hegel_build_snapshot_batch_merges_open_closed_archived_and_rejects_corrupt(tc
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[hegel::test(test_cases = 20)]
+fn hegel_store_concurrent_write_doc_archive_unarchive_and_snapshot_batch(tc: TestCase) {
+    // Stress-test lock-free `Store::write_doc` (temp file + fsync outside `doc_moves`,
+    // rename inside `doc_moves.write()`) concurrently with `archive_doc`, `unarchive_doc`,
+    // `read_doc`, and `build_snapshot_batch` across multiple threads.
+    let seed = tc.draw(gs::integers::<u64>());
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let num_threads = 4usize;
+    let ops_per_thread = tc.draw(gs::integers::<usize>().min_value(8).max_value(20));
 
+    // Pre-generate deterministic operation schedules per thread (Hegel TestCase isn't Sync).
+    let mut schedules: Vec<Vec<(u8, u64, String)>> = Vec::with_capacity(num_threads);
+    for t in 0..num_threads {
+        let mut ops = Vec::with_capacity(ops_per_thread);
+        for i in 0..ops_per_thread {
+            let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(4));
+            let note_id = tc.draw(gs::integers::<u64>().min_value(1).max_value(4));
+            let payload = format!("t{t}-op{i}-n{note_id}");
+            ops.push((kind, note_id, payload));
+        }
+        schedules.push(ops);
+    }
 
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-hegel-conc-store-{}-{seed:016x}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = crate::store::Store::open_for_test(dir.clone(), key).expect("open store");
 
+    // Seed each note with a valid initial Loro snapshot.
+    for id in 1u64..=4 {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1000 + id).unwrap();
+        doc.get_text("text").insert(0, &format!("init-{id}")).unwrap();
+        doc.commit();
+        store
+            .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+            .expect("seed write_doc");
+    }
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(num_threads));
+    std::thread::scope(|s| {
+        for (t_idx, ops) in schedules.into_iter().enumerate() {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            s.spawn(move || {
+                barrier.wait();
+                for (op_idx, (kind, note_id, payload)) in ops.into_iter().enumerate() {
+                    match kind {
+                        0 => {
+                            let doc = LoroDoc::new();
+                            doc.set_peer_id(
+                                ((t_idx as u64 + 1) * 10_000) + (op_idx as u64 * 10) + note_id,
+                            )
+                            .unwrap();
+                            doc.get_text("text").insert(0, &payload).unwrap();
+                            doc.commit();
+                            let bytes = doc.export(ExportMode::Snapshot).unwrap();
+                            store.write_doc(note_id, &bytes).expect("concurrent write_doc");
+                        }
+                        1 => {
+                            store.archive_doc(note_id).expect("concurrent archive_doc");
+                        }
+                        2 => {
+                            store
+                                .unarchive_doc(note_id)
+                                .expect("concurrent unarchive_doc");
+                        }
+                        3 => {
+                            let bytes = store
+                                .read_doc(note_id)
+                                .expect("concurrent read_doc")
+                                .expect("seeded note must remain readable across moves");
+                            let doc = LoroDoc::new();
+                            doc.import(&bytes).expect("valid Loro snapshot on concurrent read");
+                            assert!(!doc.get_text("text").to_string().is_empty());
+                        }
+                        _ => {
+                            let batch = crate::model::build_snapshot_batch(
+                                &store,
+                                &std::collections::HashSet::new(),
+                                Vec::new(),
+                            )
+                            .expect("concurrent build_snapshot_batch");
+                            let mut seen = std::collections::HashSet::new();
+                            for (dk, bytes) in batch.0 {
+                                assert!(
+                                    seen.insert(dk),
+                                    "duplicate key {dk:?} in concurrent snapshot batch"
+                                );
+                                let doc = LoroDoc::new();
+                                doc.import(&bytes)
+                                    .expect("valid Loro snapshot in concurrent batch");
+                            }
+                            for id in 1u64..=4 {
+                                assert!(
+                                    seen.contains(&DocKey::Note(id)),
+                                    "seeded note {id} missing from concurrent snapshot batch"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Post-conditions:
+    // 1. Zero leaked temp files in root, docs/, or archive/.
+    for subdir in [dir.clone(), dir.join("docs"), dir.join("archive")] {
+        for entry in std::fs::read_dir(&subdir).expect("read_dir") {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.contains(".tmp"),
+                "leaked temp file {name} in {}",
+                subdir.display()
+            );
+        }
+    }
+
+    // 2. Every seeded note exists in *exactly one* of docs/ or archive/ and decodes cleanly.
+    for id in 1u64..=4 {
+        let in_docs = dir.join("docs").join(format!("{id}.qe")).exists();
+        let in_arch = dir.join("archive").join(format!("{id}.qe")).exists();
+        assert!(
+            in_docs ^ in_arch,
+            "note {id} must live in exactly one directory (docs={in_docs}, archive={in_arch})"
+        );
+        let bytes = store.read_doc(id).unwrap().unwrap();
+        let doc = LoroDoc::new();
+        doc.import(&bytes).expect("final read_doc decodes cleanly");
+        assert!(!doc.get_text("text").to_string().is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[hegel::test(test_cases = 40)]
+fn hegel_sync_code_endpoint_parsing_edge_cases(tc: TestCase) {
+    let host = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
+            .min_size(1)
+            .max_size(12),
+    );
+    let port = tc.draw(gs::integers::<u16>().min_value(1).max_value(65535));
+    let bucket = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789-")
+            .min_size(1)
+            .max_size(16),
+    );
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+
+    let valid_endpoints = [
+        format!("http://[::1]:{port}"),
+        format!("https://[2001:db8::1]:{port}/s3/path"),
+        format!("HTTP://{host}.example.com:{port}"),
+        format!("HTTPS://{host}.example.com"),
+        format!("https://{host}.example.com/path/@ok-in-path"),
+        format!("https://{host}.example.com///"),
+    ];
+    for ep in &valid_endpoints {
+        let code = SyncCode::for_test(ep.clone(), bucket.clone(), "qe/".into(), key);
+        let parsed = SyncCode::parse(&code.encode());
+        assert!(
+            parsed.is_ok(),
+            "expected valid endpoint {ep:?} to succeed, got {:?}",
+            parsed.err()
+        );
+    }
+
+    let invalid_cases = [
+        (format!("https://user@{host}.example.com"), bucket.as_str()),
+        (
+            format!("http://user:pass@{host}.example.com:{port}"),
+            bucket.as_str(),
+        ),
+        (format!("https://user@[::1]:{port}"), bucket.as_str()),
+        (format!("https://{host}.example.com?foo=bar"), bucket.as_str()),
+        (format!("https://{host}.example.com#frag"), bucket.as_str()),
+        (format!("ftp://{host}.example.com"), bucket.as_str()),
+        (format!("file:///{host}"), bucket.as_str()),
+        (format!("http:///{host}.example.com"), bucket.as_str()),
+        (format!("http://:{port}"), bucket.as_str()),
+        (format!("http://{host}.example.com:70000"), bucket.as_str()),
+        (format!("https://{host}.example.com"), ""),
+        (format!("https://{host}.example.com"), "bad/bucket"),
+    ];
+    for (ep, b) in invalid_cases {
+        let code = SyncCode::for_test(ep.clone(), b.to_string(), "qe/".into(), key);
+        assert!(
+            SyncCode::parse(&code.encode()).is_err(),
+            "expected invalid endpoint={ep:?}, bucket={b:?} to be rejected"
+        );
+    }
+}
+
+#[hegel::test(test_cases = 40)]
+fn hegel_workspace_update_arbitrary_permutations_and_idempotency(tc: TestCase) {
+    let mut ws = Workspace::load(None).expect("fresh workspace");
+    ws.doc().set_peer_id(77).unwrap();
+
+    let mut next_win_id = 1u64;
+    let mut next_tab_id = 100u64;
+
+    let initial_windows = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let mut state = State::default();
+    for _ in 0..initial_windows {
+        let win_id = next_win_id;
+        next_win_id += 1;
+        let tab_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+        let mut tabs = Vec::with_capacity(tab_count);
+        for _ in 0..tab_count {
+            let id = next_tab_id;
+            next_tab_id += 1;
+            tabs.push(TabState {
+                id,
+                title: format!("tab-{id}"),
+                ..Default::default()
+            });
+        }
+        let active_tab = tabs[0].id;
+        state.windows.push(WindowState {
+            id: win_id,
+            tabs,
+            active_tab,
+            open: tc.draw(gs::booleans()),
+            bounds: None,
+            last_activated: win_id,
+        });
+    }
+
+    let check_projection_and_idempotency = |ws: &mut Workspace, state: &State| {
+        ws.update(state).expect("workspace update");
+        let projected = ws.project(State::default());
+
+        let expected_windows: std::collections::BTreeMap<u64, Vec<u64>> = state
+            .windows
+            .iter()
+            .map(|w| (w.id, w.tabs.iter().map(|t| t.id).collect()))
+            .collect();
+        let actual_windows: std::collections::BTreeMap<u64, Vec<u64>> = projected
+            .windows
+            .iter()
+            .map(|w| (w.id, w.tabs.iter().map(|t| t.id).collect()))
+            .collect();
+        assert_eq!(
+            actual_windows, expected_windows,
+            "projected windows/tabs order must match State exactly"
+        );
+
+        let expected_archived: std::collections::BTreeMap<u64, u64> = state
+            .archived
+            .iter()
+            .map(|a| (a.id, a.archived_at))
+            .collect();
+        let actual_archived: std::collections::BTreeMap<u64, u64> = projected
+            .archived
+            .iter()
+            .map(|a| (a.id, a.archived_at))
+            .collect();
+        assert_eq!(actual_archived, expected_archived);
+
+        // Second identical `update` must be a strict no-op (zero new Loro ops).
+        let vv_before = ws.doc().oplog_vv();
+        ws.update(state).expect("idempotent workspace update");
+        let vv_after = ws.doc().oplog_vv();
+        assert_eq!(
+            vv_before, vv_after,
+            "idempotent Workspace::update must emit zero new Loro ops"
+        );
+    };
+
+    check_projection_and_idempotency(&mut ws, &state);
+
+    let rounds = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    for round in 0..rounds {
+        // Randomly permute windows order (Fisher-Yates).
+        for i in (1..state.windows.len()).rev() {
+            let j = tc.draw(gs::integers::<usize>().min_value(0).max_value(i));
+            state.windows.swap(i, j);
+        }
+        // Randomly permute tabs within each window and toggle open.
+        for w in &mut state.windows {
+            for i in (1..w.tabs.len()).rev() {
+                let j = tc.draw(gs::integers::<usize>().min_value(0).max_value(i));
+                w.tabs.swap(i, j);
+            }
+            if tc.draw(gs::booleans()) {
+                w.open = !w.open;
+            }
+        }
+        // Move a tab across windows if >= 2 windows.
+        if state.windows.len() >= 2 {
+            let src = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(state.windows.len() - 1),
+            );
+            let dst = (src + 1) % state.windows.len();
+            if state.windows[src].tabs.len() > 1 {
+                let idx = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(state.windows[src].tabs.len() - 1),
+                );
+                let tab = state.windows[src].tabs.remove(idx);
+                let dst_pos = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(state.windows[dst].tabs.len()),
+                );
+                state.windows[dst].tabs.insert(dst_pos, tab);
+            }
+        }
+        // Occasionally add a new tab, archive an existing tab, or add a window.
+        let extra = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+        match extra {
+            0 => {
+                let id = next_tab_id;
+                next_tab_id += 1;
+                let w = &mut state.windows[0];
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(w.tabs.len()));
+                w.tabs.insert(
+                    pos,
+                    TabState {
+                        id,
+                        title: format!("tab-{id}"),
+                        ..Default::default()
+                    },
+                );
+            }
+            1 => {
+                if let Some(w) = state.windows.iter_mut().find(|w| w.tabs.len() > 1) {
+                    let idx = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(w.tabs.len() - 1),
+                    );
+                    let removed = w.tabs.remove(idx);
+                    state.archived.push(ArchivedTab {
+                        id: removed.id,
+                        archived_at: 1000 + round as u64,
+                    });
+                }
+            }
+            2 if state.windows.len() < 5 => {
+                let win_id = next_win_id;
+                next_win_id += 1;
+                let tab_id = next_tab_id;
+                next_tab_id += 1;
+                state.windows.push(WindowState {
+                    id: win_id,
+                    tabs: vec![TabState {
+                        id: tab_id,
+                        title: format!("tab-{tab_id}"),
+                        ..Default::default()
+                    }],
+                    active_tab: tab_id,
+                    open: true,
+                    bounds: None,
+                    last_activated: win_id,
+                });
+            }
+            _ => {
+                if !state.archived.is_empty() {
+                    let idx = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(state.archived.len() - 1),
+                    );
+                    let restored = state.archived.remove(idx);
+                    state.windows[0].tabs.push(TabState {
+                        id: restored.id,
+                        title: format!("restored-{}", restored.id),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        for w in &mut state.windows {
+            if !w.tabs.iter().any(|t| t.id == w.active_tab) {
+                w.active_tab = w.tabs[0].id;
+            }
+        }
+
+        check_projection_and_idempotency(&mut ws, &state);
+    }
+}

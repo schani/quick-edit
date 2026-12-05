@@ -631,8 +631,9 @@ impl Model {
         let Some(session) = &self.sync else {
             return;
         };
+        let generation = session.generation;
         if session.remote_apply_failed {
-            session.sync.send(Command::CancelSnapshot);
+            session.sync.send(Command::CancelSnapshot { generation });
             return;
         }
         let open_ids: HashSet<u64> = self.docs.keys().copied().collect();
@@ -652,7 +653,7 @@ impl Model {
             Err(err) => {
                 log::error!("sync: building snapshot: {err:#}");
                 if let Some(session) = &self.sync {
-                    session.sync.send(Command::CancelSnapshot);
+                    session.sync.send(Command::CancelSnapshot { generation });
                 }
                 return;
             }
@@ -663,7 +664,6 @@ impl Model {
         let mut covers = session.state.seen.clone();
         covers.insert(session.state.device, session.state.uploaded);
         let epoch = session.state.epoch;
-        let generation = session.generation;
         let store = self.store.clone();
         session.snapshot_task = Some(cx.spawn(async move |cx| {
             let result = cx
@@ -681,7 +681,7 @@ impl Model {
                         return;
                     }
                     if session.remote_apply_failed {
-                        session.sync.send(Command::CancelSnapshot);
+                        session.sync.send(Command::CancelSnapshot { generation });
                         return;
                     }
                     match result {
@@ -695,7 +695,7 @@ impl Model {
                         }
                         Err(err) => {
                             log::error!("sync: building snapshot: {err:#}");
-                            session.sync.send(Command::CancelSnapshot);
+                            session.sync.send(Command::CancelSnapshot { generation });
                         }
                     }
                 });

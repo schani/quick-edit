@@ -221,7 +221,9 @@ pub enum Command {
         generation: u64,
     },
     /// Building a requested snapshot failed locally; allow future uploads to ask again.
-    CancelSnapshot,
+    CancelSnapshot {
+        generation: u64,
+    },
     /// Whether the app is in front, which polls more often.
     Active(bool),
 }
@@ -677,15 +679,16 @@ impl Worker {
                         if let Some(pending) = self.pending_snapshot.take() {
                             self.to_delete.push_back(PendingDelete::Snapshot(pending.key));
                         }
-                        self.snapshot_wanted = false;
                     } else {
                         self.snapshot(batch.encode(), covers.clone(), *epoch)?;
                         self.pending_snapshot = None;
                         self.snapshot_wanted = false;
                     }
                 }
-                Command::CancelSnapshot => {
-                    self.snapshot_wanted = false;
+                Command::CancelSnapshot { generation } => {
+                    if *generation == self.generation {
+                        self.snapshot_wanted = false;
+                    }
                 }
                 Command::Active(_) => {}
             }
