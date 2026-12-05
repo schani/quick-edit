@@ -1504,15 +1504,17 @@ fn store_aad_isolation_and_corrupt_file_recovery(tc: TestCase) {
     let _ = std::fs::remove_file(dir.join("docs").join(format!("{id1}.qe")));
     std::fs::write(dir.join("docs").join(format!("{corrupt_id}.qe")), b"corrupt-note").unwrap();
     store.convert_docs(note_from_text).unwrap();
+    let mut expected_text = plain_text.clone();
+    text::LineEnding::normalize(&mut expected_text);
     let migrated = store.read_doc(mig_id).unwrap().unwrap();
     let doc = LoroDoc::new();
     doc.import(&migrated).unwrap();
-    assert_eq!(doc.get_text("text").to_string(), plain_text);
+    assert_eq!(doc.get_text("text").to_string(), expected_text);
     // Second migration pass must be a no-op.
     store.convert_docs(note_from_text).unwrap();
     let doc2 = LoroDoc::new();
     doc2.import(&store.read_doc(mig_id).unwrap().unwrap()).unwrap();
-    assert_eq!(doc2.get_text("text").to_string(), plain_text);
+    assert_eq!(doc2.get_text("text").to_string(), expected_text);
     let _ = std::fs::remove_file(dir.join("docs").join(format!("{corrupt_id}.qe")));
 
     // 5. If both `docs/{id}.qe` and `archive/{id}.qe` somehow exist simultaneously,
@@ -3990,5 +3992,86 @@ fn hegel_byte_edits_and_coalescing_match_loro_diff_on_concurrent_utf8(tc: TestCa
         "byte_edits + coalescing must match LoroText exactly after concurrent UTF-8 merges"
     );
 }
+
+/// Property test: `bucket::transient` must treat permanent `ureq::Error` variants (oversized
+/// response headers, body limit exceeded, bad URI, invalid proxy URL, redirect errors, HTTPS/TLS
+/// requirement errors, and non-transient HTTP 4xx status codes) as non-transient (`Status::Failed`),
+/// while keeping network/timeout/5xx/408/409/429 errors transient (`Status::Unreachable`), even
+/// when wrapped in `anyhow::Error::context`.
+#[hegel::test(test_cases = 60)]
+fn hegel_transient_error_classification_separates_permanent_ureq_and_http_errors(tc: TestCase) {
+    let status = tc.draw(gs::integers::<u16>().min_value(100).max_value(599));
+    let header_size = tc.draw(gs::integers::<usize>().min_value(65_537).max_value(200_000));
+    let body_limit = tc.draw(gs::integers::<u64>().min_value(1).max_value(10_000_000));
+    let wrap_context = tc.draw(gs::booleans());
+
+    let check = |err: ureq::Error, expected_transient: bool, label: &str| {
+        let err = if wrap_context {
+            anyhow::Error::from(err).context("reading head")
+        } else {
+            anyhow::Error::from(err)
+        };
+        assert_eq!(
+            crate::bucket::transient(&err),
+            expected_transient,
+            "unexpected transient classification for {label} (wrap_context={wrap_context})"
+        );
+    };
+
+    // Permanent / misconfiguration / size-limit ureq errors must NOT be masked as "Offline".
+    check(ureq::Error::BadUri("not a uri".into()), false, "BadUri");
+    check(ureq::Error::InvalidProxyUrl, false, "InvalidProxyUrl");
+    check(
+        ureq::Error::LargeResponseHeader(header_size, 65_536),
+        false,
+        "LargeResponseHeader",
+    );
+    check(
+        ureq::Error::BodyExceedsLimit(body_limit),
+        false,
+        "BodyExceedsLimit",
+    );
+    check(ureq::Error::TooManyRedirects, false, "TooManyRedirects");
+    check(ureq::Error::RedirectFailed, false, "RedirectFailed");
+    check(
+        ureq::Error::RequireHttpsOnly("http://example.com".into()),
+        false,
+        "RequireHttpsOnly",
+    );
+    check(ureq::Error::TlsRequired, false, "TlsRequired");
+
+    // Transient transport / network errors must stay classified as transient.
+    check(
+        ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        )),
+        true,
+        "Io(ConnectionReset)",
+    );
+    check(ureq::Error::HostNotFound, true, "HostNotFound");
+    check(ureq::Error::ConnectionFailed, true, "ConnectionFailed");
+    check(
+        ureq::Error::Timeout(ureq::Timeout::Global),
+        true,
+        "Timeout(Global)",
+    );
+    check(
+        ureq::Error::ConnectProxyFailed("502".into()),
+        true,
+        "ConnectProxyFailed",
+    );
+    check(ureq::Error::Tls("handshake"), true, "Tls");
+
+    // `StatusCode(code)` must match the exact transient HTTP status policy (5xx, 408, 409, 429).
+    let expected_status_transient =
+        status >= 500 || status == 408 || status == 409 || status == 429;
+    check(
+        ureq::Error::StatusCode(status),
+        expected_status_transient,
+        &format!("StatusCode({status})"),
+    );
+}
+
 
 

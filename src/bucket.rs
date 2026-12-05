@@ -1283,13 +1283,33 @@ impl std::fmt::Display for Transient {
 
 impl std::error::Error for Transient {}
 
+fn transient_http_status(status: u16) -> bool {
+    status >= 500 || status == 408 || status == 409 || status == 429
+}
+
+fn transient_ureq(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::StatusCode(code) => transient_http_status(*code),
+        ureq::Error::Http(_)
+        | ureq::Error::BadUri(_)
+        | ureq::Error::RedirectFailed
+        | ureq::Error::InvalidProxyUrl
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::TooManyRedirects
+        | ureq::Error::RequireHttpsOnly(_)
+        | ureq::Error::LargeResponseHeader(_, _)
+        | ureq::Error::TlsRequired => false,
+        _ => true,
+    }
+}
+
 /// Whether `err` may pass by itself: the bucket didn't answer, or failed on its side.
-fn transient(err: &anyhow::Error) -> bool {
+pub(crate) fn transient(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
-        e.is::<ureq::Error>()
+        e.downcast_ref::<ureq::Error>().is_some_and(transient_ureq)
             || e.is::<Transient>()
             || e.downcast_ref::<HttpStatus>()
-                .is_some_and(|s| s.0 >= 500 || s.0 == 408 || s.0 == 409 || s.0 == 429)
+                .is_some_and(|s| transient_http_status(s.0))
     })
 }
 

@@ -100,6 +100,16 @@ pub enum ServerFault {
         status: u16,
         location: String,
     },
+    /// Return a response with >64 KiB of HTTP headers, triggering `ureq::Error::LargeResponseHeader`.
+    OversizedHeaders {
+        method: Option<&'static str>,
+        key_prefix: String,
+    },
+    /// Return a one-shot S3 `404 <Code>NoSuchBucket</Code>` response for a matching request.
+    NoSuchBucket {
+        method: Option<&'static str>,
+        key_prefix: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -517,6 +527,14 @@ async fn handle_s3_conn(
                 method: m,
                 key_prefix,
                 ..
+            }
+            | ServerFault::OversizedHeaders {
+                method: m,
+                key_prefix,
+            }
+            | ServerFault::NoSuchBucket {
+                method: m,
+                key_prefix,
             } => m.is_none_or(|expected| expected == method) && key.starts_with(key_prefix),
             ServerFault::DropAfterCommit { key_prefix }
             | ServerFault::BeforePut { key_prefix, .. } => {
@@ -539,6 +557,22 @@ async fn handle_s3_conn(
     }) = fault
     {
         return write_redirect(&mut stream, status, &location).await;
+    }
+    if let Some(ServerFault::OversizedHeaders { .. }) = fault {
+        let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+        let pad = "a".repeat(1024);
+        for i in 0..72 {
+            resp.push_str(&format!("X-Pad-{i}: {pad}\r\n"));
+        }
+        resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+        return Ok(());
+    }
+    if let Some(ServerFault::NoSuchBucket { .. }) = fault {
+        let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>";
+        return write_response(&mut stream, 404, None, body).await;
     }
     if let Some(ServerFault::Truncate404Body { .. }) = fault {
         let full = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\

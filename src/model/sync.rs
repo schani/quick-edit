@@ -465,7 +465,9 @@ impl Model {
             let result = match self.docs.get(&id) {
                 Some(doc) => doc.update(cx, |doc, cx| doc.apply_remote(&updates, cx)),
                 None => {
-                    let result = self.apply_to_stored_note(id, &updates);
+                    let result = self
+                        .apply_to_stored_note(id, &updates)
+                        .map(|(range, has_pending)| (range, has_pending, false));
                     if result.is_ok() && !self.store.doc_is_empty(id) {
                         self.fresh_tabs.remove(&id);
                     }
@@ -473,8 +475,11 @@ impl Model {
                 }
             };
             match result {
-                Ok((range, has_pending)) => {
+                Ok((range, has_pending, saved_local)) => {
                     self.note_received(DocKey::Note(id), &range);
+                    if saved_local {
+                        self.sync_changed(DocKey::Note(id), cx);
+                    }
                     if has_pending {
                         all_ok = false;
                     }
@@ -602,8 +607,10 @@ impl Model {
             .filter(|id| !live.contains(id))
             .collect();
         for id in gone {
-            if let Some(doc) = self.docs.remove(&id) {
-                doc.update(cx, |doc, cx| doc.save(cx));
+            if let Some(doc) = self.docs.remove(&id)
+                && doc.update(cx, |doc, cx| doc.save(cx))
+            {
+                self.sync_changed(DocKey::Note(id), cx);
             }
         }
         reconcile_doc_dirs(

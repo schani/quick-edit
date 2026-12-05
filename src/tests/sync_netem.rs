@@ -7953,4 +7953,277 @@ fn hegel_netem_duplicate_identical_etag_header_tolerated_and_converges(tc: TestC
     assert_eq!(dev_a.note_text(2), text_b);
 }
 
+/// Regression test: oversized HTTP response headers (>64 KiB, triggering
+/// `ureq::Error::LargeResponseHeader`) on `PUT log/`, `PUT head`, `GET head`, `PUT snap/`,
+/// and `DELETE log/` must be surfaced as `Status::Failed(_)` (never misclassified as
+/// `Status::Unreachable` / "Offline"), must not corrupt `uploaded`/`seen` or drop queued
+/// deletes, and must converge cleanly with zero orphaned objects once the fault clears.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_oversized_response_headers_report_failed_not_offline_and_recover(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let delay_ms = tc.draw(gs::integers::<u64>().min_value(0).max_value(2));
+    let slice_bytes = if tc.draw(gs::booleans()) {
+        tc.draw(gs::integers::<usize>().min_value(1024).max_value(4096))
+    } else {
+        0
+    };
+    let text_a = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl456 \n").min_size(1).max_size(24));
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xF001, 1);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0xF002, 50);
+    if delay_ms > 0 {
+        dev_a.link.delay.set(Duration::from_millis(delay_ms));
+    }
+    if slice_bytes > 0 {
+        dev_a.link.slice_bytes.set(slice_bytes);
+    }
+
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+
+    // 1. Oversized headers on `PUT log/`: must report `Status::Failed` (not `Unreachable`).
+    bucket.inject_fault(ServerFault::OversizedHeaders {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}log/"),
+    });
+    match dev_a.step() {
+        Status::Failed(_) => {}
+        other => panic!("oversized headers on PUT log must report Failed; got {other:?}"),
+    }
+    assert_eq!(dev_a.uploaded, 0);
+
+    // 2. Oversized headers on `PUT head`: must report `Status::Failed`.
+    bucket.inject_fault(ServerFault::OversizedHeaders {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    match dev_a.step() {
+        Status::Failed(_) => {}
+        other => panic!("oversized headers on PUT head must report Failed; got {other:?}"),
+    }
+    assert_eq!(dev_a.uploaded, 0);
+
+    // Clear: Device A commits batch 1 and queues snapshot (snapshot_after == 1).
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.uploaded, 1);
+
+    // 3. Oversized headers on `GET head` for Device B: must report `Status::Failed`.
+    bucket.inject_fault(ServerFault::OversizedHeaders {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    match dev_b.step() {
+        Status::Failed(_) => {}
+        other => panic!("oversized headers on GET head must report Failed; got {other:?}"),
+    }
+    assert!(dev_b.seen.is_empty());
+
+    // 4. Oversized headers on `PUT snap/` and `DELETE log/` during compaction: both must fail.
+    bucket.inject_fault(ServerFault::OversizedHeaders {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+    });
+    match dev_a.step() {
+        Status::Failed(_) => {}
+        other => panic!("oversized headers on PUT snap must report Failed; got {other:?}"),
+    }
+
+    let covered_log = format!("{TEST_PREFIX}{}", log_key(1, 1));
+    bucket.inject_fault(ServerFault::OversizedHeaders {
+        method: Some("DELETE"),
+        key_prefix: covered_log.clone(),
+    });
+    match dev_a.step() {
+        Status::Failed(_) => {}
+        other => panic!("oversized headers on DELETE log must report Failed; got {other:?}"),
+    }
+    assert!(
+        bucket.objects().contains_key(&covered_log),
+        "failed DELETE must keep covered log queued until retry"
+    );
+
+    // 5. Recovery: retry drains queued delete and both devices converge cleanly.
+    dev_a.link.heal();
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert!(!bucket.objects().contains_key(&covered_log));
+
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_a);
+
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.note_text(2), text_b);
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected, "bucket must have zero leaked objects");
+}
+
+/// Regression test: S3 `404 <Code>NoSuchBucket</Code>` returned specifically on `DELETE log/`
+/// during snapshot compaction must fail with `Status::Failed` (NOT silently succeed like
+/// `404 NoSuchKey`), must keep the covered log queued in `to_delete`, and must delete it cleanly
+/// on the next step once the bucket responds normally.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_delete_404_no_such_bucket_fails_and_preserves_pending_delete(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+    let text_b = tc.draw(gs::text().alphabet("uvwxyz789 \n").min_size(1).max_size(24));
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xD401, 1);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0xD402, 50);
+
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.uploaded, 1);
+
+    let covered_log = format!("{TEST_PREFIX}{}", log_key(1, 1));
+    assert!(bucket.objects().contains_key(&covered_log));
+
+    // Next step runs `Command::Snapshot`: `PUT snap/` + `PUT head` succeed, then `DELETE log/1/1`
+    // hits one-shot `404 <Code>NoSuchBucket</Code>`.
+    bucket.inject_fault(ServerFault::NoSuchBucket {
+        method: Some("DELETE"),
+        key_prefix: covered_log.clone(),
+    });
+    match dev_a.step() {
+        Status::Failed(msg) => assert!(
+            msg.contains("does not exist"),
+            "DELETE NoSuchBucket must surface bucket error; got: {msg}"
+        ),
+        other => panic!("DELETE 404 NoSuchBucket must fail; got {other:?}"),
+    }
+    assert!(
+        bucket.objects().contains_key(&covered_log),
+        "covered log must still exist in bucket after NoSuchBucket on DELETE"
+    );
+
+    // Retry drains the preserved `PendingDelete::CoveredLog` and cleans up `log/1/1`.
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert!(
+        !bucket.objects().contains_key(&covered_log),
+        "covered log must be deleted on retry once NoSuchBucket clears"
+    );
+
+    // Peer B reads the committed snapshot and bidirectional sync converges with zero leaks.
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.note_text(1), text_a);
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.note_text(2), text_b);
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected, "bucket must have zero leaked objects");
+}
+
+/// Regression test: when `PUT snap/<key>` hits `DropAfterCommit` (committing the snapshot object
+/// to S3 before TCP RST, so `pending_snapshot` is still uncommitted in `head`), and BEFORE Device A
+/// retries one of three concurrent events happens:
+///   0 = competing peer B uploads a superseding snapshot that wins CAS on `head`
+///   1 = external bucket wipe (bucket left empty)
+///   2 = external bucket wipe + peer B recreates the bucket in a new epoch
+/// Device A must never publish the stale snapshot into `head`, must delete the orphaned `snap/*`
+/// object leaving zero leaked bucket objects, and all devices must converge cleanly.
+#[hegel::test(test_cases = 18)]
+fn hegel_netem_put_snap_drop_after_commit_with_competing_snapshot_or_wipe(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let scenario = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let text_a = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl456 \n").min_size(1).max_size(24));
+
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0x5A01, 1);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0x5A02, 1);
+
+    // Phase 1: Device A uploads Note 1 (snapshot_after == 1 queues Command::Snapshot on A).
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_a.worker.pending_len(), 1);
+
+    // Phase 2: Device A's `PUT snap/*` hits DropAfterCommit -> snapshot object IS in S3,
+    // but `head` still has `snapshot: None` and `pending_snapshot` holds that key.
+    bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}snap/"),
+    });
+    assert_eq!(dev_a.step(), Status::Unreachable);
+    let committed_orphan_snap = bucket
+        .objects()
+        .keys()
+        .find(|k| k.starts_with(&format!("{TEST_PREFIX}snap/")))
+        .cloned()
+        .expect("DropAfterCommit must have committed A's snapshot object");
+
+    // Phase 3: Before A retries, trigger scenario 0, 1, or 2.
+    match scenario {
+        0 => {
+            // Peer B pulls A's Note 1, uploads Note 2, and commits a superseding snapshot.
+            assert_eq!(dev_b.step(), Status::Reached);
+            assert_eq!(dev_b.note_text(1), text_a);
+            dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+            dev_b.notes[&2].commit();
+            dev_b.enqueue_upload(DocKey::Note(2));
+            assert_eq!(dev_b.step(), Status::Reached);
+            assert_eq!(dev_b.step(), Status::Reached); // commits B's superseding snapshot
+        }
+        1 => {
+            // External wipe leaving the bucket completely empty, PLUS orphan snap left behind
+            // (re-insert orphan snap to simulate a partial wipe or race where PUT snap landed
+            // just after the wipe!).
+            let orphan_body = bucket.objects()[&committed_orphan_snap].body.clone();
+            bucket.clear_objects();
+            bucket.put_raw(committed_orphan_snap.clone(), orphan_body);
+        }
+        _ => {
+            // External wipe + B recreates the bucket in a new epoch, with A's orphan snap
+            // landing just after the wipe.
+            let orphan_body = bucket.objects()[&committed_orphan_snap].body.clone();
+            bucket.clear_objects();
+            bucket.put_raw(committed_orphan_snap.clone(), orphan_body);
+            dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+            dev_b.notes[&2].commit();
+            dev_b.enqueue_upload(DocKey::Note(2));
+            assert_eq!(dev_b.step(), Status::Reached);
+        }
+    }
+
+    // Phase 4: Step both devices to quiescence.
+    for _ in 0..8 {
+        assert_eq!(dev_a.step(), Status::Reached);
+        assert_eq!(dev_b.step(), Status::Reached);
+    }
+
+    assert!(
+        !bucket.objects().contains_key(&committed_orphan_snap),
+        "orphaned snapshot {committed_orphan_snap} from PUT snap DropAfterCommit leaked in scenario {scenario}"
+    );
+    assert_eq!(dev_a.note_text(1), text_a);
+    assert_eq!(dev_b.note_text(1), text_a);
+    if scenario != 1 {
+        assert_eq!(dev_a.note_text(2), text_b);
+        assert_eq!(dev_b.note_text(2), text_b);
+    }
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual, expected,
+        "bucket must have zero leaked objects after PUT snap DropAfterCommit in scenario {scenario}"
+    );
+}
+
+
 

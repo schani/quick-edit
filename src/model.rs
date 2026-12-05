@@ -211,12 +211,13 @@ impl Doc {
     }
 
     /// Merges another device's updates into the note and the buffer, and saves.
-    /// Returns the applied version range and whether any updates remain causally pending.
+    /// Returns the applied version range, whether any updates remain causally pending,
+    /// and whether local changes were persisted and need to be synced.
     pub fn apply_remote(
         &mut self,
         updates: &[Vec<u8>],
         cx: &mut Context<Self>,
-    ) -> Result<(VersionRange, bool)> {
+    ) -> Result<(VersionRange, bool, bool)> {
         if let Some(err) = &self.load_error {
             return Err(anyhow!("not loaded: {err}"));
         }
@@ -283,8 +284,8 @@ impl Doc {
             self.update_title(cx);
         }
         self.dirty = true;
-        self.persist(notify_sync, cx)?;
-        Ok((status.success, has_pending))
+        let saved_local = self.persist(notify_sync, cx)?;
+        Ok((status.success, has_pending, saved_local))
     }
 
     /// Applies the buffer's edits since the last call to the note.
@@ -296,19 +297,19 @@ impl Doc {
         mirror_buffer_edits(buffer.read(cx), edits, &self.note)
     }
 
-    /// Persists pending edits now.
-    pub fn save(&mut self, cx: &mut Context<Self>) {
-        let _ = self.persist(true, cx);
+    /// Persists pending edits now. Returns whether dirty state was persisted.
+    pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        self.persist(true, cx).unwrap_or(false)
     }
 
-    fn persist(&mut self, emit_saved: bool, cx: &mut Context<Self>) -> Result<()> {
+    fn persist(&mut self, emit_saved: bool, cx: &mut Context<Self>) -> Result<bool> {
         self.pending_save = None;
         if let Ok(true) = self.mirror_edits(cx) {
             self.dirty = true;
         }
         if self.dirty {
             let Some(text) = self.text(cx) else {
-                return Ok(());
+                return Ok(false);
             };
             self.dirty = false;
             let note_text = self.note.get_text(TEXT);
@@ -335,6 +336,7 @@ impl Doc {
                     if emit_saved {
                         cx.emit(DocEvent::Saved);
                     }
+                    return Ok(emit_saved);
                 }
                 Err(err) => {
                     log::error!("saving doc {}: {err:#}", self.id);
@@ -343,7 +345,7 @@ impl Doc {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -582,8 +584,13 @@ impl Model {
 
     /// Flushes everything to disk.
     pub fn flush_all(&mut self, cx: &mut App) {
-        for doc in self.docs.values() {
-            doc.update(cx, |doc, cx| doc.save(cx));
+        let saved: Vec<TabId> = self
+            .docs
+            .iter()
+            .filter_map(|(&id, doc)| doc.update(cx, |doc, cx| doc.save(cx)).then_some(id))
+            .collect();
+        for id in saved {
+            self.sync_changed(DocKey::Note(id), cx);
         }
         self.save_state_now(cx);
     }
@@ -595,8 +602,16 @@ impl Model {
         let Some(window) = self.state.window(window_id) else {
             return;
         };
-        for doc in window.tabs.iter().filter_map(|tab| self.docs.get(&tab.id)) {
-            doc.update(cx, |doc, cx| doc.save(cx));
+        let saved: Vec<TabId> = window
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let doc = self.docs.get(&tab.id)?;
+                doc.update(cx, |doc, cx| doc.save(cx)).then_some(tab.id)
+            })
+            .collect();
+        for id in saved {
+            self.sync_changed(DocKey::Note(id), cx);
         }
         self.save_state_now(cx);
     }
@@ -922,15 +937,19 @@ impl Model {
 
     fn archive_doc(&mut self, tab_id: TabId, cx: &mut App) {
         self.fresh_tabs.remove(&tab_id);
-        let (is_empty, has_history) = match self.docs.remove(&tab_id) {
+        let (is_empty, has_history, saved) = match self.docs.remove(&tab_id) {
             Some(doc) => doc.update(cx, |doc, cx| {
-                doc.save(cx);
-                match doc.text(cx) {
+                let saved = doc.save(cx);
+                let (is_empty, has_history) = match doc.text(cx) {
                     Some(text) => (text.is_empty(), doc.has_history()),
                     None => stored_doc_status(&self.store, tab_id),
-                }
+                };
+                (is_empty, has_history, saved)
             }),
-            None => stored_doc_status(&self.store, tab_id),
+            None => {
+                let (is_empty, has_history) = stored_doc_status(&self.store, tab_id);
+                (is_empty, has_history, false)
+            }
         };
         if is_empty {
             if has_history {
@@ -941,9 +960,15 @@ impl Model {
             } else {
                 self.store.delete_doc(tab_id);
             }
+            if saved {
+                self.sync_changed(DocKey::Note(tab_id), cx);
+            }
             return;
         }
         log_err(self.store.archive_doc(tab_id), "archiving doc");
+        if saved {
+            self.sync_changed(DocKey::Note(tab_id), cx);
+        }
         self.state.archived.retain(|t| t.id != tab_id);
         self.state.archived.push(ArchivedTab {
             id: tab_id,
