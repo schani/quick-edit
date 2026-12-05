@@ -64,6 +64,17 @@ pub struct SavedBounds {
     pub height: f32,
 }
 
+impl SavedBounds {
+    pub fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 100.
+            && self.height >= 60.
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ArchivedTab {
     pub id: TabId,
@@ -86,20 +97,82 @@ impl State {
 
     /// Repairs invariants after loading from disk.
     pub fn normalize(&mut self) {
-        for i in 0..self.windows.len() {
-            if self.windows[i].tabs.is_empty() {
-                let id = new_id();
-                let window = &mut self.windows[i];
+        let mut seen_windows: std::collections::HashMap<WindowId, usize> =
+            std::collections::HashMap::new();
+        let mut seen_tabs: std::collections::HashSet<TabId> = std::collections::HashSet::new();
+        let mut windows: Vec<WindowState> = Vec::with_capacity(self.windows.len());
+
+        for mut window in std::mem::take(&mut self.windows) {
+            if window.id == 0 {
+                window.id = fresh_id(&seen_windows);
+            }
+            let mut unique_tabs = Vec::with_capacity(window.tabs.len());
+            for mut tab in window.tabs {
+                if tab.id == 0 {
+                    tab.id = fresh_tab_id(&seen_tabs);
+                }
+                if seen_tabs.insert(tab.id) {
+                    unique_tabs.push(tab);
+                }
+            }
+            if let Some(&idx) = seen_windows.get(&window.id) {
+                windows[idx].tabs.extend(unique_tabs);
+                continue;
+            }
+            window.tabs = unique_tabs;
+            let idx = windows.len();
+            seen_windows.insert(window.id, idx);
+            windows.push(window);
+        }
+
+        for window in &mut windows {
+            if window.tabs.is_empty() {
+                let id = fresh_tab_id(&seen_tabs);
+                seen_tabs.insert(id);
                 window.tabs.push(TabState {
                     id,
                     ..Default::default()
                 });
                 window.active_tab = id;
             }
-            let window = &mut self.windows[i];
             if !window.tabs.iter().any(|t| t.id == window.active_tab) {
                 window.active_tab = window.tabs[0].id;
             }
+        }
+        self.windows = windows;
+
+        let mut archived_index: std::collections::HashMap<TabId, usize> =
+            std::collections::HashMap::new();
+        let mut archived: Vec<ArchivedTab> = Vec::with_capacity(self.archived.len());
+        for tab in std::mem::take(&mut self.archived) {
+            if tab.id == 0 || seen_tabs.contains(&tab.id) {
+                continue;
+            }
+            if let Some(&idx) = archived_index.get(&tab.id) {
+                archived[idx].archived_at = archived[idx].archived_at.max(tab.archived_at);
+            } else {
+                archived_index.insert(tab.id, archived.len());
+                archived.push(tab);
+            }
+        }
+        self.archived = archived;
+    }
+}
+
+fn fresh_id(used: &std::collections::HashMap<WindowId, usize>) -> WindowId {
+    loop {
+        let id = new_id();
+        if !used.contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+fn fresh_tab_id(used: &std::collections::HashSet<TabId>) -> TabId {
+    loop {
+        let id = new_id();
+        if !used.contains(&id) {
+            return id;
         }
     }
 }

@@ -531,7 +531,9 @@ impl Model {
     }
 
     pub fn flush_window(&mut self, window_id: WindowId, cx: &mut App) {
-        self.set_sync_active(false);
+        if cx.active_window().is_none() {
+            self.set_sync_active(false);
+        }
         let Some(window) = self.state.window(window_id) else {
             return;
         };
@@ -549,6 +551,15 @@ impl Model {
         let fresh = self.fresh_tabs.remove(&tab_id);
         let markdown = self.markdown.clone();
         let doc = cx.new(|cx| Doc::new(tab_id, store, fresh, markdown, cx));
+        if doc.read(cx).is_loaded() {
+            let title = doc.read(cx).title.to_string();
+            if let Some(tab) = self.tab_mut(tab_id)
+                && tab.title != title
+            {
+                tab.title = title;
+                self.menus_changed(cx);
+            }
+        }
         cx.subscribe(&doc, move |doc, event: &DocEvent, cx| {
             if let DocEvent::Saved = event {
                 Model::update(cx, |model, cx| model.sync_changed(DocKey::Note(tab_id), cx));

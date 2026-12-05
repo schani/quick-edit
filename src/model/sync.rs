@@ -28,6 +28,9 @@ struct SyncState {
     /// The bucket this is about; another one starts over.
     bucket: String,
     device: u64,
+    /// Bucket epoch last observed (`0` for buckets predating epochs or before first head).
+    #[serde(default)]
+    epoch: u64,
     /// The newest batch of each other device that has been merged.
     seen: Seen,
     /// This device's newest batch in the bucket.
@@ -132,6 +135,7 @@ impl Model {
         let state = saved.unwrap_or_else(|| SyncState {
             bucket,
             device: new_id(),
+            epoch: 0,
             seen: Seen::new(),
             uploaded: 0,
             known: Vec::new(),
@@ -142,7 +146,7 @@ impl Model {
             .filter_map(|(key, vv)| Some((*key, VersionVector::decode(vv).ok()?)))
             .collect();
         let (events, mut receiver) = futures::channel::mpsc::unbounded();
-        let sync = Sync::start(&code, state.device, state.seen.clone(), events)?;
+        let sync = Sync::start(&code, state.device, state.seen.clone(), state.epoch, events)?;
         let events = cx.spawn(async move |cx| {
             while let Some(event) = receiver.next().await {
                 cx.update(|cx| Model::update(cx, |model, cx| model.sync_event(event, cx)));
@@ -164,14 +168,19 @@ impl Model {
         });
         // Whatever the bucket doesn't have yet — always scan stored docs too, since
         // closed or inactive tabs may have saved edits that weren't uploaded before exit.
+        self.queue_all_docs(cx)?;
+        self.refresh_titles(&HashSet::new(), cx);
+        self.menus_changed(cx);
+        Ok(())
+    }
+
+    fn queue_all_docs(&mut self, cx: &mut App) -> Result<()> {
         let mut keys = vec![DocKey::Workspace];
         keys.extend(self.store.doc_ids()?.into_iter().map(DocKey::Note));
         keys.extend(self.docs.keys().copied().map(DocKey::Note));
         for key in keys {
             self.sync_changed(key, cx);
         }
-        self.refresh_titles(&HashSet::new(), cx);
-        self.menus_changed(cx);
         Ok(())
     }
 
@@ -277,15 +286,54 @@ impl Model {
             return;
         };
         match event {
-            Event::Uploaded { seq } => {
-                for (key, vv) in session.in_flight.pop_front().unwrap_or_default() {
-                    session.known.entry(key).or_default().merge(&vv);
+            Event::Uploaded { seq, epoch } => {
+                let batch = session.in_flight.pop_front().unwrap_or_default();
+                let prev_epoch = session.state.epoch;
+                let wiped = prev_epoch != 0 && epoch != 0 && epoch != prev_epoch;
+                if wiped {
+                    session.state.epoch = epoch;
+                    session.state.uploaded = seq;
+                    session.state.seen.clear();
+                    session.known.clear();
+                    session.sent.clear();
+                    for entry in &mut session.in_flight {
+                        entry.clear();
+                    }
+                    session.remote_apply_failed = false;
+                    if let Err(err) = self.queue_all_docs(cx) {
+                        log::error!("sync: queuing docs after bucket reset: {err:#}");
+                    }
+                } else {
+                    for (key, vv) in batch {
+                        session.known.entry(key).or_default().merge(&vv);
+                    }
+                    session.state.uploaded = seq;
+                    if session.state.epoch == 0 && epoch != 0 {
+                        session.state.epoch = epoch;
+                    }
                 }
-                session.state.uploaded = seq;
                 self.save_sync_state();
                 self.sync_status_changed();
             }
-            Event::Remote { batches, seen } => {
+            Event::Remote {
+                batches,
+                seen,
+                epoch,
+            } => {
+                let prev_epoch = session.state.epoch;
+                let wiped = prev_epoch != 0 && epoch != prev_epoch;
+                if wiped {
+                    session.state.epoch = epoch;
+                    session.state.uploaded = 0;
+                    session.known.clear();
+                    session.sent.clear();
+                    for entry in &mut session.in_flight {
+                        entry.clear();
+                    }
+                    session.remote_apply_failed = false;
+                } else if epoch != 0 {
+                    session.state.epoch = epoch;
+                }
                 if batches.is_empty() {
                     if let Some(session) = &mut self.sync {
                         if !session.remote_apply_failed {
@@ -297,6 +345,9 @@ impl Model {
                                 .retain(|d, s| seen.get(d).is_some_and(|&n| *s <= n));
                         }
                     }
+                    if wiped && let Err(err) = self.queue_all_docs(cx) {
+                        log::error!("sync: queuing docs after bucket reset: {err:#}");
+                    }
                     self.save_sync_state();
                     return;
                 }
@@ -307,6 +358,9 @@ impl Model {
                     } else if !session.remote_apply_failed {
                         session.state.seen = seen;
                     }
+                }
+                if wiped && let Err(err) = self.queue_all_docs(cx) {
+                    log::error!("sync: queuing docs after bucket reset: {err:#}");
                 }
                 self.save_sync_state();
             }
@@ -504,7 +558,11 @@ impl Model {
             Ok(batch) => {
                 let mut covers = session.state.seen.clone();
                 covers.insert(session.state.device, session.state.uploaded);
-                session.sync.send(Command::Snapshot { batch, covers });
+                session.sync.send(Command::Snapshot {
+                    batch,
+                    covers,
+                    epoch: session.state.epoch,
+                });
             }
             Err(err) => {
                 log::error!("sync: building snapshot: {err:#}");

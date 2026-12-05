@@ -637,7 +637,7 @@ fn open_window(id: WindowId, cx: &mut App) {
 }
 
 fn restorable_bounds(saved: SavedBounds, cx: &App) -> Option<WindowBounds> {
-    if saved.width < 100. || saved.height < 60. {
+    if !saved.is_valid() {
         return None;
     }
     let saved_size = size(px(saved.width), px(saved.height));

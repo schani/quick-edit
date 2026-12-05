@@ -53,24 +53,35 @@ struct KeyCell {
 /// Held for the lifetime of the process so a second instance can't clobber state.
 pub struct InstanceLock(#[allow(dead_code)] File);
 
+pub(crate) fn acquire_instance_lock(root: &Path) -> Result<InstanceLock> {
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("archive"))?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join("lock"))?;
+    lock.try_lock()
+        .map_err(|_| anyhow!("QuickEdit is already running"))?;
+    Ok(InstanceLock(lock))
+}
+
 impl Store {
     pub fn open() -> Result<(Self, InstanceLock)> {
-        let (root, keychain_suffix) = match std::env::var_os("QUICK_EDIT_DATA_DIR") {
+        let (root, keychain_suffix) = match std::env::var_os("QUICK_EDIT_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+        {
             Some(dir) => {
                 let suffix = format!(":{}", dir.to_string_lossy());
                 (PathBuf::from(dir), suffix)
             }
             None => (default_data_dir()?, String::new()),
         };
+        let lock = acquire_instance_lock(&root)?;
         let fetch = {
             let suffix = keychain_suffix.clone();
             std::thread::spawn(move || keychain::notes_key(&suffix))
         };
-        fs::create_dir_all(root.join("docs"))?;
-        fs::create_dir_all(root.join("archive"))?;
-        let lock = File::create(root.join("lock"))?;
-        lock.try_lock()
-            .map_err(|_| anyhow!("QuickEdit is already running"))?;
         let store = Self {
             root,
             keychain_suffix,
@@ -80,7 +91,7 @@ impl Store {
                 cipher: OnceLock::new(),
             }),
         };
-        Ok((store, InstanceLock(lock)))
+        Ok((store, lock))
     }
 
     #[cfg(test)]

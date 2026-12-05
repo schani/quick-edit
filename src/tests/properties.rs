@@ -248,19 +248,20 @@ fn title_of_and_note_from_text_invariants(tc: TestCase) {
 
 #[hegel::test]
 fn state_normalize_establishes_invariants(tc: TestCase) {
-    let num_windows = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
+    let num_windows = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
     let mut windows = Vec::with_capacity(num_windows);
-    for w in 0..num_windows {
+    for _ in 0..num_windows {
         let num_tabs = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
         let tabs: Vec<TabState> = (0..num_tabs)
-            .map(|t| TabState {
-                id: (w as u64 + 1) * 100 + t as u64 + 1,
+            .map(|_| TabState {
+                // Intentionally draw from a small range including 0 to force collisions.
+                id: tc.draw(gs::integers::<u64>().min_value(0).max_value(8)),
                 ..Default::default()
             })
             .collect();
-        let active_tab = tc.draw(gs::integers::<u64>().min_value(0).max_value(600));
+        let active_tab = tc.draw(gs::integers::<u64>().min_value(0).max_value(10));
         windows.push(WindowState {
-            id: w as u64 + 1,
+            id: tc.draw(gs::integers::<u64>().min_value(0).max_value(4)),
             tabs,
             active_tab,
             open: tc.draw(gs::booleans()),
@@ -268,18 +269,55 @@ fn state_normalize_establishes_invariants(tc: TestCase) {
             last_activated: 0,
         });
     }
+    let num_archived = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+    let archived: Vec<ArchivedTab> = (0..num_archived)
+        .map(|_| ArchivedTab {
+            id: tc.draw(gs::integers::<u64>().min_value(0).max_value(8)),
+            archived_at: tc.draw(gs::integers::<u64>().min_value(0).max_value(1000)),
+        })
+        .collect();
     let mut state = State {
         windows,
+        archived,
         ..Default::default()
     };
     state.normalize();
+
+    let mut seen_windows = std::collections::HashSet::new();
+    let mut seen_tabs = std::collections::HashSet::new();
     for w in &state.windows {
+        assert_ne!(w.id, 0, "window id must be non-zero");
+        assert!(seen_windows.insert(w.id), "duplicate window id {}", w.id);
         assert!(!w.tabs.is_empty(), "every window must have at least one tab");
+        for t in &w.tabs {
+            assert_ne!(t.id, 0, "tab id must be non-zero");
+            assert!(seen_tabs.insert(t.id), "duplicate live tab id {}", t.id);
+        }
         assert!(
             w.tabs.iter().any(|t| t.id == w.active_tab),
             "active_tab must belong to window"
         );
     }
+    let mut seen_archived = std::collections::HashSet::new();
+    for a in &state.archived {
+        assert_ne!(a.id, 0, "archived tab id must be non-zero");
+        assert!(
+            !seen_tabs.contains(&a.id),
+            "tab {} is both live and archived",
+            a.id
+        );
+        assert!(
+            seen_archived.insert(a.id),
+            "duplicate archived tab id {}",
+            a.id
+        );
+    }
+
+    // Normalization must be idempotent.
+    let before = canonical_structure(&state);
+    state.normalize();
+    let after = canonical_structure(&state);
+    assert_eq!(before, after, "State::normalize must be idempotent");
 }
 
 fn canonical_structure(state: &State) -> (Vec<(u64, Vec<u64>)>, BTreeSet<(u64, u64)>) {
@@ -1948,6 +1986,61 @@ fn store_concurrent_write_doc_and_delete_clears_archive() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn store_instance_lock_enforces_single_instance() {
+    let tmp = std::env::temp_dir().join(format!(
+        "quick-edit-instance-lock-{}",
+        getrandom::u64().unwrap()
+    ));
+    let lock1 = crate::store::acquire_instance_lock(&tmp).expect("first lock must succeed");
+    assert!(
+        crate::store::acquire_instance_lock(&tmp).is_err(),
+        "second lock on same data dir must fail while first is held"
+    );
+    drop(lock1);
+    let _lock2 = crate::store::acquire_instance_lock(&tmp)
+        .expect("lock must succeed again after first is dropped");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn saved_bounds_rejects_non_finite_and_tiny() {
+    use crate::state::{BoundsMode, SavedBounds};
+    let ok = SavedBounds {
+        mode: BoundsMode::Windowed,
+        x: 100.0,
+        y: 200.0,
+        width: 760.0,
+        height: 560.0,
+    };
+    assert!(ok.is_valid());
+    for bad in [
+        SavedBounds { x: f32::NAN, ..ok },
+        SavedBounds {
+            y: f32::INFINITY,
+            ..ok
+        },
+        SavedBounds {
+            width: f32::NAN,
+            ..ok
+        },
+        SavedBounds {
+            height: f32::NEG_INFINITY,
+            ..ok
+        },
+        SavedBounds {
+            width: 99.9,
+            ..ok
+        },
+        SavedBounds {
+            height: 59.9,
+            ..ok
+        },
+    ] {
+        assert!(!bad.is_valid(), "expected invalid bounds: {bad:?}");
+    }
 }
 
 

@@ -38,6 +38,7 @@ struct Device {
     notes: BTreeMap<u64, LoroDoc>,
     workspace: Workspace,
     ws_state: State,
+    epoch: u64,
     seen: Seen,
     uploaded: u64,
     known: HashMap<DocKey, VersionVector>,
@@ -66,6 +67,7 @@ impl Device {
             &code,
             id,
             Seen::new(),
+            0,
             tx,
             snapshot_after,
             Duration::from_secs(2),
@@ -94,6 +96,7 @@ impl Device {
             notes,
             workspace,
             ws_state: State::default(),
+            epoch: 0,
             seen: Seen::new(),
             uploaded: 0,
             known: HashMap::new(),
@@ -133,15 +136,59 @@ impl Device {
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Uploaded { seq } => {
-                    for (key, vv) in self.in_flight.pop_front().unwrap_or_default() {
-                        self.known.entry(key).or_default().merge(&vv);
+                Event::Uploaded { seq, epoch } => {
+                    let batch = self.in_flight.pop_front().unwrap_or_default();
+                    let prev_epoch = self.epoch;
+                    let wiped = prev_epoch != 0 && epoch != 0 && epoch != prev_epoch;
+                    if wiped {
+                        self.epoch = epoch;
+                        self.uploaded = seq;
+                        self.seen.clear();
+                        self.known.clear();
+                        self.sent.clear();
+                        for entry in &mut self.in_flight {
+                            entry.clear();
+                        }
+                        self.enqueue_upload(DocKey::Workspace);
+                        for note_id in NOTE_IDS {
+                            self.enqueue_upload(DocKey::Note(note_id));
+                        }
+                    } else {
+                        for (key, vv) in batch {
+                            self.known.entry(key).or_default().merge(&vv);
+                        }
+                        self.uploaded = seq;
+                        if self.epoch == 0 && epoch != 0 {
+                            self.epoch = epoch;
+                        }
                     }
-                    self.uploaded = seq;
                 }
-                Event::Remote { batches, seen } => {
+                Event::Remote {
+                    batches,
+                    seen,
+                    epoch,
+                } => {
+                    let prev_epoch = self.epoch;
+                    let wiped = prev_epoch != 0 && epoch != prev_epoch;
+                    if wiped {
+                        self.epoch = epoch;
+                        self.uploaded = 0;
+                        self.known.clear();
+                        self.sent.clear();
+                        for entry in &mut self.in_flight {
+                            entry.clear();
+                        }
+                    } else if epoch != 0 {
+                        self.epoch = epoch;
+                    }
                     self.apply_remote(batches);
                     self.seen = seen;
+                    if wiped {
+                        self.enqueue_upload(DocKey::Workspace);
+                        for note_id in NOTE_IDS {
+                            self.enqueue_upload(DocKey::Note(note_id));
+                        }
+                    }
                 }
                 Event::WantSnapshot => {
                     self.enqueue_snapshot();
@@ -225,10 +272,14 @@ impl Device {
         }
         let mut covers = self.seen.clone();
         covers.insert(self.id, self.uploaded);
-        self.worker.push_command(Command::Snapshot { batch, covers });
+        self.worker.push_command(Command::Snapshot {
+            batch,
+            covers,
+            epoch: self.epoch,
+        });
     }
 
-    /// Simulates quitting/crashing and restarting the device from persisted `seen` and `known`.
+    /// Simulates quitting/crashing and restarting the device from persisted `seen`, `epoch`, and `known`.
     fn restart(&mut self) {
         let code = self.link.sync_code(TEST_BUCKET, &self.prefix, self.key);
         let (tx, events) = mpsc::unbounded();
@@ -236,6 +287,7 @@ impl Device {
             &code,
             self.id,
             self.seen.clone(),
+            self.epoch,
             tx,
             self.snapshot_after,
             Duration::from_secs(2),
@@ -1307,6 +1359,7 @@ struct LiveDeviceState {
     sent: HashMap<DocKey, VersionVector>,
     known: HashMap<DocKey, VersionVector>,
     in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
+    epoch: u64,
     seen: Seen,
     uploaded: u64,
     last_status: Option<Status>,
@@ -1328,6 +1381,7 @@ impl LiveDevice {
             &code,
             id,
             Seen::new(),
+            0,
             tx,
             3,
             Duration::from_millis(15),
@@ -1351,6 +1405,7 @@ impl LiveDevice {
                 sent: HashMap::new(),
                 known: HashMap::new(),
                 in_flight: VecDeque::new(),
+                epoch: 0,
                 seen: Seen::new(),
                 uploaded: 0,
                 last_status: None,
@@ -1361,14 +1416,24 @@ impl LiveDevice {
     fn drain_locked(&self, st: &mut LiveDeviceState) {
         while let Ok(event) = st.events.try_recv() {
             match event {
-                Event::Uploaded { seq } => {
+                Event::Uploaded { seq, epoch } => {
                     let batch = st.in_flight.pop_front().unwrap_or_default();
                     for (key, vv) in batch {
                         st.known.entry(key).or_default().merge(&vv);
                     }
                     st.uploaded = seq;
+                    if st.epoch == 0 && epoch != 0 {
+                        st.epoch = epoch;
+                    }
                 }
-                Event::Remote { batches, seen } => {
+                Event::Remote {
+                    batches,
+                    seen,
+                    epoch,
+                } => {
+                    if epoch != 0 {
+                        st.epoch = epoch;
+                    }
                     let mut grouped: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
                     for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
                         if let DocKey::Note(id) = key {
@@ -1420,7 +1485,11 @@ impl LiveDevice {
                     }
                     let mut covers = st.seen.clone();
                     covers.insert(self.id, st.uploaded);
-                    self.sync.send(Command::Snapshot { batch, covers });
+                    self.sync.send(Command::Snapshot {
+                        batch,
+                        covers,
+                        epoch: st.epoch,
+                    });
                 }
                 Event::Status(s) => {
                     st.last_status = Some(s);
@@ -1701,6 +1770,7 @@ struct PersistentDevice {
     status: Option<Status>,
     workspace: Workspace,
     ws_state: State,
+    epoch: u64,
     seen: Seen,
     uploaded: u64,
     known: HashMap<DocKey, VersionVector>,
@@ -1712,6 +1782,8 @@ struct PersistentDevice {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PersistedSync {
+    #[serde(default)]
+    epoch: u64,
     seen: Seen,
     uploaded: u64,
     known: Vec<(DocKey, Vec<u8>)>,
@@ -1729,9 +1801,16 @@ impl PersistentDevice {
         let link = bucket.new_netem_link(seed);
         let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
         let (tx, rx) = mpsc::unbounded();
-        let worker =
-            Worker::new_for_test(&code, id, Seen::new(), tx, snapshot_after, Duration::from_secs(2))
-                .unwrap();
+        let worker = Worker::new_for_test(
+            &code,
+            id,
+            Seen::new(),
+            0,
+            tx,
+            snapshot_after,
+            Duration::from_secs(2),
+        )
+        .unwrap();
         let workspace = Workspace::load(None).unwrap();
         workspace.doc().set_peer_id(id * 1000).unwrap();
         Self {
@@ -1745,6 +1824,7 @@ impl PersistentDevice {
             status: None,
             workspace,
             ws_state: State::default(),
+            epoch: 0,
             seen: Seen::new(),
             uploaded: 0,
             known: HashMap::new(),
@@ -1758,6 +1838,7 @@ impl PersistentDevice {
     fn save_sync_state(&mut self) {
         self.prev_sync_state = self.store.read_sync_state();
         let persisted = PersistedSync {
+            epoch: self.epoch,
             seen: self.seen.clone(),
             uploaded: self.uploaded,
             known: self
@@ -1808,14 +1889,53 @@ impl PersistentDevice {
         let status = self.worker.step_once(&mut self.status);
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Uploaded { seq } => {
-                    for (key, vv) in self.in_flight.pop_front().unwrap_or_default() {
-                        self.known.entry(key).or_default().merge(&vv);
+                Event::Uploaded { seq, epoch } => {
+                    let batch = self.in_flight.pop_front().unwrap_or_default();
+                    let prev_epoch = self.epoch;
+                    let wiped = prev_epoch != 0 && epoch != 0 && epoch != prev_epoch;
+                    if wiped {
+                        self.epoch = epoch;
+                        self.uploaded = seq;
+                        self.seen.clear();
+                        self.known.clear();
+                        self.sent.clear();
+                        for entry in &mut self.in_flight {
+                            entry.clear();
+                        }
+                        let mut keys = vec![DocKey::Workspace];
+                        keys.extend(self.store.doc_ids().unwrap().into_iter().map(DocKey::Note));
+                        for key in keys {
+                            self.enqueue_upload(key);
+                        }
+                    } else {
+                        for (key, vv) in batch {
+                            self.known.entry(key).or_default().merge(&vv);
+                        }
+                        self.uploaded = seq;
+                        if self.epoch == 0 && epoch != 0 {
+                            self.epoch = epoch;
+                        }
                     }
-                    self.uploaded = seq;
                     self.save_sync_state();
                 }
-                Event::Remote { batches, seen } => {
+                Event::Remote {
+                    batches,
+                    seen,
+                    epoch,
+                } => {
+                    let prev_epoch = self.epoch;
+                    let wiped = prev_epoch != 0 && epoch != prev_epoch;
+                    if wiped {
+                        self.epoch = epoch;
+                        self.uploaded = 0;
+                        self.known.clear();
+                        self.sent.clear();
+                        for entry in &mut self.in_flight {
+                            entry.clear();
+                        }
+                    } else if epoch != 0 {
+                        self.epoch = epoch;
+                    }
                     let mut ws_updates = Vec::new();
                     let mut notes: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
                     for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
@@ -1848,6 +1968,13 @@ impl PersistentDevice {
                         self.store.save_state(&state_bytes, &ws_bytes).unwrap();
                     }
                     self.seen = seen;
+                    if wiped {
+                        let mut keys = vec![DocKey::Workspace];
+                        keys.extend(self.store.doc_ids().unwrap().into_iter().map(DocKey::Note));
+                        for key in keys {
+                            self.enqueue_upload(key);
+                        }
+                    }
                     self.save_sync_state();
                 }
                 Event::WantSnapshot => {
@@ -1866,8 +1993,11 @@ impl PersistentDevice {
                     }
                     let mut covers = self.seen.clone();
                     covers.insert(self.id, self.uploaded);
-                    self.worker
-                        .push_command(Command::Snapshot { batch, covers });
+                    self.worker.push_command(Command::Snapshot {
+                        batch,
+                        covers,
+                        epoch: self.epoch,
+                    });
                 }
                 Event::Status(_) => {}
             }
@@ -1928,7 +2058,7 @@ impl PersistentDevice {
             workspace.doc().set_peer_id(self.id * 1000).unwrap();
             None
         };
-        let (device_id, seen, uploaded, known) = match store
+        let (device_id, epoch, seen, uploaded, known) = match store
             .read_sync_state()
             .and_then(|b| serde_json::from_slice::<PersistedSync>(&b).ok())
         {
@@ -1938,11 +2068,11 @@ impl PersistentDevice {
                     .into_iter()
                     .filter_map(|(k, v)| Some((k, VersionVector::decode(&v).ok()?)))
                     .collect();
-                (self.id, s.seen, s.uploaded, known)
+                (self.id, s.epoch, s.seen, s.uploaded, known)
             }
             None => {
                 *next_device_id += 1;
-                (*next_device_id, Seen::new(), 0, HashMap::new())
+                (*next_device_id, 0, Seen::new(), 0, HashMap::new())
             }
         };
         self.id = device_id;
@@ -1951,6 +2081,7 @@ impl PersistentDevice {
             &self.code,
             self.id,
             seen.clone(),
+            epoch,
             tx,
             self.snapshot_after,
             Duration::from_secs(2),
@@ -1962,6 +2093,7 @@ impl PersistentDevice {
         self.status = None;
         self.workspace = workspace;
         self.ws_state = ws_state;
+        self.epoch = epoch;
         self.seen = seen;
         self.uploaded = uploaded;
         self.sent = known.clone();
@@ -3156,6 +3288,7 @@ fn hegel_netem_corrupt_bucket_payloads_fail_cleanly(tc: TestCase) {
             let mut logs = Seen::new();
             logs.insert(1, 1);
             let head = Head {
+                epoch: 0,
                 logs,
                 snapshot: None,
             };
@@ -3180,6 +3313,7 @@ fn hegel_netem_corrupt_bucket_payloads_fail_cleanly(tc: TestCase) {
             let mut logs = Seen::new();
             logs.insert(1, 1);
             let head = Head {
+                epoch: 0,
                 logs,
                 snapshot: None,
             };
@@ -3203,6 +3337,7 @@ fn hegel_netem_corrupt_bucket_payloads_fail_cleanly(tc: TestCase) {
             let mut covers = Seen::new();
             covers.insert(1, 1);
             let head = Head {
+                epoch: 0,
                 logs: covers.clone(),
                 snapshot: Some(crate::bucket::Snapshot {
                     key: "snap/000000000000dead".into(),
@@ -3225,6 +3360,7 @@ fn hegel_netem_corrupt_bucket_payloads_fail_cleanly(tc: TestCase) {
             let mut logs = Seen::new();
             logs.insert(1, 1);
             let head = Head {
+                epoch: 0,
                 logs,
                 snapshot: None,
             };
@@ -3250,7 +3386,7 @@ fn hegel_netem_corrupt_bucket_payloads_fail_cleanly(tc: TestCase) {
             let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
             let (tx, mut rx) = mpsc::unbounded();
             let mut worker =
-                Worker::new_for_test(&code, 2, Seen::new(), tx, 50, Duration::from_secs(2))
+                Worker::new_for_test(&code, 2, Seen::new(), 0, tx, 50, Duration::from_secs(2))
                     .unwrap();
             let mut wstatus = None;
             assert_eq!(worker.step_once(&mut wstatus), Status::Reached);
@@ -3344,6 +3480,7 @@ fn hegel_netem_key_rotation_same_prefix_resyncs_cleanly(tc: TestCase) {
     let rebind_key = |dev: &mut Device, new_device_id: u64| {
         dev.id = new_device_id;
         dev.key = key2;
+        dev.epoch = 0;
         dev.seen.clear();
         dev.uploaded = 0;
         dev.known.clear();
@@ -3356,6 +3493,7 @@ fn hegel_netem_key_rotation_same_prefix_resyncs_cleanly(tc: TestCase) {
             &code,
             dev.id,
             Seen::new(),
+            0,
             tx,
             3,
             Duration::from_millis(1200),
@@ -3493,6 +3631,7 @@ fn hegel_netem_compaction_storm_exhaustion_reports_unreachable_not_reached(tc: T
         let mut covers = Seen::new();
         covers.insert(1, seq);
         let head = Head {
+            epoch: 1,
             logs: covers.clone(),
             snapshot: Some(crate::bucket::Snapshot {
                 key: snap_key.clone(),
@@ -3528,6 +3667,7 @@ fn hegel_netem_compaction_storm_exhaustion_reports_unreachable_not_reached(tc: T
                 let mut covers = Seen::new();
                 covers.insert(1, next_gen);
                 let head = Head {
+                    epoch: 1,
                     logs: covers.clone(),
                     snapshot: Some(crate::bucket::Snapshot {
                         key: next_rel.clone(),
@@ -3761,13 +3901,23 @@ fn hegel_netem_cancel_snapshot_unwedges_compaction(tc: TestCase) {
         let mut wanted = false;
         while let Ok(event) = dev.events.try_recv() {
             match event {
-                Event::Uploaded { seq } => {
+                Event::Uploaded { seq, epoch } => {
                     for (key, vv) in dev.in_flight.pop_front().unwrap_or_default() {
                         dev.known.entry(key).or_default().merge(&vv);
                     }
                     dev.uploaded = seq;
+                    if dev.epoch == 0 && epoch != 0 {
+                        dev.epoch = epoch;
+                    }
                 }
-                Event::Remote { batches, seen } => {
+                Event::Remote {
+                    batches,
+                    seen,
+                    epoch,
+                } => {
+                    if epoch != 0 {
+                        dev.epoch = epoch;
+                    }
                     dev.apply_remote(batches);
                     dev.seen = seen;
                 }
@@ -3946,6 +4096,7 @@ fn hegel_netem_snapshot_ambiguous_recovery_deletes_only_delta_logs(tc: TestCase)
     let mut covers1 = Seen::new();
     covers1.insert(1, 500);
     let head1 = Head {
+        epoch: 1,
         logs: covers1.clone(),
         snapshot: Some(crate::bucket::Snapshot {
             key: snap1_key.clone(),
@@ -4363,7 +4514,322 @@ fn hegel_netem_superseded_snapshot_skips_redundant_put_and_delete(tc: TestCase) 
     assert_eq!(actual, expected);
 }
 
+/// Regression test: if a device uploads `log/A/(n_pre+1)` against a cached pre-wipe `head`,
+/// discovers the wipe via AWS `404` on `PUT head`, queues `log/A/(n_pre+1)` for deletion,
+/// and THEN hits a transient `503` on `PUT log/A/1`, the next retry MUST drain `to_delete`
+/// and complete `log/A/1` with zero orphaned logs left in the bucket.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_upload_wipe_orphan_cleanup_with_transient_failure(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n_pre = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let post_text = tc.draw(gs::text().alphabet("abcdef🚀\n").min_size(1).max_size(30));
 
+    let bucket = S3Bucket::start();
+    bucket.set_if_match_missing_status(404);
+    let mut a = Device::new(1, &bucket, seed ^ 0x991, 50);
 
+    for i in 0..n_pre {
+        a.notes[&1]
+            .get_text("text")
+            .insert(0, &format!("p{i}-"))
+            .unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
 
+    // Externally wipe bucket while A caches `head`.
+    bucket.clear_objects();
 
+    // Fail the post-wipe `PUT log/1/1` with a transient 503 AFTER A has already uploaded
+    // `log/1/(n_pre+1)` and hit AWS 404 on `PUT head`!
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("PUT"),
+        key_prefix: format!("{TEST_PREFIX}{}", log_key(1, 1)),
+        status: 503,
+    });
+
+    a.notes[&1].get_text("text").insert(0, &post_text).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(a.step(), Status::Unreachable);
+
+    // Retry must drain `to_delete` (removing `log/1/(n_pre+1)`) and commit `log/1/1`.
+    assert_eq!(a.step(), Status::Reached);
+    assert_eq!(read_head(&bucket).logs.get(&1).copied(), Some(1));
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual, expected,
+        "orphan log/1/{} must be cleaned up even when PUT log/1/1 failed transiently",
+        n_pre + 1
+    );
+
+    // Wipe detection also queued a full-history re-upload so a new peer gets pre+post edits!
+    assert_eq!(a.step(), Status::Reached);
+    let mut b = Device::new(2, &bucket, seed ^ 0x992, 50);
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), a.note_text(1));
+}
+
+/// Adversarial 3-device chaos test under `tokio-netem` impairments (latency, throttling,
+/// MTU slicing, partitions, 409/500/503/429, DropAfterCommit, AWS 404 on If-Match),
+/// concurrent snapshots, mid-run external bucket wipes, and device restarts.
+/// All 3 devices MUST converge identically on every note with zero orphaned bucket objects.
+#[hegel::test(test_cases = 8)]
+fn hegel_netem_three_device_chaotic_wipe_and_resync_state_machine(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let snapshot_after = tc.draw(gs::integers::<u64>().min_value(1).max_value(3));
+    let use_aws_404 = tc.draw(gs::booleans());
+    let steps = tc.draw(gs::integers::<usize>().min_value(12).max_value(26));
+
+    let bucket = S3Bucket::start();
+    if use_aws_404 {
+        bucket.set_if_match_missing_status(404);
+    }
+
+    let mut devices = [
+        Device::new(1, &bucket, seed ^ 0x101, snapshot_after),
+        Device::new(2, &bucket, seed ^ 0x202, snapshot_after),
+        Device::new(3, &bucket, seed ^ 0x303, snapshot_after),
+    ];
+
+    // Establish initial synced baseline before chaos.
+    for (idx, d) in devices.iter_mut().enumerate() {
+        d.notes[&1]
+            .get_text("text")
+            .insert(0, &format!("init{idx};"))
+            .unwrap();
+        d.notes[&1].commit();
+        d.enqueue_upload(DocKey::Note(1));
+    }
+    for _ in 0..3 {
+        for d in &mut devices {
+            assert_eq!(d.step(), Status::Reached);
+        }
+    }
+
+    let mut wiped = false;
+    for step_idx in 0..steps {
+        let op = tc.draw(gs::integers::<u8>().min_value(0).max_value(9));
+        let dev_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+        match op {
+            0..=3 => {
+                // Local edit on note 1 or 2 and enqueue upload.
+                let note_id = if tc.draw(gs::booleans()) { 1 } else { 2 };
+                let token = format!("d{dev_idx}s{step_idx};");
+                let text = devices[dev_idx].notes[&note_id].get_text("text");
+                let len = text.len_unicode();
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+                text.insert(pos, &token).unwrap();
+                devices[dev_idx].notes[&note_id].commit();
+                devices[dev_idx].enqueue_upload(DocKey::Note(note_id));
+            }
+            4..=5 => {
+                // Step a device under current network conditions.
+                let st = devices[dev_idx].step();
+                assert!(
+                    !matches!(st, Status::Failed(_)),
+                    "unexpected permanent failure on device {}: {st:?}",
+                    devices[dev_idx].id
+                );
+            }
+            6 => {
+                // Toggle netem impairment (delay + MTU slicing + throttle OR partition).
+                let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+                match mode {
+                    0 => devices[dev_idx].link.heal(),
+                    1 => {
+                        devices[dev_idx].link.set_partitioned(false);
+                        devices[dev_idx].link.delay.set(Duration::from_millis(1));
+                        devices[dev_idx].link.slice_bytes.set(47);
+                    }
+                    2 => {
+                        devices[dev_idx].link.set_partitioned(true);
+                    }
+                    _ => {
+                        devices[dev_idx].link.set_partitioned(false);
+                        devices[dev_idx].link.rate_bps.set(32 * 1024);
+                    }
+                }
+            }
+            7 => {
+                // Inject a transient server fault (409, 429, 503, or DropAfterCommit).
+                let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+                let fault = match kind {
+                    0 => ServerFault::HttpStatus {
+                        method: Some("PUT"),
+                        key_prefix: format!("{TEST_PREFIX}head"),
+                        status: 409,
+                    },
+                    1 => ServerFault::HttpStatus {
+                        method: None,
+                        key_prefix: TEST_PREFIX.to_string(),
+                        status: 503,
+                    },
+                    2 => ServerFault::HttpStatus {
+                        method: None,
+                        key_prefix: TEST_PREFIX.to_string(),
+                        status: 429,
+                    },
+                    _ => ServerFault::DropAfterCommit {
+                        key_prefix: format!("{TEST_PREFIX}head"),
+                    },
+                };
+                bucket.inject_fault(fault);
+            }
+            8 => {
+                // Crash & restart a device from its persisted state.
+                devices[dev_idx].restart();
+            }
+            _ => {
+                // Perform an external bucket wipe right in the middle of partitions/faults;
+                // `Head.epoch` must let all devices detect the wipe, clear `seen`/`known`,
+                // re-upload any missing local history, and re-converge cleanly!
+                if !wiped {
+                    bucket.clear_objects();
+                    wiped = true;
+                }
+            }
+        }
+    }
+
+    // Heal everything and drive all 3 devices to full convergence!
+    bucket.clear_faults();
+    for d in &mut devices {
+        d.link.heal();
+    }
+    for _ in 0..24 {
+        let mut any_pending = false;
+        for d in &mut devices {
+            assert_eq!(d.step(), Status::Reached);
+            if d.worker.pending_len() > 0 || !d.in_flight.is_empty() {
+                any_pending = true;
+            }
+        }
+        if !any_pending
+            && devices[0].note_text(1) == devices[1].note_text(1)
+            && devices[1].note_text(1) == devices[2].note_text(1)
+            && devices[0].note_text(2) == devices[1].note_text(2)
+            && devices[1].note_text(2) == devices[2].note_text(2)
+        {
+            break;
+        }
+    }
+
+    for note_id in [1u64, 2] {
+        let expected_text = devices[0].note_text(note_id);
+        for d in &devices[1..] {
+            assert_eq!(
+                d.note_text(note_id),
+                expected_text,
+                "device {} diverged from device 1 on note {note_id} (wiped={wiped}, aws404={use_aws_404})",
+                d.id
+            );
+        }
+    }
+
+    if !bucket.objects().is_empty() {
+        let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+        let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+        assert_eq!(actual, expected, "leaked objects after chaotic wipe+resync");
+    }
+}
+
+/// Regression test for `Head.epoch` wipe detection & stale-epoch snapshot rejection:
+/// 1. Devices 1 and 2 sync `n` batches in epoch `E1` (`Device 2` has `seen = {1: n}`, `epoch = E1`).
+/// 2. Optionally `Device 2` has a pre-wipe `Command::Snapshot` queued from `E1` (or restarts from
+///    persisted `seen` + `epoch`).
+/// 3. The bucket is wiped externally; `Device 1` uploads `n` NEW batches in epoch `E2`, so
+///    `head.logs[1]` equals `Device 2`'s pre-wipe `seen[1]` (`n == n`).
+/// 4. `Device 2` steps:
+///    - Its stale `E1` snapshot (if queued) MUST be rejected without deleting `E2`'s logs.
+///    - `Worker::poll` MUST detect `E2 != E1`, clear `seen`, fetch all `n` post-wipe batches,
+///      and converge both devices with zero leaked objects!
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_two_device_wipe_same_seq_and_stale_snapshot_epoch(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let restart_b = tc.draw(gs::booleans());
+    let queue_stale_snapshot = tc.draw(gs::booleans());
+    let use_aws_404 = tc.draw(gs::booleans());
+
+    let bucket = S3Bucket::start();
+    if use_aws_404 {
+        bucket.set_if_match_missing_status(404);
+    }
+
+    let mut a = Device::new(1, &bucket, seed ^ 0x11, 50);
+    let mut b = Device::new(2, &bucket, seed ^ 0x22, 50);
+
+    // Phase 1: Device 1 uploads `n` batches in E1, Device 2 pulls all `n`.
+    for i in 0..n {
+        let tok = format!("pre{i};");
+        let t = a.notes[&1].get_text("text");
+        t.insert(t.len_unicode(), &tok).unwrap();
+        a.notes[&1].commit();
+        a.enqueue_upload(DocKey::Note(1));
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_eq!(b.step(), Status::Reached);
+    assert_eq!(b.note_text(1), a.note_text(1));
+    assert_eq!(b.seen.get(&1).copied(), Some(n as u64));
+    let epoch1 = b.epoch;
+    assert_ne!(epoch1, 0, "bucket head must have a non-zero epoch");
+
+    if queue_stale_snapshot && !restart_b {
+        // Queue a pre-wipe snapshot built under E1 before the bucket is wiped.
+        b.enqueue_snapshot();
+    }
+
+    // Phase 2: External bucket wipe!
+    bucket.clear_objects();
+
+    // Device 1 makes `n` brand-new post-wipe edits so `head.logs[1]` catches up to `n`
+    // (the exact same sequence number Device 2 already recorded in `seen[1]`).
+    for i in 0..n {
+        let tok = format!("post{i};");
+        let t = a.notes[&2].get_text("text");
+        t.insert(t.len_unicode(), &tok).unwrap();
+        a.notes[&2].commit();
+        a.enqueue_upload(DocKey::Note(2));
+        assert_eq!(a.step(), Status::Reached);
+    }
+    assert_ne!(a.epoch, 0);
+    assert_ne!(a.epoch, epoch1, "post-wipe bucket must have a fresh epoch");
+
+    if restart_b {
+        b.restart();
+    }
+
+    // Phase 3: Device 2 steps under mild netem slicing.
+    b.link.slice_bytes.set(53);
+    for _ in 0..12 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+        if a.worker.pending_len() == 0
+            && b.worker.pending_len() == 0
+            && a.note_text(1) == b.note_text(1)
+            && a.note_text(2) == b.note_text(2)
+        {
+            break;
+        }
+    }
+
+    assert_eq!(
+        b.note_text(1),
+        a.note_text(1),
+        "note 1 must match after same-seq wipe"
+    );
+    assert_eq!(
+        b.note_text(2),
+        a.note_text(2),
+        "Device 2 must detect epoch change even when head.logs[1] == old seen[1] == {n}!"
+    );
+    assert_eq!(b.epoch, a.epoch);
+
+    let expected = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(actual, expected, "leaked objects after same-seq wipe test");
+}

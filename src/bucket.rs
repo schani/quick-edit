@@ -178,10 +178,12 @@ pub type Seen = BTreeMap<u64, u64>;
 
 pub enum Command {
     Upload(Batch),
-    /// A snapshot of everything, which includes every device's batches up to `covers`.
+    /// A snapshot of everything, which includes every device's batches up to `covers`
+    /// in bucket `epoch`.
     Snapshot {
         batch: Batch,
         covers: Seen,
+        epoch: u64,
     },
     /// Building a requested snapshot failed locally; allow future uploads to ask again.
     CancelSnapshot,
@@ -190,14 +192,17 @@ pub enum Command {
 }
 
 pub enum Event {
-    /// Other devices' batches, in order; `seen` is where they leave off.
+    /// Other devices' batches, in order; `seen` is where they leave off, and `epoch` is
+    /// the bucket epoch observed (`0` when the bucket has no `head` or predates epochs).
     Remote {
         batches: Vec<Batch>,
         seen: Seen,
+        epoch: u64,
     },
-    /// The oldest upload not yet confirmed is in the bucket as batch `seq`.
+    /// The oldest upload not yet confirmed is in the bucket as batch `seq` in `epoch`.
     Uploaded {
         seq: u64,
+        epoch: u64,
     },
     WantSnapshot,
     Status(Status),
@@ -222,12 +227,14 @@ impl Sync {
         code: &SyncCode,
         device: u64,
         seen: Seen,
+        epoch: u64,
         events: UnboundedSender<Event>,
     ) -> Result<Self> {
         Self::start_inner(
             code,
             device,
             seen,
+            epoch,
             events,
             SNAPSHOT_AFTER,
             FOREGROUND_POLL,
@@ -238,10 +245,12 @@ impl Sync {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_for_test(
         code: &SyncCode,
         device: u64,
         seen: Seen,
+        epoch: u64,
         events: UnboundedSender<Event>,
         snapshot_after: u64,
         poll: Duration,
@@ -252,6 +261,7 @@ impl Sync {
             code,
             device,
             seen,
+            epoch,
             events,
             snapshot_after,
             poll,
@@ -266,6 +276,7 @@ impl Sync {
         code: &SyncCode,
         device: u64,
         seen: Seen,
+        epoch: u64,
         events: UnboundedSender<Event>,
         snapshot_after: u64,
         foreground_poll: Duration,
@@ -284,6 +295,7 @@ impl Sync {
                     remote,
                     device,
                     seen,
+                    epoch,
                     head: None,
                     events,
                     pending: VecDeque::new(),
@@ -305,8 +317,23 @@ impl Sync {
     }
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn fresh_epoch(previous: u64) -> Result<u64> {
+    loop {
+        let epoch = getrandom::u64()?;
+        if epoch != 0 && epoch != previous {
+            return Ok(epoch);
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub(crate) struct Head {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) epoch: u64,
     pub(crate) logs: Seen,
     pub(crate) snapshot: Option<Snapshot>,
 }
@@ -325,6 +352,8 @@ pub(crate) struct Worker {
     remote: Remote,
     device: u64,
     seen: Seen,
+    /// Last bucket epoch observed (`0` before seeing a bucket with an epoch).
+    epoch: u64,
     /// The last head read or written, with its ETag.
     head: Option<(Head, String)>,
     events: UnboundedSender<Event>,
@@ -349,6 +378,7 @@ impl Worker {
         code: &SyncCode,
         device: u64,
         mut seen: Seen,
+        epoch: u64,
         events: UnboundedSender<Event>,
         snapshot_after: u64,
         timeout: Duration,
@@ -358,6 +388,7 @@ impl Worker {
             remote: Remote::new_with_timeout(code, timeout)?,
             device,
             seen,
+            epoch,
             head: None,
             events,
             pending: VecDeque::new(),
@@ -439,17 +470,23 @@ impl Worker {
         while let Some(command) = self.pending.front() {
             match command {
                 Command::Upload(batch) => {
-                    let (seq, want_snapshot) = self.upload(batch.encode())?;
+                    let (seq, epoch, want_snapshot) = self.upload(batch.encode())?;
                     // Notify Uploaded before WantSnapshot so the model records `seq`
                     // in its `covers` map when building the snapshot.
-                    let _ = self.events.unbounded_send(Event::Uploaded { seq });
+                    let _ = self
+                        .events
+                        .unbounded_send(Event::Uploaded { seq, epoch });
                     if want_snapshot {
                         self.snapshot_wanted = true;
                         let _ = self.events.unbounded_send(Event::WantSnapshot);
                     }
                 }
-                Command::Snapshot { batch, covers } => {
-                    self.snapshot(batch.encode(), covers.clone())?;
+                Command::Snapshot {
+                    batch,
+                    covers,
+                    epoch,
+                } => {
+                    self.snapshot(batch.encode(), covers.clone(), *epoch)?;
                     self.pending_snapshot_key = None;
                     self.pending_snapshot_uploaded = false;
                     self.pending_replaced_snapshot = None;
@@ -525,10 +562,13 @@ impl Worker {
         }
     }
 
-    fn upload(&mut self, batch: Vec<u8>) -> Result<(u64, bool)> {
+    fn upload(&mut self, batch: Vec<u8>) -> Result<(u64, u64, bool)> {
         let mut uploaded_n = None;
         for _ in 0..16 {
             let (mut head, etag) = self.head()?;
+            if etag.is_none() && head.epoch == 0 {
+                head.epoch = fresh_epoch(self.epoch)?;
+            }
             let n = head.logs.get(&self.device).copied().unwrap_or(0) + 1;
             if uploaded_n != Some(n) {
                 if let Some(prev) = uploaded_n
@@ -549,17 +589,32 @@ impl Worker {
                     n - covered.copied().unwrap_or(0).min(*n)
                 })
                 .sum();
+            let epoch = head.epoch;
+            let epoch_changed = self.epoch != 0 && epoch != 0 && epoch != self.epoch;
             if self.replace_head(head, etag)? {
-                let want_snapshot = backlog >= self.snapshot_after && !self.snapshot_wanted;
-                return Ok((n, want_snapshot));
+                // Don't ask for a snapshot before `poll()` has notified the model of an
+                // epoch change and cleared stale pre-wipe `seen` cursors.
+                let want_snapshot =
+                    !epoch_changed && backlog >= self.snapshot_after && !self.snapshot_wanted;
+                return Ok((n, epoch, want_snapshot));
             }
         }
         Err(Transient("bucket kept changing while uploading".into()).into())
     }
 
-    fn snapshot(&mut self, batch: Vec<u8>, covers: Seen) -> Result<()> {
+    fn snapshot(&mut self, batch: Vec<u8>, covers: Seen, covers_epoch: u64) -> Result<()> {
         for _ in 0..16 {
             let (mut head, etag) = self.refresh_head()?;
+            let wrong_epoch = (covers_epoch != 0 && head.epoch != 0 && covers_epoch != head.epoch)
+                || (self.epoch != 0 && head.epoch != 0 && self.epoch != head.epoch);
+            if wrong_epoch {
+                // Bucket was wiped and recreated in a new epoch; never publish a pre-wipe
+                // snapshot or delete post-wipe logs under this epoch.
+                if let Some(key) = self.pending_snapshot_key.clone() {
+                    self.to_delete.push_back(key);
+                }
+                return Ok(());
+            }
             let old = head.snapshot.clone();
             let prev_replaced = self.pending_replaced_snapshot.take();
             if let Some(prev) = &prev_replaced
@@ -682,11 +737,13 @@ impl Worker {
                 },
                 Got::Missing => {
                     self.head = None;
-                    if !self.seen.is_empty() {
+                    if !self.seen.is_empty() || self.epoch != 0 {
                         self.seen.clear();
+                        self.epoch = 0;
                         let _ = self.events.unbounded_send(Event::Remote {
                             batches: Vec::new(),
                             seen: Seen::new(),
+                            epoch: 0,
                         });
                     }
                     return Ok(());
@@ -698,18 +755,23 @@ impl Worker {
                 }
             };
             let mut seen = self.seen.clone();
-            // `head` is strictly monotonic in normal operation; if any peer's sequence in
-            // `head` moved backwards (e.g. external bucket wipe/rollback), drop the stale
-            // cursor so new batches from that peer are fetched rather than skipped.
-            seen.retain(|device, &mut s| {
+            // `head` is strictly monotonic within an epoch. Detect external bucket wipe /
+            // rollback either via a changed `epoch` (even when sequence numbers caught up to
+            // pre-wipe values) or via any peer's sequence moving backwards (fallback for
+            // legacy buckets without `epoch`), and clear ALL peer cursors when detected.
+            let epoch_changed = self.epoch != 0 && head.epoch != 0 && head.epoch != self.epoch;
+            let rolled_back = seen.iter().any(|(device, &s)| {
                 let log_n = head.logs.get(device).copied().unwrap_or(0);
                 let snap_n = head
                     .snapshot
                     .as_ref()
                     .and_then(|sn| sn.covers.get(device).copied())
                     .unwrap_or(0);
-                s <= log_n.max(snap_n)
+                s > log_n.max(snap_n)
             });
+            if epoch_changed || rolled_back {
+                seen.clear();
+            }
             let mut batches = Vec::new();
             let behind = |seen: &Seen, device: &u64, n: &u64| {
                 *device != self.device && seen.get(device).copied().unwrap_or(0) < *n
@@ -764,9 +826,19 @@ impl Worker {
                 last_missing_etag = Some(etag);
                 continue;
             }
-            if !batches.is_empty() || seen != self.seen {
+            let new_epoch = if head.epoch != 0 {
+                head.epoch
+            } else {
+                self.epoch
+            };
+            if !batches.is_empty() || seen != self.seen || new_epoch != self.epoch {
                 self.seen = seen.clone();
-                let _ = self.events.unbounded_send(Event::Remote { batches, seen });
+                self.epoch = new_epoch;
+                let _ = self.events.unbounded_send(Event::Remote {
+                    batches,
+                    seen,
+                    epoch: new_epoch,
+                });
             }
             return Ok(());
         }
