@@ -177,13 +177,17 @@ fn take_u64(bytes: &[u8]) -> Result<(u64, &[u8])> {
 pub type Seen = BTreeMap<u64, u64>;
 
 pub enum Command {
-    Upload(Batch),
+    Upload {
+        batch: Batch,
+        generation: u64,
+    },
     /// A snapshot of everything, which includes every device's batches up to `covers`
     /// in bucket `epoch`.
     Snapshot {
         batch: Batch,
         covers: Seen,
         epoch: u64,
+        generation: u64,
     },
     /// Building a requested snapshot failed locally; allow future uploads to ask again.
     CancelSnapshot,
@@ -194,18 +198,21 @@ pub enum Command {
 pub enum Event {
     /// Other devices' batches, in order; `seen` is where they leave off, `epoch` is the
     /// bucket epoch observed (`0` when the bucket has no `head` or predates epochs), and
-    /// `rolled_back` is true when peer cursors were cleared due to a missing or rolled-back head.
+    /// `generation` increments whenever the worker detects a bucket wipe or rollback.
     Remote {
         batches: Vec<Batch>,
         seen: Seen,
         epoch: u64,
-        rolled_back: bool,
+        generation: u64,
     },
     /// The oldest upload not yet confirmed is in the bucket as batch `seq` in `epoch`.
     Uploaded {
         seq: u64,
         epoch: u64,
     },
+    /// The oldest unconfirmed upload was dropped because it belonged to a pre-wipe
+    /// generation; a `Remote` event with a newer `generation` will follow (or already did).
+    UploadDropped,
     WantSnapshot,
     Status(Status),
 }
@@ -230,6 +237,7 @@ impl Sync {
         device: u64,
         seen: Seen,
         epoch: u64,
+        uploaded: u64,
         events: UnboundedSender<Event>,
     ) -> Result<Self> {
         Self::start_inner(
@@ -237,6 +245,7 @@ impl Sync {
             device,
             seen,
             epoch,
+            uploaded,
             events,
             SNAPSHOT_AFTER,
             FOREGROUND_POLL,
@@ -253,6 +262,7 @@ impl Sync {
         device: u64,
         seen: Seen,
         epoch: u64,
+        uploaded: u64,
         events: UnboundedSender<Event>,
         snapshot_after: u64,
         poll: Duration,
@@ -264,6 +274,7 @@ impl Sync {
             device,
             seen,
             epoch,
+            uploaded,
             events,
             snapshot_after,
             poll,
@@ -279,6 +290,7 @@ impl Sync {
         device: u64,
         seen: Seen,
         epoch: u64,
+        uploaded: u64,
         events: UnboundedSender<Event>,
         snapshot_after: u64,
         foreground_poll: Duration,
@@ -298,6 +310,8 @@ impl Sync {
                     device,
                     seen,
                     epoch,
+                    uploaded,
+                    generation: 0,
                     head: None,
                     events,
                     pending: VecDeque::new(),
@@ -338,6 +352,18 @@ pub(crate) struct Head {
     pub(crate) snapshot: Option<Snapshot>,
 }
 
+impl Head {
+    fn device_seq(&self, device: u64) -> u64 {
+        let log_n = self.logs.get(&device).copied().unwrap_or(0);
+        let snap_n = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.covers.get(&device).copied())
+            .unwrap_or(0);
+        log_n.max(snap_n)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct Snapshot {
     pub(crate) key: String,
@@ -361,12 +387,28 @@ struct PendingSnapshot {
     replaced: Option<Snapshot>,
 }
 
+enum UploadOutcome {
+    Committed {
+        seq: u64,
+        epoch: u64,
+        want_snapshot: bool,
+    },
+    /// The bucket was wiped or rolled back; this pre-wipe incremental delta was dropped
+    /// instead of being published into the new bucket.
+    Dropped,
+}
+
 pub(crate) struct Worker {
     remote: Remote,
     device: u64,
     seen: Seen,
     /// Last bucket epoch observed (`0` before seeing a bucket with an epoch).
     epoch: u64,
+    /// This device's newest committed batch in the current bucket generation.
+    uploaded: u64,
+    /// Incremented whenever `poll()` detects a bucket wipe or rollback; tags outgoing
+    /// `Event::Remote` and incoming `Command::Upload`/`Command::Snapshot`.
+    generation: u64,
     /// The last head read or written, with its ETag.
     head: Option<(Head, String)>,
     events: UnboundedSender<Event>,
@@ -383,11 +425,13 @@ pub(crate) struct Worker {
 
 impl Worker {
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_for_test(
         code: &SyncCode,
         device: u64,
         mut seen: Seen,
         epoch: u64,
+        uploaded: u64,
         events: UnboundedSender<Event>,
         snapshot_after: u64,
         timeout: Duration,
@@ -398,6 +442,8 @@ impl Worker {
             device,
             seen,
             epoch,
+            uploaded,
+            generation: 0,
             head: None,
             events,
             pending: VecDeque::new(),
@@ -407,6 +453,18 @@ impl Worker {
             snapshot_wanted: false,
             snapshot_after,
         })
+    }
+
+    fn has_synced_state(&self) -> bool {
+        self.epoch != 0 || self.uploaded != 0 || !self.seen.is_empty()
+    }
+
+    fn rolled_back_against(&self, head: &Head) -> bool {
+        self.uploaded > head.device_seq(self.device)
+            || self
+                .seen
+                .iter()
+                .any(|(&device, &s)| s > head.device_seq(device))
     }
 
     #[cfg(test)]
@@ -475,28 +533,58 @@ impl Worker {
     fn flush(&mut self) -> Result<()> {
         self.drain_deletes()?;
         while let Some(command) = self.pending.front() {
+            let mut stop_for_poll = false;
             match command {
-                Command::Upload(batch) => {
-                    let (seq, epoch, want_snapshot) = self.upload(batch.encode())?;
-                    self.pending_upload_n = None;
-                    // Notify Uploaded before WantSnapshot so the model records `seq`
-                    // in its `covers` map when building the snapshot.
-                    let _ = self
-                        .events
-                        .unbounded_send(Event::Uploaded { seq, epoch });
-                    if want_snapshot {
-                        self.snapshot_wanted = true;
-                        let _ = self.events.unbounded_send(Event::WantSnapshot);
+                Command::Upload { batch, generation } => {
+                    if *generation != self.generation {
+                        let _ = self.events.unbounded_send(Event::UploadDropped);
+                    } else {
+                        match self.upload(batch.encode())? {
+                            UploadOutcome::Committed {
+                                seq,
+                                epoch,
+                                want_snapshot,
+                            } => {
+                                self.pending_upload_n = None;
+                                self.uploaded = seq;
+                                if self.epoch == 0 && epoch != 0 {
+                                    self.epoch = epoch;
+                                }
+                                // Notify Uploaded before WantSnapshot so the model records `seq`
+                                // in its `covers` map when building the snapshot.
+                                let _ = self
+                                    .events
+                                    .unbounded_send(Event::Uploaded { seq, epoch });
+                                if want_snapshot {
+                                    self.snapshot_wanted = true;
+                                    let _ = self.events.unbounded_send(Event::WantSnapshot);
+                                }
+                            }
+                            UploadOutcome::Dropped => {
+                                let _ = self.events.unbounded_send(Event::UploadDropped);
+                                // Let `poll()` run immediately to advance `generation` and
+                                // notify the model of the wipe before any more queued uploads.
+                                stop_for_poll = true;
+                            }
+                        }
                     }
                 }
                 Command::Snapshot {
                     batch,
                     covers,
                     epoch,
+                    generation,
                 } => {
-                    self.snapshot(batch.encode(), covers.clone(), *epoch)?;
-                    self.pending_snapshot = None;
-                    self.snapshot_wanted = false;
+                    if *generation != self.generation {
+                        if let Some(pending) = self.pending_snapshot.take() {
+                            self.to_delete.push_back(pending.key);
+                        }
+                        self.snapshot_wanted = false;
+                    } else {
+                        self.snapshot(batch.encode(), covers.clone(), *epoch)?;
+                        self.pending_snapshot = None;
+                        self.snapshot_wanted = false;
+                    }
                 }
                 Command::CancelSnapshot => {
                     self.snapshot_wanted = false;
@@ -505,6 +593,9 @@ impl Worker {
             }
             self.pending.pop_front();
             self.drain_deletes()?;
+            if stop_for_poll {
+                break;
+            }
         }
         Ok(())
     }
@@ -567,10 +658,23 @@ impl Worker {
         }
     }
 
-    fn upload(&mut self, batch: Vec<u8>) -> Result<(u64, u64, bool)> {
+    fn upload(&mut self, batch: Vec<u8>) -> Result<UploadOutcome> {
         let mut uploaded_in_head: Option<(u64, u64)> = None;
         for _ in 0..16 {
             let (mut head, etag) = self.head()?;
+            let wiped = (etag.is_none() && self.has_synced_state())
+                || (self.epoch != 0 && head.epoch != 0 && head.epoch != self.epoch)
+                || self.rolled_back_against(&head);
+            if wiped {
+                // Never publish a pre-wipe incremental delta into a wiped bucket; drop
+                // it and clean up any orphaned log object from an earlier attempt.
+                if let Some(prev) = self.pending_upload_n.take()
+                    && prev > head.device_seq(self.device)
+                {
+                    self.to_delete.push_back(log_key(self.device, prev));
+                }
+                return Ok(UploadOutcome::Dropped);
+            }
             if etag.is_none() && head.epoch == 0 {
                 head.epoch = fresh_epoch(self.epoch)?;
             }
@@ -608,13 +712,13 @@ impl Worker {
                 })
                 .sum();
             let epoch = head.epoch;
-            let epoch_changed = self.epoch != 0 && epoch != 0 && epoch != self.epoch;
             if self.replace_head(head, etag)? {
-                // Don't ask for a snapshot before `poll()` has notified the model of an
-                // epoch change and cleared stale pre-wipe `seen` cursors.
-                let want_snapshot =
-                    !epoch_changed && backlog >= self.snapshot_after && !self.snapshot_wanted;
-                return Ok((n, epoch, want_snapshot));
+                let want_snapshot = backlog >= self.snapshot_after && !self.snapshot_wanted;
+                return Ok(UploadOutcome::Committed {
+                    seq: n,
+                    epoch,
+                    want_snapshot,
+                });
             }
         }
         Err(Transient("bucket kept changing while uploading".into()).into())
@@ -625,9 +729,13 @@ impl Worker {
             let (mut head, etag) = self.refresh_head()?;
             let wrong_epoch = (covers_epoch != 0 && head.epoch != 0 && covers_epoch != head.epoch)
                 || (self.epoch != 0 && head.epoch != 0 && self.epoch != head.epoch);
-            if wrong_epoch {
-                // Bucket was wiped and recreated in a new epoch; never publish a pre-wipe
-                // snapshot or delete post-wipe logs under this epoch.
+            let rolled_back = self.rolled_back_against(&head)
+                || covers
+                    .iter()
+                    .any(|(&device, &n)| n > head.device_seq(device));
+            if wrong_epoch || rolled_back {
+                // Bucket was wiped or rolled back; never publish a pre-wipe snapshot or
+                // delete post-wipe logs under this head.
                 if let Some(pending) = self.pending_snapshot.take() {
                     self.to_delete.push_back(pending.key);
                 }
@@ -661,27 +769,16 @@ impl Worker {
                 return Ok(());
             }
             let old_covers = old.as_ref().map(|s| s.covers.clone()).unwrap_or_default();
-            // Never claim to cover sequence numbers absent from `head` (e.g. after an
-            // external bucket wipe/rollback while stale `seen` entries were queued).
-            let clamped_covers: Seen = covers
+            let covers: Seen = covers
                 .iter()
-                .filter_map(|(&device, &n)| {
-                    let head_n = head
-                        .logs
-                        .get(&device)
-                        .copied()
-                        .unwrap_or(0)
-                        .max(old_covers.get(&device).copied().unwrap_or(0));
-                    let clamped = n.min(head_n);
-                    (clamped > 0).then_some((device, clamped))
-                })
+                .filter_map(|(&device, &n)| (n > 0).then_some((device, n)))
                 .collect();
-            let superseded = clamped_covers.is_empty()
+            let superseded = covers.is_empty()
                 || old_covers
                     .iter()
-                    .any(|(device, n)| clamped_covers.get(device).copied().unwrap_or(0) < *n)
+                    .any(|(device, n)| covers.get(device).copied().unwrap_or(0) < *n)
                 || (old.is_some()
-                    && clamped_covers
+                    && covers
                         .iter()
                         .all(|(device, n)| old_covers.get(device).copied().unwrap_or(0) >= *n));
             if superseded {
@@ -695,7 +792,7 @@ impl Worker {
                         // `covers`, so ensure logs between `prev` and `min(covers, old_covers)`
                         // are cleaned up.
                         let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
-                        for (&device, &n) in &clamped_covers {
+                        for (&device, &n) in &covers {
                             let from = prev_covers.get(&device).copied().unwrap_or(0) + 1;
                             let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
                             for k in from..=up_to {
@@ -722,7 +819,7 @@ impl Worker {
             }
             head.snapshot = Some(Snapshot {
                 key,
-                covers: clamped_covers.clone(),
+                covers: covers.clone(),
             });
             pending.replaced = old.clone();
             pending.attempted = true;
@@ -734,7 +831,7 @@ impl Worker {
                 continue;
             }
             self.pending_snapshot = None;
-            for (&device, &n) in &clamped_covers {
+            for (&device, &n) in &covers {
                 let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
                 for k in from..=n {
                     self.to_delete.push_back(log_key(device, k));
@@ -760,14 +857,16 @@ impl Worker {
                 },
                 Got::Missing => {
                     self.head = None;
-                    if !self.seen.is_empty() || self.epoch != 0 {
+                    if self.has_synced_state() {
                         self.seen.clear();
                         self.epoch = 0;
+                        self.uploaded = 0;
+                        self.generation += 1;
                         let _ = self.events.unbounded_send(Event::Remote {
                             batches: Vec::new(),
                             seen: Seen::new(),
                             epoch: 0,
-                            rolled_back: true,
+                            generation: self.generation,
                         });
                     }
                     return Ok(());
@@ -781,19 +880,12 @@ impl Worker {
             let mut seen = self.seen.clone();
             // `head` is strictly monotonic within an epoch. Detect external bucket wipe /
             // rollback either via a changed `epoch` (even when sequence numbers caught up to
-            // pre-wipe values) or via any peer's sequence moving backwards (fallback for
-            // legacy buckets without `epoch`), and clear ALL peer cursors when detected.
+            // pre-wipe values) or via any device's sequence (peer or own) moving backwards,
+            // and clear ALL cursors when detected.
             let epoch_changed = self.epoch != 0 && head.epoch != 0 && head.epoch != self.epoch;
-            let rolled_back = seen.iter().any(|(device, &s)| {
-                let log_n = head.logs.get(device).copied().unwrap_or(0);
-                let snap_n = head
-                    .snapshot
-                    .as_ref()
-                    .and_then(|sn| sn.covers.get(device).copied())
-                    .unwrap_or(0);
-                s > log_n.max(snap_n)
-            });
-            if epoch_changed || rolled_back {
+            let rolled_back = self.rolled_back_against(&head);
+            let wiped = epoch_changed || rolled_back;
+            if wiped {
                 seen.clear();
             }
             let mut batches = Vec::new();
@@ -808,7 +900,7 @@ impl Worker {
                     Got::Found(bytes, _) => {
                         batches.push(Batch::decode(&bytes)?);
                         for (&device, &n) in &snapshot.covers {
-                            if device != self.device {
+                            if device != self.device && n > 0 {
                                 let entry = seen.entry(device).or_default();
                                 *entry = (*entry).max(n);
                             }
@@ -852,19 +944,23 @@ impl Worker {
             }
             let new_epoch = if head.epoch != 0 {
                 head.epoch
-            } else if rolled_back {
+            } else if wiped {
                 0
             } else {
                 self.epoch
             };
-            if !batches.is_empty() || seen != self.seen || new_epoch != self.epoch || rolled_back {
+            if !batches.is_empty() || seen != self.seen || new_epoch != self.epoch || wiped {
                 self.seen = seen.clone();
                 self.epoch = new_epoch;
+                if wiped {
+                    self.uploaded = 0;
+                    self.generation += 1;
+                }
                 let _ = self.events.unbounded_send(Event::Remote {
                     batches,
                     seen,
                     epoch: new_epoch,
-                    rolled_back,
+                    generation: self.generation,
                 });
             }
             return Ok(());

@@ -49,6 +49,8 @@ pub struct Session {
     /// The versions in each unconfirmed upload, oldest first.
     in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
     changed: HashSet<DocKey>,
+    /// Matches `Worker::generation`; bumped on bucket wipe/rollback.
+    generation: u64,
     upload_task: Option<Task<()>>,
     scan_task: Option<Task<()>>,
     /// How the last attempt to reach the bucket went, once there was one.
@@ -93,7 +95,7 @@ impl Session {
         }
     }
 
-    fn reset_for_wipe(&mut self, epoch: u64, uploaded: u64) {
+    fn reset_for_wipe(&mut self, epoch: u64, uploaded: u64, generation: u64) {
         self.state.epoch = epoch;
         self.state.uploaded = uploaded;
         self.state.seen.clear();
@@ -102,6 +104,7 @@ impl Session {
         for entry in &mut self.in_flight {
             entry.clear();
         }
+        self.generation = generation;
         self.remote_apply_failed = false;
         self.scan_task = None;
     }
@@ -163,7 +166,14 @@ impl Model {
             .filter_map(|(key, vv)| Some((*key, VersionVector::decode(vv).ok()?)))
             .collect();
         let (events, mut receiver) = futures::channel::mpsc::unbounded();
-        let sync = Sync::start(&code, state.device, state.seen.clone(), state.epoch, events)?;
+        let sync = Sync::start(
+            &code,
+            state.device,
+            state.seen.clone(),
+            state.epoch,
+            state.uploaded,
+            events,
+        )?;
         let events = cx.spawn(async move |cx| {
             while let Some(event) = receiver.next().await {
                 cx.update(|cx| Model::update(cx, |model, cx| model.sync_event(event, cx)));
@@ -177,6 +187,7 @@ impl Model {
             known,
             in_flight: VecDeque::new(),
             changed: HashSet::new(),
+            generation: 0,
             upload_task: None,
             scan_task: None,
             reached: None,
@@ -281,7 +292,10 @@ impl Model {
         let session = self.sync.as_mut().expect("session");
         if !batch.0.is_empty() {
             session.in_flight.push_back(versions);
-            session.sync.send(Command::Upload(batch));
+            session.sync.send(Command::Upload {
+                batch,
+                generation: session.generation,
+            });
             self.sync_status_changed();
         }
     }
@@ -331,7 +345,7 @@ impl Model {
                 let wiped = (prev_epoch != 0 && epoch != 0 && epoch != prev_epoch)
                     || seq <= session.state.uploaded;
                 if wiped {
-                    session.reset_for_wipe(epoch, seq);
+                    session.reset_for_wipe(epoch, seq, session.generation);
                     self.queue_all_docs(cx);
                 } else {
                     for (key, vv) in batch {
@@ -345,17 +359,19 @@ impl Model {
                 self.save_sync_state();
                 self.sync_status_changed();
             }
+            Event::UploadDropped => {
+                session.in_flight.pop_front();
+                self.sync_status_changed();
+            }
             Event::Remote {
                 batches,
                 seen,
                 epoch,
-                rolled_back,
+                generation,
             } => {
-                let prev_epoch = session.state.epoch;
-                let wiped = (prev_epoch != 0 && epoch != prev_epoch)
-                    || (rolled_back && (epoch == 0 || epoch != prev_epoch));
+                let wiped = generation != session.generation;
                 if wiped {
-                    session.reset_for_wipe(epoch, 0);
+                    session.reset_for_wipe(epoch, 0, generation);
                 } else if epoch != 0 {
                     session.state.epoch = epoch;
                 }
@@ -611,6 +627,7 @@ impl Model {
                     batch,
                     covers,
                     epoch: session.state.epoch,
+                    generation: session.generation,
                 });
             }
             Err(err) => {
