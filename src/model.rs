@@ -337,10 +337,16 @@ impl Doc {
 /// A note's title: its first non-empty line, without Markdown heading marks.
 pub(crate) fn title_of(text: &str) -> String {
     let line = text
-        .lines()
-        .map(|l| l.trim().trim_start_matches('#').trim())
+        .split(['\n', '\r'])
+        .map(|l| {
+            let clean: String = l
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            clean.trim().trim_start_matches('#').trim().to_string()
+        })
         .find(|l| !l.is_empty())
-        .unwrap_or("");
+        .unwrap_or_default();
     let mut title: String = line.chars().take(TITLE_MAX_CHARS).collect();
     if line.chars().count() > TITLE_MAX_CHARS {
         title.push('…');

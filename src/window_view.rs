@@ -1409,7 +1409,11 @@ pub(crate) fn resize_edge(
     window_size: Size<Pixels>,
     tiling: Tiling,
 ) -> Option<ResizeEdge> {
-    let inner = Bounds::new(point(px(0.), px(0.)), window_size).inset(shadow * 1.5);
+    let outer = Bounds::new(point(px(0.), px(0.)), window_size);
+    if !outer.contains(&pos) {
+        return None;
+    }
+    let inner = outer.inset(shadow * 1.5);
     if inner.contains(&pos) {
         return None;
     }

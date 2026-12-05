@@ -3412,3 +3412,223 @@ fn hegel_sync_status_label_sanitizes_control_chars_and_bounds_length(tc: TestCas
         "collapsed whitespace should not contain double spaces: {label:?}"
     );
 }
+
+/// Verifies `resize_edge` never returns a resize edge for coordinates outside the window
+/// bounds (e.g. negative or beyond width/height) and strictly respects `Tiling` flags.
+#[hegel::test(test_cases = 50)]
+fn hegel_resize_edge_rejects_out_of_bounds_and_respects_tiling(tc: TestCase) {
+    use gpui::{ResizeEdge, Tiling, point, px, size};
+
+    use crate::window_view::resize_edge;
+
+    let width = tc.draw(gs::integers::<i32>().min_value(120).max_value(1200)) as f32;
+    let height = tc.draw(gs::integers::<i32>().min_value(80).max_value(900)) as f32;
+    let shadow = px(10.);
+    let tiling = Tiling {
+        top: tc.draw(gs::booleans()),
+        bottom: tc.draw(gs::booleans()),
+        left: tc.draw(gs::booleans()),
+        right: tc.draw(gs::booleans()),
+    };
+    let window_size = size(px(width), px(height));
+
+    // Out-of-bounds coordinates on every side must always return `None`.
+    let outside = [
+        point(px(-1.), px(height / 2.)),
+        point(px(-500.), px(5.)),
+        point(px(width / 2.), px(-1.)),
+        point(px(5.), px(-500.)),
+        point(px(width + 1.), px(height / 2.)),
+        point(px(width / 2.), px(height + 1.)),
+        point(px(width + 50.), px(height + 50.)),
+        point(px(-20.), px(-20.)),
+    ];
+    for pos in outside {
+        assert_eq!(
+            resize_edge(pos, shadow, window_size, tiling),
+            None,
+            "out-of-bounds pos {pos:?} for size {window_size:?} must return None"
+        );
+    }
+
+    // Center of the window is strictly inside `inner`, so must return `None`.
+    assert_eq!(
+        resize_edge(point(px(width / 2.), px(height / 2.)), shadow, window_size, tiling),
+        None
+    );
+
+    // Random in-bounds position must respect `tiling` flags (never return a tiled edge).
+    let x = tc.draw(gs::integers::<i32>().min_value(0).max_value(width as i32 - 1)) as f32;
+    let y = tc.draw(gs::integers::<i32>().min_value(0).max_value(height as i32 - 1)) as f32;
+    if let Some(edge) = resize_edge(point(px(x), px(y)), shadow, window_size, tiling) {
+        match edge {
+            ResizeEdge::Top => assert!(!tiling.top),
+            ResizeEdge::Bottom => assert!(!tiling.bottom),
+            ResizeEdge::Left => assert!(!tiling.left),
+            ResizeEdge::Right => assert!(!tiling.right),
+            ResizeEdge::TopLeft => assert!(!tiling.top && !tiling.left),
+            ResizeEdge::TopRight => assert!(!tiling.top && !tiling.right),
+            ResizeEdge::BottomLeft => assert!(!tiling.bottom && !tiling.left),
+            ResizeEdge::BottomRight => assert!(!tiling.bottom && !tiling.right),
+        }
+    }
+}
+
+/// Verifies `title_of` strips control characters, splits on bare `\r` as well as `\n`,
+/// skips control-only lines, and bounds titles to 40 characters plus an ellipsis.
+#[hegel::test(test_cases = 50)]
+fn hegel_title_of_sanitizes_control_chars_and_bare_cr(tc: TestCase) {
+    let raw = tc.draw(
+        gs::text()
+            .alphabet("abcXYZ0123# \n\r\t\0\x1b\x07é🦀")
+            .min_size(0)
+            .max_size(140),
+    );
+    let title = title_of(&raw);
+    assert!(
+        !title.chars().any(char::is_control),
+        "title_of must never emit control chars: {title:?} from {raw:?}"
+    );
+    assert!(
+        title.chars().count() <= 41,
+        "title_of must cap length at 40 chars + ellipsis: {title:?}"
+    );
+    if raw
+        .chars()
+        .all(|c| c == '#' || c.is_whitespace() || c.is_control())
+    {
+        assert!(title.is_empty());
+    }
+    // Bare CR separates lines cleanly and never leaks into the title.
+    assert_eq!(title_of("\0\x07\r## Hello\x1bWorld\rSecond"), "Hello World");
+}
+
+/// Verifies `Workspace::update` safely deduplicates unnormalized `State` inputs containing
+/// duplicate window IDs, duplicate tab IDs (within/across windows and archived), and `id == 0`,
+/// without failing with Loro `mov_to` index errors.
+#[hegel::test(test_cases = 35)]
+fn hegel_workspace_update_handles_unnormalized_duplicate_and_zero_ids(tc: TestCase) {
+    use std::collections::HashSet;
+
+    let num_windows = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let mut state = State::default();
+    for _ in 0..num_windows {
+        let wid = tc.draw(gs::integers::<u64>().min_value(0).max_value(3));
+        let num_tabs = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+        let mut tabs = Vec::with_capacity(num_tabs);
+        for _ in 0..num_tabs {
+            let tid = tc.draw(gs::integers::<u64>().min_value(0).max_value(5));
+            tabs.push(TabState {
+                id: tid,
+                ..TabState::default()
+            });
+        }
+        state.windows.push(WindowState {
+            id: wid,
+            tabs,
+            active_tab: 0,
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        });
+    }
+    let num_archived = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
+    for i in 0..num_archived {
+        let tid = tc.draw(gs::integers::<u64>().min_value(0).max_value(6));
+        state.archived.push(ArchivedTab {
+            id: tid,
+            archived_at: 100 + i as u64,
+        });
+    }
+
+    let mut ws = Workspace::load(None).unwrap();
+    ws.update(&state)
+        .expect("Workspace::update must succeed even on unnormalized duplicate/zero IDs");
+    // Updating a second time with the same unnormalized state must also succeed idempotently.
+    ws.update(&state)
+        .expect("repeated Workspace::update must stay idempotent");
+
+    let projected = ws.project(State::default());
+    let mut seen_windows = HashSet::new();
+    let mut seen_tabs = HashSet::new();
+    for w in &projected.windows {
+        assert_ne!(w.id, 0);
+        assert!(seen_windows.insert(w.id), "duplicate projected window {}", w.id);
+        for t in &w.tabs {
+            assert_ne!(t.id, 0);
+            assert!(seen_tabs.insert(t.id), "duplicate projected live tab {}", t.id);
+        }
+    }
+    let mut seen_arch = HashSet::new();
+    for a in &projected.archived {
+        assert_ne!(a.id, 0);
+        assert!(
+            !seen_tabs.contains(&a.id),
+            "tab {} must not be both live and archived",
+            a.id
+        );
+        assert!(seen_arch.insert(a.id), "duplicate projected archived tab {}", a.id);
+    }
+}
+
+/// Verifies `set_aside` preserves multiple corrupt backups within the same second without
+/// overwriting earlier backups, and `Store` doc operations (`read_doc`, `doc_is_empty`,
+/// `archive_doc`, `unarchive_doc`) ignore stray directories named `<id>.qe`.
+#[test]
+fn store_set_aside_and_doc_ops_preserve_backups_and_ignore_stray_dirs() {
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-set-aside-dirs-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x47; 32]).unwrap();
+
+    // Two back-to-back corrupt `state.qe` loads within the same second must preserve BOTH backups.
+    std::fs::write(dir.join("state.qe"), b"corrupt-state-one").unwrap();
+    let _ = store.load_state().unwrap();
+    std::fs::write(dir.join("state.qe"), b"corrupt-state-two").unwrap();
+    let _ = store.load_state().unwrap();
+
+    let mut backups: Vec<Vec<u8>> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("state.unreadable-")
+        })
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect();
+    backups.sort();
+    assert_eq!(
+        backups,
+        vec![b"corrupt-state-one".to_vec(), b"corrupt-state-two".to_vec()],
+        "back-to-back set_aside calls must not overwrite earlier backup"
+    );
+
+    // Put a real archived note at `archive/42.qe` and a stray directory at `docs/42.qe`.
+    store.write_doc(42, b"archived-payload").unwrap();
+    store.archive_doc(42).unwrap();
+    std::fs::create_dir(dir.join("docs").join("42.qe")).unwrap();
+
+    assert!(
+        !store.doc_is_empty(42),
+        "real archived note 42 must not be reported empty"
+    );
+    assert_eq!(
+        store.read_doc(42).unwrap(),
+        Some(b"archived-payload".to_vec()),
+        "stray directory docs/42.qe must not shadow archive/42.qe"
+    );
+    // `archive_doc(42)` must ignore the directory `docs/42.qe` instead of clobbering `archive/42.qe`.
+    store.archive_doc(42).unwrap();
+    assert_eq!(
+        store.read_doc(42).unwrap(),
+        Some(b"archived-payload".to_vec())
+    );
+    // A note with ONLY a stray directory (no real file) must be reported empty.
+    std::fs::create_dir(dir.join("docs").join("99.qe")).unwrap();
+    assert!(store.doc_is_empty(99));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -151,7 +151,7 @@ impl Store {
     fn existing_doc_path(&self, id: TabId) -> PathBuf {
         let path = self.doc_path(id);
         let archived = self.archive_path(id);
-        if !path.exists() && archived.exists() {
+        if !path.is_file() && archived.is_file() {
             archived
         } else {
             path
@@ -252,7 +252,7 @@ impl Store {
     }
 
     pub fn doc_is_empty(&self, id: TabId) -> bool {
-        !self.doc_path(id).exists() && !self.archive_path(id).exists()
+        !self.doc_path(id).is_file() && !self.archive_path(id).is_file()
     }
 
     pub fn write_doc(&self, id: TabId, bytes: &[u8]) -> Result<()> {
@@ -347,8 +347,11 @@ impl Store {
 
     pub fn archive_doc(&self, id: TabId) -> Result<()> {
         let from = self.doc_path(id);
-        if from.exists() {
-            fs::rename(&from, self.archive_path(id))?;
+        if from.is_file()
+            && let Err(err) = fs::rename(&from, self.archive_path(id))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
         }
         Ok(())
     }
@@ -356,11 +359,16 @@ impl Store {
     pub fn unarchive_doc(&self, id: TabId) -> Result<()> {
         let from = self.archive_path(id);
         let to = self.doc_path(id);
-        if from.exists() {
-            if to.exists() {
-                fs::remove_file(&from)?;
+        if from.is_file() {
+            let result = if to.is_file() {
+                fs::remove_file(&from)
             } else {
-                fs::rename(&from, &to)?;
+                fs::rename(&from, &to)
+            };
+            if let Err(err) = result
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
             }
         }
         Ok(())
@@ -420,7 +428,14 @@ fn doc_aad(id: TabId) -> Vec<u8> {
 
 /// Keeps an unreadable file around instead of overwriting it.
 fn set_aside(path: &Path) {
-    let _ = fs::rename(path, path.with_extension(format!("unreadable-{}", now())));
+    let ts = now();
+    let mut target = path.with_extension(format!("unreadable-{ts}"));
+    let mut suffix = 1u64;
+    while target.exists() {
+        target = path.with_extension(format!("unreadable-{ts}-{suffix}"));
+        suffix += 1;
+    }
+    let _ = fs::rename(path, target);
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

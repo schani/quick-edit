@@ -405,6 +405,15 @@ fn show_structure_changes(cx: &mut App) {
             if exists {
                 view.tabs_changed(window, cx);
             } else {
+                if tab_drag::TabDrag::dragging(cx).is_some_and(|tab| {
+                    Model::global(cx)
+                        .state
+                        .windows
+                        .iter()
+                        .all(|w| w.tab(tab).is_none())
+                }) {
+                    tab_drag::TabDrag::cancel(window, cx);
+                }
                 window.remove_window();
             }
         });

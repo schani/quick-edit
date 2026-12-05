@@ -1162,7 +1162,7 @@ impl Remote {
                     .with_context(|| format!("{key} (wrong sync code?)"))?;
                 Ok(Got::Found(bytes, etag))
             }
-            304 => Ok(Got::NotModified),
+            304 if if_none_match.is_some() => Ok(Got::NotModified),
             404 => {
                 if is_no_such_bucket(&mut response)? {
                     Err(HttpStatus(404))

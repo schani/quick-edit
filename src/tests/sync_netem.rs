@@ -7351,4 +7351,83 @@ fn hegel_netem_legacy_epoch0_wiped_to_nonzero_epoch_detected_across_poll_upload_
     }
 }
 
+/// Regression test: a rogue/proxy HTTP `304 Not Modified` on an *unconditional* `GET head`
+/// (e.g. after a restart when `Worker::head` is `None` and no `If-None-Match` was sent)
+/// must fail cleanly (`Status::Failed`) rather than being misread as `Got::Missing` / a
+/// false bucket wipe, must preserve `seen`/`epoch`/`uploaded`, and must converge cleanly
+/// once the bucket responds normally again.
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_unconditional_304_not_modified_fails_without_false_wipe(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a = tc.draw(gs::text().alphabet("abcdef").min_size(1).max_size(15));
+    let text_b = tc.draw(gs::text().alphabet("ghijkl").min_size(1).max_size(15));
+    let text_b2 = tc.draw(gs::text().alphabet("mnopqr").min_size(1).max_size(15));
 
+    let bucket = S3Bucket::start();
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0x304A, 50);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0x304B, 50);
+
+    // Phase 1: Both devices sync normally in a non-zero epoch.
+    dev_a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_b.step(), Status::Reached);
+
+    dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    dev_b.notes[&2].commit();
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+
+    let saved_epoch = dev_a.epoch;
+    let saved_uploaded = dev_a.uploaded;
+    let saved_seen = dev_a.seen.clone();
+    assert_ne!(saved_epoch, 0);
+
+    // Phase 2: Restart Device A so its cached `Worker::head` is `None` (unconditional GET head),
+    // and inject a bogus HTTP 304 on `GET head`.
+    let test_upload = tc.draw(gs::booleans());
+    dev_a.restart();
+    let prev_gen = dev_a.generation;
+    if test_upload {
+        let doc = dev_a.notes.get(&3).unwrap();
+        doc.get_text("text").insert(0, "local-edit").unwrap();
+        doc.commit();
+        dev_a.enqueue_upload(DocKey::Note(3));
+    }
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("GET"),
+        key_prefix: format!("{TEST_PREFIX}head"),
+        status: 304,
+    });
+
+    let status = dev_a.step();
+    assert!(
+        matches!(status, Status::Failed(_)),
+        "unconditional 304 on GET head must fail, not silently treat head as missing; got {status:?}"
+    );
+    assert_eq!(
+        dev_a.generation, prev_gen,
+        "unconditional 304 must NOT trigger a false bucket wipe"
+    );
+    assert_eq!(dev_a.epoch, saved_epoch);
+    assert_eq!(dev_a.uploaded, saved_uploaded);
+    assert_eq!(dev_a.seen, saved_seen);
+
+    // Phase 3: Device B writes another update; Device A recovers on next poll and converges.
+    {
+        let doc = dev_b.notes.get(&2).unwrap();
+        let pos = doc.get_text("text").len_unicode();
+        doc.get_text("text").insert(pos, &text_b2).unwrap();
+        doc.commit();
+    }
+    dev_b.enqueue_upload(DocKey::Note(2));
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.step(), Status::Reached);
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_a.generation, prev_gen);
+    assert_eq!(dev_a.note_text(1), dev_b.note_text(1));
+    assert_eq!(dev_a.note_text(2), dev_b.note_text(2));
+    assert_eq!(dev_a.note_text(3), dev_b.note_text(3));
+}

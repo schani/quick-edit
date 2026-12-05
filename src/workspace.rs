@@ -184,18 +184,46 @@ impl Workspace {
         let tree = self.tree();
         let mut kept: HashSet<TreeID> = HashSet::new();
         let mut windows = Vec::with_capacity(state.windows.len());
+        let mut window_positions: HashMap<TreeID, usize> = HashMap::new();
         for window in &state.windows {
+            if window.id == 0 {
+                continue;
+            }
             let parent = self.node(&tree, window.id, WINDOW, None)?;
             kept.insert(parent);
-            let mut wanted = Vec::with_capacity(window.tabs.len());
+            let idx = *window_positions.entry(parent).or_insert_with(|| {
+                let idx = windows.len();
+                windows.push((parent, Vec::with_capacity(window.tabs.len())));
+                idx
+            });
             for tab in &window.tabs {
+                if tab.id == 0 {
+                    continue;
+                }
+                if self
+                    .nodes
+                    .get(&(false, tab.id))
+                    .is_some_and(|node| kept.contains(node))
+                {
+                    continue;
+                }
                 let node = self.node(&tree, tab.id, TAB, Some(parent))?;
-                kept.insert(node);
-                wanted.push(node);
+                if kept.insert(node) {
+                    windows[idx].1.push(node);
+                }
             }
-            windows.push((parent, wanted));
         }
         for tab in &state.archived {
+            if tab.id == 0 {
+                continue;
+            }
+            if self
+                .nodes
+                .get(&(false, tab.id))
+                .is_some_and(|node| kept.contains(node))
+            {
+                continue;
+            }
             let node = self.node(&tree, tab.id, TAB, None)?;
             kept.insert(node);
             if meta_i64(&tree, node, ARCHIVED_AT) != Some(tab.archived_at as i64) {
