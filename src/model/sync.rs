@@ -381,17 +381,7 @@ impl Model {
     }
 
     fn apply_to_stored_note(&self, id: u64, updates: &[Vec<u8>]) -> Result<VersionRange> {
-        let doc = LoroDoc::new();
-        if let Some(bytes) = self.store.read_doc(id)? {
-            doc.import(&bytes)?;
-        }
-        let status = doc.import_batch(updates)?;
-        if let Some(pending) = &status.pending {
-            log::warn!("sync: note {id} has pending causal updates: {pending:?}");
-        }
-        self.store
-            .write_doc(id, &doc.export(ExportMode::Snapshot)?)?;
-        Ok(status.success)
+        apply_to_stored_note(&self.store, id, updates)
     }
 
     fn apply_remote_workspace(&mut self, updates: &[Vec<u8>], cx: &mut App) -> Result<()> {
@@ -450,10 +440,17 @@ impl Model {
         let mut batch = Batch::default();
         let keys = std::iter::once(DocKey::Workspace).chain(ids.into_iter().map(DocKey::Note));
         for key in keys {
-            let snapshot = self
-                .loro_doc(key, cx)
-                .and_then(|doc| Ok(doc.export(ExportMode::Snapshot)?));
-            match snapshot {
+            let doc = match self.loro_doc(key, cx) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    log::error!("sync: snapshotting {key:?}: {err:#}");
+                    return;
+                }
+            };
+            if matches!(key, DocKey::Note(_)) && doc.oplog_vv().is_empty() {
+                continue;
+            }
+            match doc.export(ExportMode::Snapshot) {
                 Ok(bytes) => batch.0.push((key, bytes)),
                 Err(err) => {
                     log::error!("sync: snapshotting {key:?}: {err:#}");
@@ -469,3 +466,23 @@ impl Model {
         session.sync.send(Command::Snapshot { batch, covers });
     }
 }
+
+pub(crate) fn apply_to_stored_note(
+    store: &crate::store::Store,
+    id: u64,
+    updates: &[Vec<u8>],
+) -> Result<VersionRange> {
+    let doc = LoroDoc::new();
+    if let Some(bytes) = store.read_doc(id)? {
+        doc.import(&bytes)?;
+    }
+    let status = doc.import_batch(updates)?;
+    if let Some(pending) = &status.pending {
+        log::warn!("sync: note {id} has pending causal updates: {pending:?}");
+    }
+    if !doc.oplog_vv().is_empty() {
+        store.write_doc(id, &doc.export(ExportMode::Snapshot)?)?;
+    }
+    Ok(status.success)
+}
+

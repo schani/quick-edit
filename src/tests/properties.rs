@@ -894,3 +894,305 @@ fn hegel_workspace_and_store_state_machine(tc: TestCase) {
         );
     }
 }
+
+/// Reproduces Bug I: importing an untouched blank note's Loro snapshot via
+/// `apply_to_stored_note` must NOT write a file on disk or flip `store.doc_is_empty(id)`
+/// to `false`, whereas a note with actual history (even if text was later cleared) MUST
+/// be persisted so CRDT tombstones survive.
+#[hegel::test(test_cases = 20)]
+fn apply_to_stored_note_preserves_blank_invariant(tc: TestCase) {
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let blank_id = tc.draw(gs::integers::<u64>().min_value(1).max_value(50_000));
+    let cleared_id = blank_id + 50_001;
+    let body = tc.draw(gs::text().min_size(1).max_size(40));
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-blank-note-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+
+    // 1. Untouched LoroDoc exported as Snapshot (oplog_vv is empty).
+    let blank_doc = LoroDoc::new();
+    let blank_snap = blank_doc.export(ExportMode::Snapshot).unwrap();
+    crate::model::apply_to_stored_note(&store, blank_id, &[blank_snap]).unwrap();
+    assert!(
+        store.doc_is_empty(blank_id),
+        "Bug I: untouched blank snapshot created a file for note {blank_id}"
+    );
+    assert!(
+        !store.doc_ids().unwrap().contains(&blank_id),
+        "Bug I: untouched blank note {blank_id} appeared in store.doc_ids()"
+    );
+
+    // 2. A note that was edited and then cleared has non-empty oplog_vv and MUST be kept.
+    let cleared_doc = LoroDoc::new();
+    let text = cleared_doc.get_text("text");
+    text.insert(0, &body).unwrap();
+    let char_len = body.chars().count();
+    text.delete(0, char_len).unwrap();
+    cleared_doc.commit();
+    let cleared_snap = cleared_doc.export(ExportMode::Snapshot).unwrap();
+    crate::model::apply_to_stored_note(&store, cleared_id, &[cleared_snap]).unwrap();
+    assert!(
+        !store.doc_is_empty(cleared_id),
+        "note with non-empty CRDT history must be persisted"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reproduces Bug J: two replicas concurrently move the last two tabs out of Window 1
+/// into Window 2. Merging leaves Window 1 with zero children in the CRDT tree.
+/// Projecting + normalizing + re-updating + re-syncing must NOT fabricate diverging
+/// random ghost tabs on each replica; Window 1 should vanish cleanly and both replicas
+/// must converge with only Window 2 containing all tabs.
+#[hegel::test(test_cases = 20)]
+fn workspace_concurrent_empty_window_no_ghost_tabs(tc: TestCase) {
+    let a_higher_peer = tc.draw(gs::booleans());
+    let (peer_a, peer_b) = if a_higher_peer { (20, 10) } else { (10, 20) };
+    let archive_instead_of_move = tc.draw(gs::booleans());
+
+    let mut ws_a = Workspace::load(None).unwrap();
+    ws_a.doc().set_peer_id(peer_a).unwrap();
+    let make_init = || State {
+        windows: vec![
+            WindowState {
+                id: 1,
+                tabs: vec![
+                    TabState { id: 10, ..Default::default() },
+                    TabState { id: 11, ..Default::default() },
+                ],
+                active_tab: 10,
+                open: true,
+                bounds: None,
+                last_activated: 1,
+            },
+            WindowState {
+                id: 2,
+                tabs: vec![TabState { id: 20, ..Default::default() }],
+                active_tab: 20,
+                open: true,
+                bounds: None,
+                last_activated: 2,
+            },
+        ],
+        ..Default::default()
+    };
+    ws_a.update(&make_init()).unwrap();
+
+    let snap = ws_a.snapshot().unwrap();
+    let mut ws_b = Workspace::load(Some(&snap)).unwrap();
+    ws_b.doc().set_peer_id(peer_b).unwrap();
+
+    // Replica A removes tab 10 from Window 1 (moves to Window 2 or archives).
+    let mut state_a = make_init();
+    let t10 = state_a.windows[0].tabs.remove(0);
+    if archive_instead_of_move {
+        state_a.archived.push(ArchivedTab { id: t10.id, archived_at: 100 });
+    } else {
+        state_a.windows[1].tabs.push(t10);
+    }
+    ws_a.update(&state_a).unwrap();
+
+    // Replica B concurrently removes tab 11 from Window 1.
+    let mut state_b = make_init();
+    let t11 = state_b.windows[0].tabs.remove(1);
+    if archive_instead_of_move {
+        state_b.archived.push(ArchivedTab { id: t11.id, archived_at: 200 });
+    } else {
+        state_b.windows[1].tabs.push(t11);
+    }
+    ws_b.update(&state_b).unwrap();
+
+    // Round 1 merge — mirrors `Model::apply_remote_workspace`:
+    // project -> normalize -> save_state_now (`workspace.update(&state)`).
+    let upd_a1 = ws_a.doc().export(ExportMode::all_updates()).unwrap();
+    let upd_b1 = ws_b.doc().export(ExportMode::all_updates()).unwrap();
+
+    ws_a.import(&[upd_b1]).unwrap();
+    state_a = ws_a.project(state_a);
+    state_a.normalize();
+    ws_a.update(&state_a).unwrap();
+
+    ws_b.import(&[upd_a1]).unwrap();
+    state_b = ws_b.project(state_b);
+    state_b.normalize();
+    ws_b.update(&state_b).unwrap();
+
+    // Round 2 merge: if either replica fabricated a random ghost tab, it now spreads!
+    let upd_a2 = ws_a.doc().export(ExportMode::all_updates()).unwrap();
+    let upd_b2 = ws_b.doc().export(ExportMode::all_updates()).unwrap();
+    ws_a.import(&[upd_b2]).unwrap();
+    state_a = ws_a.project(state_a);
+    state_a.normalize();
+    ws_b.import(&[upd_a2]).unwrap();
+    state_b = ws_b.project(state_b);
+    state_b.normalize();
+
+    assert_eq!(
+        canonical_structure(&state_a),
+        canonical_structure(&state_b),
+        "replicas diverged after concurrent empty window merge"
+    );
+    assert!(
+        state_a.window(1).is_none(),
+        "Bug J: empty Window 1 survived with fabricated ghost tab(s): {:?}",
+        state_a.window(1).map(|w| w.tabs.iter().map(|t| t.id).collect::<Vec<_>>())
+    );
+    let all_live_ids: BTreeSet<u64> = state_a
+        .windows
+        .iter()
+        .flat_map(|w| w.tabs.iter().map(|t| t.id))
+        .collect();
+    if archive_instead_of_move {
+        assert_eq!(all_live_ids, BTreeSet::from([20]));
+    } else {
+        assert_eq!(all_live_ids, BTreeSet::from([10, 11, 20]));
+    }
+}
+
+/// Probes LoroTree + Workspace behavior when Replica A deletes Window 1 while Replica B
+/// concurrently adds a new tab (or moves an existing tab) into Window 1.
+#[hegel::test(test_cases = 20)]
+fn workspace_concurrent_delete_window_vs_add_tab(tc: TestCase) {
+    let a_higher_peer = tc.draw(gs::booleans());
+    let (peer_a, peer_b) = if a_higher_peer { (20, 10) } else { (10, 20) };
+    let move_existing = tc.draw(gs::booleans());
+
+    let mut ws_a = Workspace::load(None).unwrap();
+    ws_a.doc().set_peer_id(peer_a).unwrap();
+    let make_init = || State {
+        windows: vec![
+            WindowState {
+                id: 1,
+                tabs: vec![TabState { id: 10, ..Default::default() }],
+                active_tab: 10,
+                open: true,
+                bounds: None,
+                last_activated: 1,
+            },
+            WindowState {
+                id: 2,
+                tabs: vec![
+                    TabState { id: 20, ..Default::default() },
+                    TabState { id: 21, ..Default::default() },
+                ],
+                active_tab: 20,
+                open: true,
+                bounds: None,
+                last_activated: 2,
+            },
+        ],
+        ..Default::default()
+    };
+    ws_a.update(&make_init()).unwrap();
+
+    let snap = ws_a.snapshot().unwrap();
+    let mut ws_b = Workspace::load(Some(&snap)).unwrap();
+    ws_b.doc().set_peer_id(peer_b).unwrap();
+
+    // Replica A closes/discards Window 1 (removes window 1 and its blank tab 10).
+    let mut state_a = make_init();
+    state_a.windows.retain(|w| w.id != 1);
+    ws_a.update(&state_a).unwrap();
+
+    // Replica B concurrently adds tab 30 to Window 1 (or moves tab 21 into Window 1).
+    let mut state_b = make_init();
+    if move_existing {
+        let t21 = state_b.windows[1].tabs.remove(1);
+        state_b.windows[0].tabs.push(t21);
+    } else {
+        state_b.windows[0].tabs.push(TabState { id: 30, ..Default::default() });
+    }
+    ws_b.update(&state_b).unwrap();
+
+    // Exchange updates both ways.
+    let upd_a = ws_a.doc().export(ExportMode::all_updates()).unwrap();
+    let upd_b = ws_b.doc().export(ExportMode::all_updates()).unwrap();
+    ws_a.import(&[upd_b]).unwrap();
+    ws_b.import(&[upd_a]).unwrap();
+
+    let proj_a = ws_a.project(state_a);
+    let proj_b = ws_b.project(state_b);
+    assert_eq!(
+        canonical_structure(&proj_a),
+        canonical_structure(&proj_b),
+        "replicas diverged on concurrent window delete vs tab add/move"
+    );
+    // Crucially, no live tab should have silently turned into an archived tab with archived_at == 0,
+    // and every projected window must have non-empty tabs.
+    assert!(
+        proj_a.archived.is_empty(),
+        "tab unexpectedly became archived during concurrent window delete: {:?}",
+        proj_a.archived.iter().map(|a| (a.id, a.archived_at)).collect::<Vec<_>>()
+    );
+    for w in &proj_a.windows {
+        assert!(!w.tabs.is_empty(), "empty window {} after merge", w.id);
+    }
+
+    // Round 2: calling `update` and re-exchanging must keep both replicas clean and converged.
+    ws_a.update(&proj_a).unwrap();
+    ws_b.update(&proj_b).unwrap();
+    let upd_a2 = ws_a.doc().export(ExportMode::all_updates()).unwrap();
+    let upd_b2 = ws_b.doc().export(ExportMode::all_updates()).unwrap();
+    ws_a.import(&[upd_b2]).unwrap();
+    ws_b.import(&[upd_a2]).unwrap();
+    let proj_a2 = ws_a.project(proj_a);
+    let proj_b2 = ws_b.project(proj_b);
+    assert_eq!(canonical_structure(&proj_a2), canonical_structure(&proj_b2));
+}
+
+/// Verifies that archiving -> unarchiving -> re-archiving a tab updates its `archived_at`
+/// timestamp in the workspace CRDT instead of keeping the stale original timestamp.
+#[hegel::test(test_cases = 20)]
+fn workspace_rearchive_updates_archived_at(tc: TestCase) {
+    let t1 = tc.draw(gs::integers::<u64>().min_value(1).max_value(1_000_000));
+    let delta = tc.draw(gs::integers::<u64>().min_value(1).max_value(1_000_000));
+    let t2 = t1 + delta;
+
+    let mut ws = Workspace::load(None).unwrap();
+    let mut state = State {
+        windows: vec![WindowState {
+            id: 1,
+            tabs: vec![
+                TabState { id: 10, ..Default::default() },
+                TabState { id: 11, ..Default::default() },
+            ],
+            active_tab: 10,
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        }],
+        ..Default::default()
+    };
+    ws.update(&state).unwrap();
+
+    // Archive tab 11 at t1.
+    let t11 = state.windows[0].tabs.remove(1);
+    state.archived.push(ArchivedTab { id: t11.id, archived_at: t1 });
+    ws.update(&state).unwrap();
+    let p1 = ws.project(State::default());
+    assert_eq!(p1.archived.len(), 1);
+    assert_eq!(p1.archived[0].archived_at, t1);
+
+    // Unarchive tab 11 back into Window 1.
+    state.archived.clear();
+    state.windows[0].tabs.push(TabState { id: 11, ..Default::default() });
+    ws.update(&state).unwrap();
+
+    // Re-archive tab 11 at t2.
+    state.windows[0].tabs.retain(|t| t.id != 11);
+    state.archived.push(ArchivedTab { id: 11, archived_at: t2 });
+    ws.update(&state).unwrap();
+
+    let p2 = ws.project(State::default());
+    assert_eq!(p2.archived.len(), 1);
+    assert_eq!(
+        p2.archived[0].archived_at, t2,
+        "re-archiving tab 11 kept stale archived_at={t1} instead of {t2}"
+    );
+}
+
+

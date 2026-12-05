@@ -4,6 +4,8 @@
 mod sync;
 
 pub use sync::SyncStatus;
+#[cfg(test)]
+pub(crate) use sync::apply_to_stored_note;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -352,18 +354,21 @@ impl Model {
                 .inspect_err(|err| log::error!("unreadable workspace: {err:#}"))
                 .ok()
         });
-        let (workspace, mut state) = match workspace {
+        let (mut workspace, mut state, rebuilt) = match workspace {
             Some(workspace) => {
                 let state = workspace.project(state);
-                (workspace, state)
+                (workspace, state, false)
             }
             // Rebuilt from the state, which has the same structure.
             None => {
                 store.convert_docs(note_from_text)?;
-                (Workspace::load(None)?, state)
+                (Workspace::load(None)?, state, true)
             }
         };
         state.normalize();
+        if rebuilt {
+            workspace.update(&state)?;
+        }
         cx.set_global(Model {
             store,
             state,

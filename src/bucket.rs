@@ -249,6 +249,7 @@ impl Sync {
                     to_delete: VecDeque::new(),
                     pending_snapshot_key: None,
                     pending_replaced_snapshot: None,
+                    pending_snapshot_attempted: false,
                     snapshot_wanted: false,
                     snapshot_after,
                 }
@@ -292,6 +293,8 @@ pub(crate) struct Worker {
     pending_snapshot_key: Option<String>,
     /// Previous snapshot key observed before a `replace_head` whose outcome was ambiguous.
     pending_replaced_snapshot: Option<String>,
+    /// Whether `replace_head` was previously attempted for the pending snapshot with an ambiguous outcome.
+    pending_snapshot_attempted: bool,
     snapshot_wanted: bool,
     snapshot_after: u64,
 }
@@ -316,6 +319,7 @@ impl Worker {
             to_delete: VecDeque::new(),
             pending_snapshot_key: None,
             pending_replaced_snapshot: None,
+            pending_snapshot_attempted: false,
             snapshot_wanted: false,
             snapshot_after,
         })
@@ -402,6 +406,7 @@ impl Worker {
                     self.snapshot(batch.encode(), covers.clone())?;
                     self.pending_snapshot_key = None;
                     self.pending_replaced_snapshot = None;
+                    self.pending_snapshot_attempted = false;
                     self.snapshot_wanted = false;
                 }
                 Command::Active(_) => {}
@@ -523,6 +528,17 @@ impl Worker {
             if superseded {
                 // Someone else's newer or equivalent snapshot got there first.
                 self.to_delete.push_back(key);
+                if self.pending_snapshot_attempted {
+                    // Our earlier ambiguous `replace_head` may have committed before being
+                    // superseded; the superseding snapshot only deleted logs above our
+                    // `covers`, so ensure logs covered by both snapshots are cleaned up.
+                    for (&device, &n) in &covers {
+                        let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
+                        for k in 1..=up_to {
+                            self.to_delete.push_back(log_key(device, k));
+                        }
+                    }
+                }
                 return Ok(());
             }
             head.snapshot = Some(Snapshot {
@@ -530,11 +546,14 @@ impl Worker {
                 covers: covers.clone(),
             });
             self.pending_replaced_snapshot = old.as_ref().map(|s| s.key.clone());
+            self.pending_snapshot_attempted = true;
             if !self.replace_head(head, etag)? {
                 self.pending_replaced_snapshot = None;
+                self.pending_snapshot_attempted = false;
                 continue;
             }
             self.pending_replaced_snapshot = None;
+            self.pending_snapshot_attempted = false;
             for (&device, &n) in &covers {
                 let from = old_covers.get(&device).copied().unwrap_or(0) + 1;
                 for k in from..=n {

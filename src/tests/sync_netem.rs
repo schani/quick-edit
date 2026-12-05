@@ -1225,21 +1225,83 @@ fn hegel_snapshot_covers_zero_does_not_stall_compaction(tc: TestCase) {
     );
 }
 
+/// Reproduces Bug H: Device 1's snapshot (`covers = { 1: 2 }`) hits `DropAfterCommit` on
+/// `PUT head` (committing `head.snapshot = snap/A`, while `log/1/1` and `log/1/2` are still
+/// in the bucket). Before Device 1 retries, Device 2 polls `snap/A`, uploads `log/2/1`, and
+/// commits `snap/B` (`covers = { 1: 2, 2: 1 }`). Device 2 sees `old_covers[1] == 2` so it
+/// doesn't delete `log/1/1..=2`. When Device 1 retries, `superseded` is true — if Device 1
+/// returns without cleaning up the covered logs it had attempted to compact, `log/1/1..=2`
+/// are permanently leaked in the bucket!
+#[hegel::test(test_cases = 10)]
+fn hegel_snapshot_drop_after_commit_superseded_no_leaked_logs(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let s1 = tc.draw(gs::text().alphabet("abc123").min_size(1).max_size(10));
+    let s2 = tc.draw(gs::text().alphabet("def456").min_size(1).max_size(10));
+    let s3 = tc.draw(gs::text().alphabet("xyz789").min_size(1).max_size(10));
+
+    let mut cluster = Cluster::new(2, seed, 50);
+
+    // 1. Device 1 uploads `log/1/1` and `log/1/2`.
+    for s in [&s1, &s2] {
+        let dev1 = &mut cluster.devices[0];
+        let doc = dev1.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let end = text.to_string().chars().count();
+        text.insert(end, s).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev1.step(), Status::Reached);
+    }
+
+    // 2. Device 1 enqueues Snapshot(covers = { 1: 2 }), and `PUT head` commits then resets TCP.
+    cluster.devices[0].enqueue_snapshot();
+    cluster.bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    assert_eq!(cluster.devices[0].step(), Status::Unreachable);
+
+    // 3. Before Device 1 retries, Device 2 polls Device 1's committed snapshot, uploads
+    //    `log/2/1`, and commits a newer snapshot covering `{ 1: 2, 2: 1 }`.
+    assert_eq!(cluster.devices[1].step(), Status::Reached);
+    {
+        let dev2 = &mut cluster.devices[1];
+        let doc = dev2.notes.get(&2).unwrap();
+        doc.get_text("text").insert(0, &s3).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&2).unwrap().import(&upd).unwrap();
+        dev2.enqueue_upload(DocKey::Note(2));
+        assert_eq!(dev2.step(), Status::Reached);
+        dev2.enqueue_snapshot();
+        assert_eq!(dev2.step(), Status::Reached);
+    }
+
+    // 4. Now heal and let Device 1 retry its pending snapshot; `check_no_leaked_objects`
+    //    inside `heal_and_verify_convergence` verifies zero leaked logs or snapshots!
+    cluster.heal_and_verify_convergence();
+}
+
 /// Concurrent Hegel state machine driving 3 REAL background `bucket::Sync` threads
 /// simultaneously against one shared S3 bucket through `tokio-netem` proxies with
 /// latency, TCP slicing, throttling, partitions, and transient HTTP 503s.
+struct LiveDeviceState {
+    events: UnboundedReceiver<Event>,
+    notes: BTreeMap<u64, LoroDoc>,
+    sent: HashMap<DocKey, VersionVector>,
+    known: HashMap<DocKey, VersionVector>,
+    in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
+    seen: Seen,
+    uploaded: u64,
+    last_status: Option<Status>,
+}
+
 struct LiveDevice {
     id: u64,
     link: NetemLink,
     sync: Sync,
-    events: Mutex<UnboundedReceiver<Event>>,
-    notes: Mutex<BTreeMap<u64, LoroDoc>>,
-    sent: Mutex<HashMap<DocKey, VersionVector>>,
-    known: Mutex<HashMap<DocKey, VersionVector>>,
-    in_flight: Mutex<VecDeque<Vec<(DocKey, VersionVector)>>>,
-    seen: Mutex<Seen>,
-    uploaded: Mutex<u64>,
-    last_status: Mutex<Option<Status>>,
+    state: Mutex<LiveDeviceState>,
 }
 
 impl LiveDevice {
@@ -1268,28 +1330,28 @@ impl LiveDevice {
             id,
             link,
             sync,
-            events: Mutex::new(rx),
-            notes: Mutex::new(notes),
-            sent: Mutex::new(HashMap::new()),
-            known: Mutex::new(HashMap::new()),
-            in_flight: Mutex::new(VecDeque::new()),
-            seen: Mutex::new(Seen::new()),
-            uploaded: Mutex::new(0),
-            last_status: Mutex::new(None),
+            state: Mutex::new(LiveDeviceState {
+                events: rx,
+                notes,
+                sent: HashMap::new(),
+                known: HashMap::new(),
+                in_flight: VecDeque::new(),
+                seen: Seen::new(),
+                uploaded: 0,
+                last_status: None,
+            }),
         }
     }
 
-    fn drain(&self) {
-        let mut rx = self.events.lock().unwrap();
-        while let Ok(event) = rx.try_recv() {
+    fn drain_locked(&self, st: &mut LiveDeviceState) {
+        while let Ok(event) = st.events.try_recv() {
             match event {
                 Event::Uploaded { seq } => {
-                    let batch = self.in_flight.lock().unwrap().pop_front().unwrap_or_default();
-                    let mut known = self.known.lock().unwrap();
+                    let batch = st.in_flight.pop_front().unwrap_or_default();
                     for (key, vv) in batch {
-                        known.entry(key).or_default().merge(&vv);
+                        st.known.entry(key).or_default().merge(&vv);
                     }
-                    *self.uploaded.lock().unwrap() = seq;
+                    st.uploaded = seq;
                 }
                 Event::Remote { batches, seen } => {
                     let mut grouped: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
@@ -1298,11 +1360,9 @@ impl LiveDevice {
                             grouped.entry(id).or_default().push(bytes);
                         }
                     }
-                    let mut notes = self.notes.lock().unwrap();
-                    let mut known = self.known.lock().unwrap();
-                    let mut sent = self.sent.lock().unwrap();
                     for (id, updates) in grouped {
-                        let stored = notes
+                        let stored = st
+                            .notes
                             .get(&id)
                             .map(|d| d.export(ExportMode::Snapshot).unwrap());
                         let fresh = LoroDoc::new();
@@ -1311,12 +1371,18 @@ impl LiveDevice {
                             fresh.import(&bytes).unwrap();
                         }
                         let status = fresh.import_batch(&updates).expect("import remote");
+                        assert!(
+                            status.pending.is_none(),
+                            "device {} received causally incomplete remote updates for note {id}: {:?}",
+                            self.id,
+                            status.pending
+                        );
                         let persisted = fresh.export(ExportMode::Snapshot).unwrap();
                         let reloaded = LoroDoc::new();
                         reloaded.set_peer_id(self.id * 100 + id).unwrap();
                         reloaded.import(&persisted).unwrap();
-                        notes.insert(id, reloaded);
-                        for map in [&mut *known, &mut *sent] {
+                        st.notes.insert(id, reloaded);
+                        for map in [&mut st.known, &mut st.sent] {
                             let vv = map.entry(DocKey::Note(id)).or_default();
                             for (&peer, &(_, end)) in status.success.iter() {
                                 if vv.get(&peer).is_none_or(|&c| c < end) {
@@ -1325,12 +1391,11 @@ impl LiveDevice {
                             }
                         }
                     }
-                    *self.seen.lock().unwrap() = seen;
+                    st.seen = seen;
                 }
                 Event::WantSnapshot => {
-                    let notes = self.notes.lock().unwrap();
                     let mut batch = Batch::default();
-                    for (&id, doc) in notes.iter() {
+                    for (&id, doc) in &st.notes {
                         if !doc.oplog_vv().is_empty() {
                             batch.0.push((
                                 DocKey::Note(id),
@@ -1338,15 +1403,20 @@ impl LiveDevice {
                             ));
                         }
                     }
-                    let mut covers = self.seen.lock().unwrap().clone();
-                    covers.insert(self.id, *self.uploaded.lock().unwrap());
+                    let mut covers = st.seen.clone();
+                    covers.insert(self.id, st.uploaded);
                     self.sync.send(Command::Snapshot { batch, covers });
                 }
                 Event::Status(s) => {
-                    *self.last_status.lock().unwrap() = Some(s);
+                    st.last_status = Some(s);
                 }
             }
         }
+    }
+
+    fn drain(&self) {
+        let mut st = self.state.lock().unwrap();
+        self.drain_locked(&mut st);
     }
 }
 
@@ -1393,8 +1463,9 @@ impl ConcurrentNetemSync {
             let converged = NOTE_IDS.iter().all(|id| {
                 let expected = oracle[id].get_text("text").to_string();
                 self.devices.iter().all(|d| {
-                    d.notes.lock().unwrap()[id].get_text("text").to_string() == expected
-                        && *d.last_status.lock().unwrap() == Some(Status::Reached)
+                    let st = d.state.lock().unwrap();
+                    st.notes[id].get_text("text").to_string() == expected
+                        && st.last_status == Some(Status::Reached)
                 })
             });
             drop(oracle);
@@ -1406,14 +1477,15 @@ impl ConcurrentNetemSync {
                 for id in NOTE_IDS {
                     let expected = oracle[&id].get_text("text").to_string();
                     for d in &self.devices {
-                        let actual = d.notes.lock().unwrap()[&id].get_text("text").to_string();
+                        let st = d.state.lock().unwrap();
+                        let actual = st.notes[&id].get_text("text").to_string();
                         assert_eq!(
                             actual,
                             expected,
                             "concurrent netem convergence timeout on note {id}, device {} (status={:?}, seen={:?})",
                             d.id,
-                            *d.last_status.lock().unwrap(),
-                            *d.seen.lock().unwrap()
+                            st.last_status,
+                            st.seen
                         );
                     }
                 }
@@ -1432,29 +1504,26 @@ impl ConcurrentNetemSync {
         let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(NOTE_IDS.len() - 1))];
         let s = tc.draw(gs::text().alphabet("xyz01 🚀").min_size(1).max_size(4));
         let dev = &self.devices[dev_idx];
-        let (batch, to, full_upd) = {
-            let notes = dev.notes.lock().unwrap();
-            let doc = &notes[&note_id];
+        let full_upd = {
+            let mut st = dev.state.lock().unwrap();
+            dev.drain_locked(&mut st);
+            let doc = &st.notes[&note_id];
             let text = doc.get_text("text");
             let len = text.to_string().chars().count();
             let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
             text.insert(pos, &s).unwrap();
             doc.commit();
-            let mut sent = dev.sent.lock().unwrap();
-            let from = sent.get(&DocKey::Note(note_id)).cloned().unwrap_or_default();
+            let from = st.sent.get(&DocKey::Note(note_id)).cloned().unwrap_or_default();
             let to = doc.oplog_vv();
             let bytes = doc.export(ExportMode::updates(&from)).unwrap();
-            sent.insert(DocKey::Note(note_id), to.clone());
             let full = doc.export(ExportMode::all_updates()).unwrap();
-            (Batch(vec![(DocKey::Note(note_id), bytes)]), to, full)
+            st.sent.insert(DocKey::Note(note_id), to.clone());
+            st.in_flight.push_back(vec![(DocKey::Note(note_id), to)]);
+            dev.sync
+                .send(Command::Upload(Batch(vec![(DocKey::Note(note_id), bytes)])));
+            full
         };
         self.oracle.lock().unwrap()[&note_id].import(&full_upd).unwrap();
-        dev.in_flight
-            .lock()
-            .unwrap()
-            .push_back(vec![(DocKey::Note(note_id), to)]);
-        dev.sync.send(Command::Upload(batch));
-        dev.drain();
     }
 
     #[rule(groups = ["concurrent"], weight = 3)]

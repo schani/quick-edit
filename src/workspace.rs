@@ -88,7 +88,7 @@ impl Workspace {
                 continue;
             };
             if meta_str(&tree, root, KIND).as_deref() == Some(WINDOW) {
-                let tabs = tree
+                let tabs: Vec<TabState> = tree
                     .children(root)
                     .unwrap_or_default()
                     .into_iter()
@@ -101,6 +101,9 @@ impl Workspace {
                         })
                     })
                     .collect();
+                if tabs.is_empty() {
+                    continue;
+                }
                 state.windows.push(match windows.remove(&id) {
                     Some(window) => WindowState { tabs, ..window },
                     None => WindowState {
@@ -140,7 +143,7 @@ impl Workspace {
         for tab in &state.archived {
             live.insert(tab.id);
             let node = self.node(&tree, tab.id, TAB, None)?;
-            if meta_i64(&tree, node, ARCHIVED_AT).is_none() {
+            if meta_i64(&tree, node, ARCHIVED_AT) != Some(tab.archived_at as i64) {
                 tree.get_meta(node)?
                     .insert(ARCHIVED_AT, tab.archived_at as i64)?;
             }
