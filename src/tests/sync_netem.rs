@@ -8537,4 +8537,873 @@ fn hegel_netem_head_epoch_zero_rejected_cleanly_and_recovers(tc: TestCase) {
     assert_eq!(actual_objs, expected_objs);
 }
 
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_active_background_wakeup_and_convergence(tc: TestCase) {
+    // Exercises the live `Sync` worker thread (`Worker::run`) transitioning between
+    // `Command::Active(false)` (long 30s background poll) and `Command::Active(true)`
+    // (short 20ms foreground poll). Verifies:
+    // 1. Uploads issued while `Active(false)` are flushed immediately without waiting 30s.
+    // 2. Switching back to `Command::Active(true)` immediately wakes the worker from its
+    //    30s background sleep and pulls all remote updates & snapshots.
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_bg = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
+            .min_size(1)
+            .max_size(16),
+    );
+    let text_peer_1 = tc.draw(
+        gs::text()
+            .alphabet("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            .min_size(1)
+            .max_size(12),
+    );
+    let text_peer_2 = tc.draw(
+        gs::text()
+            .alphabet("0123456789")
+            .min_size(1)
+            .max_size(12),
+    );
+
+    let bucket = S3Bucket::start();
+    let link_a = bucket.new_netem_link(seed);
+    let link_b = bucket.new_netem_link(seed ^ 0xBEEF);
+    link_a.delay.set(Duration::from_millis(2));
+    link_b.delay.set(Duration::from_millis(2));
+
+    let code_a = link_a.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+    let code_b = link_b.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+
+    let (tx_a, mut rx_a) = mpsc::unbounded();
+    let (tx_b, mut rx_b) = mpsc::unbounded();
+
+    // Very long background_poll (30s) so any failure to wake immediately on Command::Active(true)
+    // or Command::Upload while backgrounded will deterministically time out the 3s deadline.
+    let sync_a = Sync::start_for_test(
+        &code_a,
+        1,
+        Seen::new(),
+        0,
+        0,
+        tx_a,
+        2,
+        Duration::from_millis(20),
+        Duration::from_secs(30),
+        Duration::from_secs(2),
+    )
+    .expect("start sync_a");
+    let sync_b = Sync::start_for_test(
+        &code_b,
+        2,
+        Seen::new(),
+        0,
+        0,
+        tx_b,
+        2,
+        Duration::from_millis(20),
+        Duration::from_millis(20),
+        Duration::from_secs(2),
+    )
+    .expect("start sync_b");
+
+    // Put device A into background mode and wait until it completes its initial poll.
+    sync_a.send(Command::Active(false));
+    let wait_reached = |rx: &mut UnboundedReceiver<Event>| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, Event::Status(Status::Reached)) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("worker did not reach Status::Reached");
+    };
+    wait_reached(&mut rx_a);
+    wait_reached(&mut rx_b);
+
+    // 1. While device A is backgrounded (30s sleep), send an Upload — it must flush immediately.
+    let doc_a = LoroDoc::new();
+    doc_a.set_peer_id(101).unwrap();
+    doc_a.get_text("text").insert(0, &text_bg).unwrap();
+    doc_a.commit();
+    sync_a.send(Command::Upload {
+        batch: Batch(vec![(DocKey::Note(1), doc_a.export(ExportMode::all_updates()).unwrap())]),
+        generation: 0,
+    });
+
+    let doc_b = LoroDoc::new();
+    doc_b.set_peer_id(201).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while doc_b.get_text("text").to_string() != text_bg {
+        assert!(
+            Instant::now() < deadline,
+            "device B did not receive device A's background upload within 3s"
+        );
+        while let Ok(ev) = rx_b.try_recv() {
+            if let Event::Remote { batches, .. } = ev {
+                for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                    if key == DocKey::Note(1) {
+                        doc_b.import(&bytes).unwrap();
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. Now device B pushes two sequential edits while device A is still in 30s background sleep.
+    let mut b_seen = Seen::new();
+    let mut b_epoch = 0u64;
+    let mut b_uploaded = 0u64;
+    for chunk in [&text_peer_1, &text_peer_2] {
+        let from = doc_b.oplog_vv();
+        let len = doc_b.get_text("text").len_unicode();
+        doc_b.get_text("text").insert(len, chunk).unwrap();
+        doc_b.commit();
+        sync_b.send(Command::Upload {
+            batch: Batch(vec![(DocKey::Note(1), doc_b.export(ExportMode::updates(&from)).unwrap())]),
+            generation: 0,
+        });
+        let target_uploaded = b_uploaded + 1;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while b_uploaded < target_uploaded {
+            assert!(Instant::now() < deadline, "device B upload did not commit");
+            while let Ok(ev) = rx_b.try_recv() {
+                match ev {
+                    Event::Uploaded { seq, epoch } => {
+                        b_uploaded = seq;
+                        b_epoch = epoch;
+                    }
+                    Event::Remote { seen, epoch, .. } => {
+                        b_seen = seen;
+                        if epoch != 0 {
+                            b_epoch = epoch;
+                        }
+                    }
+                    Event::WantSnapshot => {
+                        let mut covers = b_seen.clone();
+                        covers.insert(2, b_uploaded);
+                        sync_b.send(Command::Snapshot {
+                            batch: Batch(vec![(
+                                DocKey::Note(1),
+                                doc_b.export(ExportMode::Snapshot).unwrap(),
+                            )]),
+                            covers,
+                            epoch: b_epoch,
+                            generation: 0,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // 3. Wake device A with `Command::Active(true)`: it must wake immediately and converge!
+    let expected = doc_b.get_text("text").to_string();
+    sync_a.send(Command::Active(true));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while doc_a.get_text("text").to_string() != expected {
+        assert!(
+            Instant::now() < deadline,
+            "device A did not wake immediately on Command::Active(true) (got {:?}, expected {:?})",
+            doc_a.get_text("text").to_string(),
+            expected
+        );
+        while let Ok(ev) = rx_a.try_recv() {
+            if let Event::Remote { batches, .. } = ev {
+                for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                    if key == DocKey::Note(1) {
+                        doc_a.import(&bytes).unwrap();
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(doc_a.get_text("text").to_string(), expected);
+}
+
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_empty_and_nested_prefixes_with_201_put_and_aws_404(tc: TestCase) {
+    // Exercises S3-compatible server behaviors (201 Created on PUT, AWS 404 NoSuchKey on
+    // conditional PUT If-Match) across empty (`""`), flat (`"qe-"`), and nested (`"org/team/notes/"`)
+    // bucket prefixes with multi-device uploads, snapshot compaction, and bucket wipe recovery.
+    let seed = tc.draw(gs::integers::<u64>());
+    let prefix_choice = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let prefix = match prefix_choice {
+        0 => "",
+        1 => "qe-",
+        _ => "org/team/notes/",
+    };
+    let use_201 = tc.draw(gs::booleans());
+    let use_aws_404 = tc.draw(gs::booleans());
+    let text_a = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyzé🦀")
+            .min_size(1)
+            .max_size(12),
+    );
+    let text_b = tc.draw(
+        gs::text()
+            .alphabet("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123")
+            .min_size(1)
+            .max_size(12),
+    );
+
+    let bucket = S3Bucket::start();
+    if use_201 {
+        bucket.set_put_success_status(201);
+    }
+    if use_aws_404 {
+        bucket.set_if_match_missing_status(404);
+    }
+
+    let mut a = Device::new_with_config(1, &bucket, prefix, TEST_KEY, seed, 2);
+    let mut b = Device::new_with_config(2, &bucket, prefix, TEST_KEY, seed ^ 0x3333, 2);
+
+    // Concurrent edits + compaction across the chosen prefix.
+    a.notes[&1].get_text("text").insert(0, &text_a).unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+
+    b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+    b.notes[&2].commit();
+    b.enqueue_upload(DocKey::Note(2));
+
+    for _ in 0..8 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+    }
+
+    // Trigger an external wipe (which hits conditional PUT If-Match -> 404/412 when `a` uploads next)
+    // and add more edits from both devices.
+    bucket.clear_objects();
+    a.notes[&1].get_text("text").insert(0, "post-").unwrap();
+    a.notes[&1].commit();
+    a.enqueue_upload(DocKey::Note(1));
+
+    for _ in 0..10 {
+        let _ = a.step();
+        let _ = b.step();
+    }
+    for _ in 0..6 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+    }
+
+    let mut joiner = Device::new_with_config(3, &bucket, prefix, TEST_KEY, seed ^ 0x9999, 2);
+    for _ in 0..4 {
+        assert_eq!(joiner.step(), Status::Reached);
+    }
+
+    assert_ne!(a.epoch, 0);
+    assert_eq!(a.epoch, b.epoch);
+    assert_eq!(a.epoch, joiner.epoch);
+    for &id in &NOTE_IDS {
+        assert_eq!(a.note_text(id), b.note_text(id), "prefix={prefix:?} note {id}");
+        assert_eq!(
+            a.note_text(id),
+            joiner.note_text(id),
+            "prefix={prefix:?} joiner note {id}"
+        );
+    }
+
+    let expected_objs = verify_prefix_objects(&bucket, prefix, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_objs, expected_objs,
+        "bucket must have zero leaked objects for prefix={prefix:?}"
+    );
+}
+
+#[hegel::test(test_cases = 15)]
+fn hegel_netem_full_stack_store_workspace_reconcile_and_crash_recovery(tc: TestCase) {
+    // End-to-end full-stack test combining real on-disk encrypted `Store`, `Workspace`,
+    // `load_workspace_and_state`, `apply_to_stored_note`, `reconcile_doc_dirs`,
+    // `build_snapshot_batch`, `find_unsynced_notes`, and `bucket::Worker` over `tokio-netem` S3.
+    // Includes mid-run disk corruption (`workspace.qe` or `state.qe`) + restart on Device B,
+    // cleared-and-closed notes with history, archive/unarchive transitions, and fresh joiner C.
+    use std::collections::HashSet;
+
+    use crate::{
+        model::{
+            apply_to_stored_note, build_snapshot_batch, find_unsynced_notes,
+            load_workspace_and_state, reconcile_doc_dirs, record_received_range,
+        },
+        state::ArchivedTab,
+        store::Store,
+    };
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct DiskSyncState {
+        device: u64,
+        epoch: u64,
+        seen: Seen,
+        uploaded: u64,
+        known: Vec<(DocKey, Vec<u8>)>,
+    }
+
+    struct DiskDevice {
+        id: u64,
+        dir: std::path::PathBuf,
+        key: [u8; 32],
+        store: Store,
+        state: State,
+        workspace: Workspace,
+        link: NetemLink,
+        worker: Worker,
+        events: UnboundedReceiver<Event>,
+        worker_status: Option<Status>,
+        epoch: u64,
+        seen: Seen,
+        uploaded: u64,
+        generation: u64,
+        known: HashMap<DocKey, VersionVector>,
+        sent: HashMap<DocKey, VersionVector>,
+        in_flight: VecDeque<Vec<(DocKey, VersionVector)>>,
+    }
+
+    impl DiskDevice {
+        fn new(id: u64, bucket: &S3Bucket, seed: u64) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "quick-edit-fullstack-{id}-{}-{}",
+                std::process::id(),
+                getrandom::u64().unwrap()
+            ));
+            let key = [0x31u8.wrapping_add(id as u8); 32];
+            let store = Store::open_for_test(dir.clone(), key).unwrap();
+            let (workspace, state, _) = load_workspace_and_state(&store).unwrap();
+            workspace.doc().set_peer_id(id * 1000 + 999).unwrap();
+            let link = bucket.new_netem_link(seed);
+            let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+            let (tx, events) = mpsc::unbounded();
+            let worker = Worker::new_for_test(
+                &code,
+                id,
+                Seen::new(),
+                0,
+                0,
+                tx,
+                2,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            Self {
+                id,
+                dir,
+                key,
+                store,
+                state,
+                workspace,
+                link,
+                worker,
+                events,
+                worker_status: None,
+                epoch: 0,
+                seen: Seen::new(),
+                uploaded: 0,
+                generation: 0,
+                known: HashMap::new(),
+                sent: HashMap::new(),
+                in_flight: VecDeque::new(),
+            }
+        }
+
+        fn save_disk_state(&mut self) {
+            self.workspace.update(&self.state).unwrap();
+            self.store
+                .save_state(
+                    &serde_json::to_vec(&self.state).unwrap(),
+                    &self.workspace.snapshot().unwrap(),
+                )
+                .unwrap();
+        }
+
+        fn save_sync_state(&self) {
+            let ds = DiskSyncState {
+                device: self.id,
+                epoch: self.epoch,
+                seen: self.seen.clone(),
+                uploaded: self.uploaded,
+                known: self
+                    .known
+                    .iter()
+                    .map(|(k, vv)| (*k, vv.encode()))
+                    .collect(),
+            };
+            self.store
+                .write_sync_state(&serde_json::to_vec(&ds).unwrap())
+                .unwrap();
+        }
+
+        fn reboot(&mut self, bucket: &S3Bucket, seed: u64) {
+            let store = Store::open_for_test(self.dir.clone(), self.key).unwrap();
+            let (workspace, state, _) = load_workspace_and_state(&store).unwrap();
+            let saved = store
+                .read_sync_state()
+                .and_then(|b| serde_json::from_slice::<DiskSyncState>(&b).ok())
+                .filter(|s| s.device != 0 && s.epoch != 0);
+            let (device, epoch, seen, uploaded, known) = match saved {
+                Some(s) => {
+                    let known = s
+                        .known
+                        .iter()
+                        .filter_map(|(k, v)| Some((*k, VersionVector::decode(v).ok()?)))
+                        .collect();
+                    (s.device, s.epoch, s.seen, s.uploaded, known)
+                }
+                // Matches `Model::start_sync`: missing/cleared `sync.qe` allocates a fresh device id.
+                None => (self.id + 100, 0, Seen::new(), 0, HashMap::new()),
+            };
+            workspace.doc().set_peer_id(device * 1000 + 999).unwrap();
+            let link = bucket.new_netem_link(seed);
+            let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+            let (tx, events) = mpsc::unbounded();
+            let worker = Worker::new_for_test(
+                &code,
+                device,
+                seen.clone(),
+                epoch,
+                uploaded,
+                tx,
+                2,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            self.id = device;
+            self.store = store;
+            self.workspace = workspace;
+            self.state = state;
+            self.link = link;
+            self.worker = worker;
+            self.events = events;
+            self.worker_status = None;
+            self.epoch = epoch;
+            self.seen = seen;
+            self.uploaded = uploaded;
+            self.generation = 0;
+            self.sent = known.clone();
+            self.known = known;
+            self.in_flight.clear();
+
+            // Queue any unsynced workspace & stored notes just like `Model::start_sync`.
+            self.enqueue_key(DocKey::Workspace);
+            for id in find_unsynced_notes(&self.store, &HashSet::new(), &self.sent).unwrap() {
+                self.enqueue_key(DocKey::Note(id));
+            }
+        }
+
+        fn enqueue_key(&mut self, key: DocKey) {
+            let doc = match key {
+                DocKey::Workspace => self.workspace.doc().clone(),
+                DocKey::Note(id) => {
+                    let doc = LoroDoc::new();
+                    if let Some(bytes) = self.store.read_doc(id).unwrap() {
+                        doc.import(&bytes).unwrap();
+                    }
+                    doc
+                }
+            };
+            let from = self.sent.get(&key).cloned().unwrap_or_default();
+            let to = doc.oplog_vv();
+            if from.includes_vv(&to) {
+                return;
+            }
+            let bytes = doc.export(ExportMode::updates(&from)).unwrap();
+            self.sent.insert(key, to.clone());
+            self.in_flight.push_back(vec![(key, to)]);
+            self.worker.push_command(Command::Upload {
+                batch: Batch(vec![(key, bytes)]),
+                generation: self.generation,
+            });
+        }
+
+        fn step(&mut self) -> Status {
+            let st = self.worker.step_once(&mut self.worker_status);
+            while let Ok(ev) = self.events.try_recv() {
+                match ev {
+                    Event::Uploaded { seq, epoch } => {
+                        let batch = self.in_flight.pop_front().unwrap_or_default();
+                        for (k, vv) in batch {
+                            self.known.entry(k).or_default().merge(&vv);
+                        }
+                        self.uploaded = seq;
+                        self.epoch = epoch;
+                        self.save_sync_state();
+                    }
+                    Event::UploadDropped => {
+                        self.in_flight.pop_front();
+                    }
+                    Event::Remote {
+                        batches,
+                        seen,
+                        epoch,
+                        generation,
+                    } => {
+                        let wiped = generation != self.generation;
+                        if wiped {
+                            self.generation = generation;
+                            self.epoch = epoch;
+                            self.uploaded = 0;
+                            self.known.clear();
+                            self.sent.clear();
+                            for entry in &mut self.in_flight {
+                                entry.clear();
+                            }
+                        } else if epoch != 0 {
+                            self.epoch = epoch;
+                        }
+                        let mut ws_updates = Vec::new();
+                        let mut note_updates: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                        for (key, bytes) in batches.into_iter().flat_map(|b| b.0) {
+                            match key {
+                                DocKey::Workspace => ws_updates.push(bytes),
+                                DocKey::Note(id) => note_updates.entry(id).or_default().push(bytes),
+                            }
+                        }
+                        let notes_seen: HashSet<u64> = note_updates.keys().copied().collect();
+                        for (id, updates) in note_updates {
+                            let (range, has_pending) =
+                                apply_to_stored_note(&self.store, id, &updates).unwrap();
+                            assert!(!has_pending);
+                            record_received_range(
+                                self.known.entry(DocKey::Note(id)).or_default(),
+                                &range,
+                            );
+                            if record_received_range(
+                                self.sent.entry(DocKey::Note(id)).or_default(),
+                                &range,
+                            ) {
+                                self.enqueue_key(DocKey::Note(id));
+                            }
+                        }
+                        if !ws_updates.is_empty() {
+                            let prev_live: HashSet<u64> = self
+                                .state
+                                .windows
+                                .iter()
+                                .flat_map(|w| w.tabs.iter().map(|t| t.id))
+                                .collect();
+                            let prev_archived: HashSet<u64> =
+                                self.state.archived.iter().map(|a| a.id).collect();
+                            let (range, has_pending) = self.workspace.import(&ws_updates).unwrap();
+                            assert!(!has_pending);
+                            record_received_range(
+                                self.known.entry(DocKey::Workspace).or_default(),
+                                &range,
+                            );
+                            if record_received_range(
+                                self.sent.entry(DocKey::Workspace).or_default(),
+                                &range,
+                            ) {
+                                self.enqueue_key(DocKey::Workspace);
+                            }
+                            let local = std::mem::take(&mut self.state);
+                            self.state = self.workspace.project(local);
+                            self.state.normalize();
+                            let live: HashSet<u64> = self
+                                .state
+                                .windows
+                                .iter()
+                                .flat_map(|w| w.tabs.iter().map(|t| t.id))
+                                .collect();
+                            reconcile_doc_dirs(
+                                &self.store,
+                                &prev_live,
+                                &live,
+                                &prev_archived,
+                                &self.state.archived,
+                            );
+                            self.store
+                                .save_state(
+                                    &serde_json::to_vec(&self.state).unwrap(),
+                                    &self.workspace.snapshot().unwrap(),
+                                )
+                                .unwrap();
+                        }
+                        let live: HashSet<u64> = self
+                            .state
+                            .windows
+                            .iter()
+                            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+                            .collect();
+                        for &id in &notes_seen {
+                            if !live.contains(&id) {
+                                let _ = self.store.archive_doc(id);
+                            }
+                        }
+                        self.seen = seen;
+                        if wiped {
+                            self.enqueue_key(DocKey::Workspace);
+                            for id in
+                                find_unsynced_notes(&self.store, &HashSet::new(), &self.sent)
+                                    .unwrap()
+                            {
+                                self.enqueue_key(DocKey::Note(id));
+                            }
+                        }
+                        self.save_sync_state();
+                    }
+                    Event::WantSnapshot => {
+                        let open_entries =
+                            vec![(DocKey::Workspace, self.workspace.snapshot().unwrap())];
+                        let batch =
+                            build_snapshot_batch(&self.store, &HashSet::new(), open_entries)
+                                .unwrap();
+                        let mut covers = self.seen.clone();
+                        covers.insert(self.id, self.uploaded);
+                        self.worker.push_command(Command::Snapshot {
+                            batch,
+                            covers,
+                            epoch: self.epoch,
+                            generation: self.generation,
+                        });
+                    }
+                    Event::Status(_) => {}
+                }
+            }
+            st
+        }
+
+        fn edit_note(&mut self, note_id: u64, delta: &str, clear: bool) {
+            let doc = LoroDoc::new();
+            doc.set_peer_id(self.id * 1000 + note_id).unwrap();
+            if let Some(bytes) = self.store.read_doc(note_id).unwrap() {
+                doc.import(&bytes).unwrap();
+            }
+            let text = doc.get_text("text");
+            if clear {
+                let len = text.len_unicode();
+                if len > 0 {
+                    text.delete(0, len).unwrap();
+                } else {
+                    text.insert(0, "x").unwrap();
+                    doc.commit();
+                    text.delete(0, 1).unwrap();
+                }
+            } else {
+                let len = text.len_unicode();
+                text.insert(len, delta).unwrap();
+            }
+            doc.commit();
+            self.store
+                .write_doc(note_id, &doc.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+            self.enqueue_key(DocKey::Note(note_id));
+        }
+
+        fn read_note_text(&self, note_id: u64) -> Option<String> {
+            let bytes = self.store.read_doc(note_id).unwrap()?;
+            let doc = LoroDoc::new();
+            doc.import(&bytes).unwrap();
+            Some(doc.get_text("text").to_string())
+        }
+    }
+
+    impl Drop for DiskDevice {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let seed = tc.draw(gs::integers::<u64>());
+    let corrupt_kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let bucket = S3Bucket::start();
+    let mut a = DiskDevice::new(1, &bucket, seed);
+    let mut b = DiskDevice::new(2, &bucket, seed ^ 0x4242);
+    a.link.slice_bytes.set(64);
+    b.link.slice_bytes.set(64);
+
+    // Bootstrap initial window + 3 tabs (10, 11, 12) on Device A and sync to B.
+    a.state.windows = vec![WindowState {
+        id: 1,
+        tabs: vec![
+            TabState {
+                id: 10,
+                ..Default::default()
+            },
+            TabState {
+                id: 11,
+                ..Default::default()
+            },
+            TabState {
+                id: 12,
+                ..Default::default()
+            },
+        ],
+        active_tab: 10,
+        open: true,
+        bounds: None,
+        last_activated: 1,
+    }];
+    a.save_disk_state();
+    a.enqueue_key(DocKey::Workspace);
+    a.edit_note(10, "hello-10", false);
+    a.edit_note(11, "hello-11", false);
+    // Note 12 intentionally left blank/untouched initially.
+
+    for _ in 0..6 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+    }
+
+    // Perform randomized edits, clears, archive/unarchive, and transient faults.
+    let rounds = tc.draw(gs::integers::<usize>().min_value(2).max_value(5));
+    for round in 0..rounds {
+        let on_a = tc.draw(gs::booleans());
+        let action = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+        let txt = tc.draw(
+            gs::text()
+                .alphabet("abcXYZ0123é🦀")
+                .min_size(1)
+                .max_size(6),
+        );
+        let dev = if on_a { &mut a } else { &mut b };
+        match action {
+            0 => {
+                // Edit note 10 or 11.
+                let id = if tc.draw(gs::booleans()) { 10 } else { 11 };
+                dev.edit_note(id, &txt, false);
+            }
+            1 => {
+                // Archive a tab (if window 1 has > 1 tab).
+                if let Some(win) = dev.state.windows.first_mut()
+                    && win.tabs.len() > 1
+                {
+                    let removed = win.tabs.pop().unwrap();
+                    if win.active_tab == removed.id {
+                        win.active_tab = win.tabs[0].id;
+                    }
+                    let cleared = tc.draw(gs::booleans());
+                    if cleared {
+                        dev.edit_note(removed.id, "", true);
+                    } else {
+                        dev.state.archived.push(ArchivedTab {
+                            id: removed.id,
+                            archived_at: 2000 + round as u64,
+                        });
+                    }
+                    let _ = dev.store.archive_doc(removed.id);
+                    dev.save_disk_state();
+                    dev.enqueue_key(DocKey::Workspace);
+                }
+            }
+            2 => {
+                // Restore an archived tab (if any).
+                if let Some(restored) = dev.state.archived.pop()
+                    && let Some(win) = dev.state.windows.first_mut()
+                {
+                    win.tabs.push(TabState {
+                        id: restored.id,
+                        ..Default::default()
+                    });
+                    let _ = dev.store.unarchive_doc(restored.id);
+                    dev.save_disk_state();
+                    dev.enqueue_key(DocKey::Workspace);
+                }
+            }
+            _ => {
+                // Inject a transient fault.
+                if tc.draw(gs::booleans()) {
+                    bucket.inject_fault(ServerFault::TruncateGetBody {
+                        key_prefix: TEST_PREFIX.into(),
+                    });
+                } else {
+                    bucket.inject_fault(ServerFault::HttpStatus {
+                        method: None,
+                        key_prefix: TEST_PREFIX.into(),
+                        status: 503,
+                    });
+                }
+            }
+        }
+        let _ = a.step();
+        let _ = b.step();
+    }
+
+    // Mid-run crash & disk corruption on Device B, followed by real reboot (`load_workspace_and_state`).
+    match corrupt_kind {
+        0 => std::fs::write(b.dir.join("workspace.qe"), b"corrupt-ws").unwrap(),
+        1 => std::fs::write(b.dir.join("state.qe"), b"corrupt-state").unwrap(),
+        _ => {}
+    }
+    b.reboot(&bucket, seed ^ 0x9090);
+
+    // Also add one more edit on A while B is rebooting.
+    a.edit_note(10, "-after-reboot", false);
+
+    // Converge A, B, and a brand-new DiskDevice C joining from scratch.
+    bucket.clear_faults();
+    a.link.heal();
+    b.link.heal();
+    for _ in 0..16 {
+        let _ = a.step();
+        let _ = b.step();
+    }
+    for _ in 0..6 {
+        assert_eq!(a.step(), Status::Reached);
+        assert_eq!(b.step(), Status::Reached);
+    }
+
+    let mut c = DiskDevice::new(3, &bucket, seed ^ 0xC0DE);
+    for _ in 0..6 {
+        assert_eq!(c.step(), Status::Reached);
+    }
+
+    // Verify full convergence of Workspace, note texts, and docs/ vs archive/ directories!
+    assert_eq!(canonical_ws(&a.state), canonical_ws(&b.state));
+    assert_eq!(canonical_ws(&a.state), canonical_ws(&c.state));
+
+    let live_ids: HashSet<u64> = a
+        .state
+        .windows
+        .iter()
+        .flat_map(|w| w.tabs.iter().map(|t| t.id))
+        .collect();
+    for id in [10u64, 11, 12] {
+        let ta = a.read_note_text(id);
+        let tb = b.read_note_text(id);
+        let tc_text = c.read_note_text(id);
+        assert_eq!(ta, tb, "a vs b note {id}");
+        assert_eq!(ta, tc_text, "a vs c note {id}");
+
+        // Every device must keep stored files in `docs/` iff live, and `archive/` iff non-live.
+        for dev in [&a, &b, &c] {
+            let in_docs = dev.dir.join("docs").join(format!("{id}.qe")).is_file();
+            let in_archive = dev.dir.join("archive").join(format!("{id}.qe")).is_file();
+            if ta.is_some() {
+                assert_eq!(
+                    in_docs,
+                    live_ids.contains(&id),
+                    "device {} note {id} docs/ placement mismatch (live={})",
+                    dev.id,
+                    live_ids.contains(&id)
+                );
+                assert_eq!(
+                    in_archive,
+                    !live_ids.contains(&id),
+                    "device {} note {id} archive/ placement mismatch (live={})",
+                    dev.id,
+                    live_ids.contains(&id)
+                );
+            } else {
+                assert!(!in_docs && !in_archive, "blank note {id} must have no file on disk");
+            }
+        }
+    }
+
+    let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_objs, expected_objs,
+        "bucket must have zero leaked objects after full-stack Store+Workspace+Worker run"
+    );
+}
+
+
 

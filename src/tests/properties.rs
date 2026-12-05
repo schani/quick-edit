@@ -5187,3 +5187,230 @@ fn hegel_state_normalize_idempotency_and_invariants(tc: TestCase) {
     assert_eq!(before, after, "State::normalize must be strictly idempotent");
 }
 
+#[hegel::test(test_cases = 25)]
+fn hegel_store_crash_recovery_workspace_state_sync_and_docs(tc: TestCase) {
+    use crate::model::{load_workspace_and_state, note_from_text, stored_doc_status};
+    use crate::store::Store;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "quick-edit-store-recovery-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let key = [0x6b; 32];
+    let store = Store::open_for_test(tmp.clone(), key).expect("open store");
+
+    let n_tabs = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let n_archived = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
+    let mut tabs = Vec::with_capacity(n_tabs);
+    for i in 0..n_tabs {
+        let id = (i + 1) as u64;
+        tabs.push(TabState {
+            id,
+            title: format!("Note {id}"),
+            ..Default::default()
+        });
+    }
+    let mut archived = Vec::with_capacity(n_archived);
+    for i in 0..n_archived {
+        let id = (100 + i + 1) as u64;
+        archived.push(ArchivedTab {
+            id,
+            archived_at: 1000 + i as u64,
+        });
+    }
+    let state = State {
+        windows: vec![WindowState {
+            id: 10,
+            active_tab: tabs[0].id,
+            tabs: tabs.clone(),
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        }],
+        archived: archived.clone(),
+        activation_counter: 1,
+        last_save_dir: None,
+    };
+
+    let mut ws = Workspace::load(None).unwrap();
+    ws.update(&state).unwrap();
+    store
+        .save_state(&serde_json::to_vec(&state).unwrap(), &ws.snapshot().unwrap())
+        .unwrap();
+    store.write_sync_state(b"initial-sync-state").unwrap();
+
+    // Populate live and archived notes with a mix of Loro snapshots, legacy plain text with CRLF,
+    // and cleared-history docs.
+    let mut expected_texts = std::collections::BTreeMap::new();
+    for &id in tabs
+        .iter()
+        .map(|t| &t.id)
+        .chain(archived.iter().map(|a| &a.id))
+    {
+        let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+        let body = tc.draw(
+            gs::text()
+                .alphabet("abcXYZ0123 \r\né🦀")
+                .min_size(1)
+                .max_size(16),
+        );
+        match kind {
+            0 => {
+                // Legacy plain text (should be migrated by convert_docs when workspace rebuilds).
+                store.write_doc(id, body.as_bytes()).unwrap();
+                let mut normalized = body.clone();
+                text::LineEnding::normalize(&mut normalized);
+                expected_texts.insert(id, (normalized, true));
+            }
+            1 => {
+                // Already a Loro doc.
+                let doc = LoroDoc::new();
+                doc.get_text("text").insert(0, &body).unwrap();
+                doc.commit();
+                store
+                    .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                expected_texts.insert(id, (body, false));
+            }
+            _ => {
+                // Cleared-history Loro doc (empty text, non-empty oplog_vv).
+                let doc = LoroDoc::new();
+                doc.get_text("text").insert(0, &body).unwrap();
+                doc.commit();
+                let len = doc.get_text("text").len_unicode();
+                doc.get_text("text").delete(0, len).unwrap();
+                doc.commit();
+                store
+                    .write_doc(id, &doc.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                expected_texts.insert(id, (String::new(), false));
+            }
+        }
+        if id >= 100 {
+            store.archive_doc(id).unwrap();
+        }
+    }
+
+    let fault = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+    let corrupt_bytes = tc.draw(gs::binary().min_size(0).max_size(64));
+    match fault {
+        0 => {
+            // Corrupt `workspace.qe`: must quarantine it, rebuild from `state.qe`, delete `sync.qe`,
+            // convert legacy plain-text docs, and persist repaired workspace so a 2nd boot does NOT rebuild.
+            std::fs::write(tmp.join("workspace.qe"), &corrupt_bytes).unwrap();
+            let (_ws1, loaded1, rebuilt1) = load_workspace_and_state(&store).unwrap();
+            assert!(rebuilt1, "corrupt workspace.qe must trigger rebuild");
+            assert!(
+                store.read_sync_state().is_none(),
+                "rebuilt workspace must clear sync.qe"
+            );
+            assert_eq!(loaded1.windows.len(), 1);
+            assert_eq!(
+                loaded1.windows[0]
+                    .tabs
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                tabs.iter().map(|t| t.id).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                loaded1.archived.iter().map(|a| a.id).collect::<Vec<_>>(),
+                archived.iter().map(|a| a.id).collect::<Vec<_>>()
+            );
+
+            // All legacy plain-text notes must have been converted to valid Loro snapshots.
+            for (&id, (expected_text, _)) in &expected_texts {
+                let bytes = store.read_doc(id).unwrap().expect("doc present");
+                let doc = LoroDoc::new();
+                doc.import(&bytes).expect("valid loro after convert_docs");
+                assert_eq!(doc.get_text("text").to_string(), *expected_text);
+                let (is_empty, has_history) = stored_doc_status(&store, id);
+                assert_eq!(is_empty, expected_text.is_empty());
+                assert!(has_history);
+            }
+
+            // Write a fresh sync.qe and reboot again: must NOT rebuild or wipe sync.qe!
+            store.write_sync_state(b"post-repair-sync-state").unwrap();
+            let (_ws2, loaded2, rebuilt2) = load_workspace_and_state(&store).unwrap();
+            assert!(!rebuilt2, "second boot after repair must not rebuild again");
+            assert_eq!(
+                store.read_sync_state().as_deref(),
+                Some(b"post-repair-sync-state".as_slice())
+            );
+            assert_eq!(loaded2.windows[0].tabs.len(), tabs.len());
+        }
+        1 => {
+            // Corrupt `state.qe` with intact `workspace.qe`: must quarantine `state.qe`,
+            // recover full window/tab/archived structure from `workspace.qe`, and keep `sync.qe`.
+            std::fs::write(tmp.join("state.qe"), &corrupt_bytes).unwrap();
+            let (_ws1, loaded1, rebuilt1) = load_workspace_and_state(&store).unwrap();
+            assert!(
+                !rebuilt1,
+                "intact workspace.qe must recover structure without rebuilding"
+            );
+            assert_eq!(
+                store.read_sync_state().as_deref(),
+                Some(b"initial-sync-state".as_slice()),
+                "corrupt state.qe alone must not wipe sync.qe"
+            );
+            assert_eq!(loaded1.windows.len(), 1);
+            assert_eq!(
+                loaded1.windows[0]
+                    .tabs
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                tabs.iter().map(|t| t.id).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                loaded1.archived.iter().map(|a| a.id).collect::<Vec<_>>(),
+                archived.iter().map(|a| a.id).collect::<Vec<_>>()
+            );
+        }
+        2 => {
+            // Corrupt `sync.qe`: must return None from `read_sync_state` without disturbing
+            // `state.qe` or `workspace.qe`.
+            std::fs::write(tmp.join("sync.qe"), &corrupt_bytes).unwrap();
+            assert!(store.read_sync_state().is_none());
+            let (_ws1, loaded1, rebuilt1) = load_workspace_and_state(&store).unwrap();
+            assert!(!rebuilt1);
+            assert_eq!(loaded1.windows[0].tabs.len(), tabs.len());
+            assert_eq!(loaded1.archived.len(), archived.len());
+        }
+        _ => {
+            // Explicit `convert_docs(note_from_text)` with an extra corrupt doc file present:
+            // corrupt file must be skipped without preventing all valid legacy docs from migrating,
+            // and a second `convert_docs` pass must be a strict no-op.
+            std::fs::write(tmp.join("docs").join("999.qe"), &corrupt_bytes).unwrap();
+            store.convert_docs(note_from_text).unwrap();
+            assert_eq!(stored_doc_status(&store, 999), (false, true));
+            for (&id, (expected_text, _)) in &expected_texts {
+                let bytes = store.read_doc(id).unwrap().expect("doc present");
+                let doc = LoroDoc::new();
+                doc.import(&bytes).expect("valid loro after convert_docs");
+                assert_eq!(doc.get_text("text").to_string(), *expected_text);
+            }
+            // Idempotency: second convert_docs leaves every valid doc readable and unchanged.
+            store.convert_docs(note_from_text).unwrap();
+            for (&id, (expected_text, _)) in &expected_texts {
+                let bytes = store.read_doc(id).unwrap().expect("doc present");
+                let doc = LoroDoc::new();
+                doc.import(&bytes).expect("valid loro after 2nd convert_docs");
+                assert_eq!(doc.get_text("text").to_string(), *expected_text);
+            }
+        }
+    }
+
+    // No `.tmp*` files left anywhere in store root, docs/, or archive/.
+    for subdir in [tmp.clone(), tmp.join("docs"), tmp.join("archive")] {
+        for entry in std::fs::read_dir(&subdir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp"), "leftover temp file in {subdir:?}: {name}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
