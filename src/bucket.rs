@@ -78,14 +78,25 @@ impl SyncCode {
             || self
                 .bucket
                 .chars()
-                .any(|c| matches!(c, '/' | '\\') || c.is_whitespace())
+                .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
         {
             bail!("invalid sync bucket name");
         }
         if self.prefix.contains('\\')
+            || self.prefix.chars().any(char::is_control)
             || self.prefix.split('/').any(|s| matches!(s, "." | ".."))
         {
             bail!("invalid sync prefix");
+        }
+        if self.key_id.chars().any(char::is_control) || self.secret.chars().any(char::is_control) {
+            bail!("invalid sync credentials");
+        }
+        if self
+            .endpoint
+            .chars()
+            .any(|c| matches!(c, '?' | '#') || c.is_control())
+        {
+            bail!("sync endpoint must not include a query, fragment, or control characters");
         }
         let endpoint = self.endpoint.parse().context("sync endpoint")?;
         let bucket = Bucket::new(endpoint, UrlStyle::Path, self.bucket.clone(), "auto")?;
@@ -391,8 +402,9 @@ fn is_valid_snapshot_key(key: &str) -> bool {
     };
     !name.is_empty()
         && !matches!(name, "." | "..")
-        && !name.contains('/')
-        && !name.contains('\\')
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

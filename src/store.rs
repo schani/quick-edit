@@ -279,12 +279,18 @@ impl Store {
         for dir in ["docs", "archive"] {
             for entry in fs::read_dir(self.root.join(dir))? {
                 let path = entry?.path();
+                if !path.is_file() {
+                    continue;
+                }
                 if let Some(id) = path
                     .extension()
                     .filter(|ext| *ext == "qe")
                     .and(path.file_stem())
-                    .and_then(|stem| stem.to_str()?.parse::<TabId>().ok())
-                    .filter(|&id| id != 0)
+                    .and_then(|stem| {
+                        let s = stem.to_str()?;
+                        let id = s.parse::<TabId>().ok()?;
+                        (id != 0 && s == id.to_string()).then_some(id)
+                    })
                 {
                     files.push((id, path));
                 }

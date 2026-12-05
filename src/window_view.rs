@@ -168,6 +168,15 @@ impl EditorWindow {
 
     /// Drops editors of tabs that left this window and shows the active one.
     pub fn tabs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if TabDrag::dragging(cx).is_some_and(|tab| {
+            Model::global(cx)
+                .state
+                .windows
+                .iter()
+                .all(|w| w.tab(tab).is_none())
+        }) {
+            TabDrag::cancel(window, cx);
+        }
         let ids = self.tab_ids(cx);
         self.editors.retain(|id, _| ids.contains(id));
         self.doc_subscriptions.retain(|id, _| ids.contains(id));
@@ -259,6 +268,9 @@ impl EditorWindow {
     }
 
     fn close(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if TabDrag::dragging(cx) == Some(tab_id) {
+            TabDrag::cancel(window, cx);
+        }
         let id = self.id;
         Model::update(cx, |model, cx| model.close_tab(id, tab_id, cx));
         self.editors.remove(&tab_id);
@@ -515,6 +527,9 @@ impl EditorWindow {
     }
 
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if TabDrag::dragging(cx).is_some_and(|tab| self.tab_ids(cx).contains(&tab)) {
+            TabDrag::cancel(window, cx);
+        }
         let id = self.id;
         Model::update(cx, |model, cx| model.close_window(id, cx));
         window.remove_window();
@@ -1451,10 +1466,17 @@ pub fn sync_status_label(status: &SyncStatus) -> String {
         SyncStatus::Uploading(n) => format!("Uploading {}…", changes(n)),
         SyncStatus::Offline(0) => "Offline".into(),
         SyncStatus::Offline(n) => format!("Offline · {} not uploaded", changes(n)),
-        SyncStatus::Failed(err) => match err.char_indices().nth(60) {
-            Some((i, _)) => format!("Can't sync: {}…", &err[..i]),
-            None => format!("Can't sync: {err}"),
-        },
+        SyncStatus::Failed(err) => {
+            let clean: String = err
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+            match clean.char_indices().nth(60) {
+                Some((i, _)) => format!("Can't sync: {}…", &clean[..i]),
+                None => format!("Can't sync: {clean}"),
+            }
+        }
     }
 }
 

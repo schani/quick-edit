@@ -493,14 +493,20 @@ impl Model {
                 }
             }
         }
-        // A concurrent remote edit for an already-archived tab whose file did not yet exist
-        // on disk writes to `docs/<id>.qe` via `Store::write_doc`; move it to `archive/`
-        // even when this batch carried no workspace updates.
-        for tab in &self.state.archived {
-            if notes_seen.contains(&tab.id)
-                && let Err(err) = self.store.archive_doc(tab.id)
+        // A concurrent remote edit for a non-live tab (already archived or cleared-and-closed)
+        // whose file did not yet exist on disk writes to `docs/<id>.qe` via `Store::write_doc`;
+        // move it to `archive/` even when this batch carried no workspace updates.
+        let live: HashSet<u64> = self
+            .state
+            .windows
+            .iter()
+            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .collect();
+        for &id in &notes_seen {
+            if !live.contains(&id)
+                && let Err(err) = self.store.archive_doc(id)
             {
-                log::error!("archiving doc {}: {err:#}", tab.id);
+                log::error!("archiving doc {id}: {err:#}");
             }
         }
         self.refresh_titles(&notes_seen, cx);
@@ -595,20 +601,13 @@ impl Model {
                 doc.update(cx, |doc, cx| doc.save(cx));
             }
         }
-        for tab in &self.state.archived {
-            if !prev_archived.contains(&tab.id)
-                && let Err(err) = self.store.archive_doc(tab.id)
-            {
-                log::error!("archiving doc {}: {err:#}", tab.id);
-            }
-        }
-        for &id in &live {
-            if !prev_live.contains(&id)
-                && let Err(err) = self.store.unarchive_doc(id)
-            {
-                log::error!("unarchiving doc {id}: {err:#}");
-            }
-        }
+        reconcile_doc_dirs(
+            &self.store,
+            &prev_live,
+            &live,
+            &prev_archived,
+            &self.state.archived,
+        );
         self.structure_generation += 1;
         self.menu_generation += 1;
         if had_local_edits {
@@ -722,3 +721,37 @@ pub(crate) fn apply_to_stored_note(
     Ok((status.success, has_pending))
 }
 
+/// Keeps `docs/` and `archive/` aligned with the live window tabs and archive list:
+/// notes that left every window (archived, cleared-and-closed, or remotely deleted)
+/// move to `archive/`, and notes that entered a window move back to `docs/`.
+pub(crate) fn reconcile_doc_dirs(
+    store: &crate::store::Store,
+    prev_live: &HashSet<u64>,
+    live: &HashSet<u64>,
+    prev_archived: &HashSet<u64>,
+    archived: &[crate::state::ArchivedTab],
+) {
+    for &id in prev_live {
+        if !live.contains(&id)
+            && let Err(err) = store.archive_doc(id)
+        {
+            log::error!("archiving doc {id}: {err:#}");
+        }
+    }
+    for tab in archived {
+        if !prev_archived.contains(&tab.id)
+            && !prev_live.contains(&tab.id)
+            && !live.contains(&tab.id)
+            && let Err(err) = store.archive_doc(tab.id)
+        {
+            log::error!("archiving doc {}: {err:#}", tab.id);
+        }
+    }
+    for &id in live {
+        if !prev_live.contains(&id)
+            && let Err(err) = store.unarchive_doc(id)
+        {
+            log::error!("unarchiving doc {id}: {err:#}");
+        }
+    }
+}

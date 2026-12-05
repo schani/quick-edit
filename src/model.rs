@@ -5,7 +5,7 @@ mod sync;
 
 pub use sync::SyncStatus;
 #[cfg(test)]
-pub(crate) use sync::{apply_to_stored_note, find_unsynced_notes};
+pub(crate) use sync::{apply_to_stored_note, find_unsynced_notes, reconcile_doc_dirs};
 
 use std::{
     collections::{HashMap, HashSet},

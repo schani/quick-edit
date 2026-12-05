@@ -3122,4 +3122,293 @@ fn hegel_stored_doc_status_distinguishes_cleared_nonempty_missing_and_corrupt(tc
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Verifies `reconcile_doc_dirs` keeps `docs/` and `archive/` aligned for:
+/// - cleared-and-closed tabs (leaving `prev_live` without appearing in `archived`),
+/// - newly archived tabs (both previously live and previously absent), and
+/// - unarchived/restored tabs entering `live`.
+#[hegel::test(test_cases = 30)]
+fn hegel_reconcile_doc_dirs_moves_cleared_archived_and_unarchived_notes(tc: TestCase) {
+    use std::collections::HashSet;
 
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-reconcile-dirs-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x45; 32]).unwrap();
+
+    let mut prev_live = HashSet::new();
+    let mut live = HashSet::new();
+    let mut prev_archived = HashSet::new();
+    let mut archived = Vec::new();
+    let mut initial_in_docs = HashSet::new();
+
+    for id in 1u64..=12 {
+        // Choose transition scenario for each note id.
+        let scenario = tc.draw(gs::integers::<u8>().min_value(0).max_value(5));
+        store.write_doc(id, format!("note-{id}").as_bytes()).unwrap();
+        match scenario {
+            // 0: stayed live
+            0 => {
+                prev_live.insert(id);
+                live.insert(id);
+                initial_in_docs.insert(id);
+            }
+            // 1: cleared-and-closed (left prev_live, NOT in archived) -> must move to archive/
+            1 => {
+                prev_live.insert(id);
+                initial_in_docs.insert(id);
+            }
+            // 2: archived from live -> must move to archive/
+            2 => {
+                prev_live.insert(id);
+                archived.push(ArchivedTab {
+                    id,
+                    archived_at: 100 + id,
+                });
+                initial_in_docs.insert(id);
+            }
+            // 3: newly archived remotely (never in prev_live, file landed in docs/) -> must move to archive/
+            3 => {
+                archived.push(ArchivedTab {
+                    id,
+                    archived_at: 200 + id,
+                });
+                initial_in_docs.insert(id);
+            }
+            // 4: restored from archive/ into live -> must move to docs/
+            4 => {
+                prev_archived.insert(id);
+                live.insert(id);
+                store.archive_doc(id).unwrap();
+            }
+            // 5: already archived and stayed archived -> remains in archive/
+            _ => {
+                prev_archived.insert(id);
+                archived.push(ArchivedTab {
+                    id,
+                    archived_at: 300 + id,
+                });
+                store.archive_doc(id).unwrap();
+            }
+        }
+    }
+
+    crate::model::reconcile_doc_dirs(&store, &prev_live, &live, &prev_archived, &archived);
+
+    for id in 1u64..=12 {
+        let in_docs = dir.join("docs").join(format!("{id}.qe")).exists();
+        let in_archive = dir.join("archive").join(format!("{id}.qe")).exists();
+        if live.contains(&id) {
+            assert!(
+                in_docs && !in_archive,
+                "live note {id} must be in docs/ (in_docs={in_docs}, in_archive={in_archive})"
+            );
+        } else {
+            assert!(
+                !in_docs && in_archive,
+                "non-live note {id} must be in archive/ (in_docs={in_docs}, in_archive={in_archive}, was_docs={})",
+                initial_in_docs.contains(&id)
+            );
+        }
+        assert_eq!(
+            store.read_doc(id).unwrap(),
+            Some(format!("note-{id}").into_bytes())
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies `SyncCode::parse` rejects endpoints with query/fragment, bucket names with `?`/`#`
+/// or control chars, and prefixes/credentials with control chars; and `Head::decode` rejects
+/// `snap/` keys containing `?`, `#`, whitespace, or control chars.
+#[hegel::test(test_cases = 25)]
+fn hegel_sync_code_and_head_reject_query_fragment_and_control_chars(tc: TestCase) {
+    use std::collections::BTreeMap;
+
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    use crate::bucket::{Head, Snapshot};
+
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let seg = tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyz0123456789_-")
+            .min_size(1)
+            .max_size(10),
+    );
+    let ctrl_char = tc.draw(gs::sampled_from(vec!['\0', '\n', '\r', '\t', '\x1b', '\x7f']));
+    let url_delim = tc.draw(gs::sampled_from(vec!['?', '#']));
+
+    // Endpoint with query, fragment, or control chars must be rejected.
+    let bad_endpoints = [
+        format!("https://s3.example.com?{seg}=1"),
+        format!("https://s3.example.com/path?{seg}=1"),
+        format!("https://s3.example.com#{seg}"),
+        format!("https://s3.example.com/path#{seg}"),
+        format!("https://s3.example.com/{seg}{ctrl_char}"),
+    ];
+    for ep in &bad_endpoints {
+        let code = SyncCode::for_test(ep.clone(), "notes".into(), "p/".into(), key);
+        assert!(
+            SyncCode::parse(&code.encode()).is_err(),
+            "endpoint {ep:?} with query/fragment/control char must be rejected"
+        );
+    }
+
+    // Bucket with `?`, `#`, or control char must be rejected.
+    for bad_bucket in [
+        format!("{seg}{url_delim}x"),
+        format!("{seg}{ctrl_char}x"),
+    ] {
+        let code = SyncCode::for_test(
+            "https://s3.example.com".into(),
+            bad_bucket.clone(),
+            "p/".into(),
+            key,
+        );
+        assert!(
+            SyncCode::parse(&code.encode()).is_err(),
+            "bucket {bad_bucket:?} must be rejected"
+        );
+    }
+
+    // Prefix with control char must be rejected.
+    let bad_prefix = format!("{seg}{ctrl_char}x/");
+    let code = SyncCode::for_test(
+        "https://s3.example.com".into(),
+        "notes".into(),
+        bad_prefix.clone(),
+        key,
+    );
+    assert!(
+        SyncCode::parse(&code.encode()).is_err(),
+        "prefix {bad_prefix:?} with control char must be rejected"
+    );
+
+    // Credentials with control chars must be rejected.
+    let key_b64 = URL_SAFE_NO_PAD.encode(key);
+    for (key_id, secret, label) in [
+        (format!("{seg}{ctrl_char}k"), "good-secret".into(), "key_id"),
+        ("good-key".into(), format!("{seg}{ctrl_char}s"), "secret"),
+    ] {
+        let json = serde_json::json!({
+            "endpoint": "https://s3.example.com",
+            "bucket": "notes",
+            "prefix": "p/",
+            "key_id": key_id,
+            "secret": secret,
+            "key": key_b64,
+        });
+        let encoded = format!(
+            "qesync1.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json).unwrap())
+        );
+        assert!(
+            SyncCode::parse(&encoded).is_err(),
+            "{label} with control char must be rejected"
+        );
+    }
+
+    // Head snapshot keys with `?`, `#`, whitespace, or control chars must be rejected.
+    for bad_key in [
+        format!("snap/{seg}{url_delim}x"),
+        format!("snap/{seg} x"),
+        format!("snap/{seg}{ctrl_char}x"),
+    ] {
+        let head = Head {
+            epoch: 1,
+            logs: BTreeMap::from([(1, 1)]),
+            snapshot: Some(Snapshot {
+                key: bad_key.clone(),
+                covers: BTreeMap::from([(1, 1)]),
+            }),
+        };
+        let bytes = serde_json::to_vec(&head).unwrap();
+        assert!(
+            Head::decode(&bytes).is_err(),
+            "Head::decode must reject snapshot key {bad_key:?}"
+        );
+    }
+}
+
+/// Verifies `Store::doc_ids` and `Store::convert_docs` ignore directories named `<id>.qe` and
+/// non-canonical stems (`+42.qe`, `0042.qe`, `0007.qe`) while preserving valid `<id>.qe` files.
+#[test]
+fn store_doc_files_ignores_directories_and_non_canonical_stems() {
+    use std::sync::Mutex;
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-doc-files-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x46; 32]).unwrap();
+
+    // Valid canonical doc files in `docs/` and `archive/`.
+    store.write_doc(42, b"valid-live").unwrap();
+    store.write_doc(7, b"valid-archived").unwrap();
+    store.archive_doc(7).unwrap();
+
+    // Bogus entries that must be ignored.
+    std::fs::create_dir(dir.join("docs").join("123.qe")).unwrap();
+    std::fs::create_dir(dir.join("archive").join("99.qe")).unwrap();
+    std::fs::write(dir.join("docs").join("+42.qe"), b"bogus-plus").unwrap();
+    std::fs::write(dir.join("docs").join("0042.qe"), b"bogus-leading-zero").unwrap();
+    std::fs::write(dir.join("archive").join("0007.qe"), b"bogus-arch-zero").unwrap();
+    std::fs::write(dir.join("docs").join("0.qe"), b"bogus-zero").unwrap();
+
+    let mut ids = store.doc_ids().unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![7, 42]);
+
+    // Converting docs must succeed (never failing on `123.qe` directory or bogus files)
+    // and visit only the two real notes.
+    let visited = Mutex::new(Vec::new());
+    store
+        .convert_docs(|bytes| {
+            visited.lock().unwrap().push(bytes.to_vec());
+            Ok(Some(bytes.to_vec()))
+        })
+        .unwrap();
+    let mut visited = visited.into_inner().unwrap();
+    visited.sort();
+    assert_eq!(
+        visited,
+        vec![b"valid-archived".to_vec(), b"valid-live".to_vec()]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies `sync_status_label` sanitizes control characters and newlines in failed sync
+/// errors and caps the displayed suffix at 60 characters plus an ellipsis.
+#[hegel::test(test_cases = 40)]
+fn hegel_sync_status_label_sanitizes_control_chars_and_bounds_length(tc: TestCase) {
+    let raw = tc.draw(
+        gs::text()
+            .alphabet("abcXYZ0123 \n\r\t\0\x1b\x07é🦀")
+            .min_size(0)
+            .max_size(140),
+    );
+    let label = crate::window_view::sync_status_label(&crate::model::SyncStatus::Failed(raw));
+    assert!(
+        label.starts_with("Can't sync: "),
+        "unexpected prefix: {label:?}"
+    );
+    assert!(
+        !label.chars().any(char::is_control),
+        "sync_status_label must not contain control chars: {label:?}"
+    );
+    let suffix = label.strip_prefix("Can't sync: ").unwrap();
+    assert!(
+        suffix.chars().count() <= 61,
+        "suffix must be at most 60 chars + ellipsis, got {} in {label:?}",
+        suffix.chars().count()
+    );
+    assert!(
+        !suffix.contains("  "),
+        "collapsed whitespace should not contain double spaces: {label:?}"
+    );
+}

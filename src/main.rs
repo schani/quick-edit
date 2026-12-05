@@ -616,7 +616,15 @@ fn open_window(id: WindowId, cx: &mut App) {
         ..Default::default()
     };
     let handle = cx.open_window(options, |window, cx| {
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
+            if tab_drag::TabDrag::dragging(cx).is_some_and(|tab| {
+                Model::global(cx)
+                    .state
+                    .window(id)
+                    .is_some_and(|w| w.tab(tab).is_some())
+            }) {
+                tab_drag::TabDrag::cancel(window, cx);
+            }
             Model::update(cx, |model, cx| model.close_window(id, cx));
             true
         });
