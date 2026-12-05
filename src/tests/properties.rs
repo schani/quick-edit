@@ -442,3 +442,113 @@ fn workspace_crdt_concurrent_convergence(tc: TestCase) {
         "replicas diverged after merging workspace CRDT updates"
     );
 }
+
+/// Reproduces a CRDT clobbering bug in `Workspace::update`:
+/// When Replica A closes/deletes the first tab of `[t0, t1, t2]`, it should only delete `t0`,
+/// NOT emit spurious `mov_to` ops on `t1` and `t2`. If it emits spurious moves before deleting
+/// `t0`, those moves clobber Replica B's concurrent reorder of `t1` and `t2`!
+#[hegel::test]
+fn workspace_delete_first_tab_preserves_concurrent_reorder(tc: TestCase) {
+    let a_higher_peer = tc.draw(gs::booleans());
+    let (peer_a, peer_b) = if a_higher_peer { (20, 10) } else { (10, 20) };
+    let extra_tabs = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+    let tab_ids: Vec<u64> = (0..(3 + extra_tabs)).map(|i| 10 + i as u64).collect();
+
+    let mut ws_a = Workspace::load(None).unwrap();
+    ws_a.doc().set_peer_id(peer_a).unwrap();
+    let make_state = || State {
+        windows: vec![WindowState {
+            id: 1,
+            tabs: tab_ids
+                .iter()
+                .map(|&id| TabState {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+            active_tab: tab_ids[0],
+            open: true,
+            bounds: None,
+            last_activated: 1,
+        }],
+        ..Default::default()
+    };
+    ws_a.update(&make_state()).unwrap();
+
+    let snap = ws_a.snapshot().unwrap();
+    let mut ws_b = Workspace::load(Some(&snap)).unwrap();
+    ws_b.doc().set_peer_id(peer_b).unwrap();
+
+    // Replica A deletes the first tab (`tab_ids[0]`), leaving `[t1, t2, ...]`.
+    let mut state_a = make_state();
+    state_a.windows[0].tabs.remove(0);
+    ws_a.update(&state_a).unwrap();
+
+    // Concurrently, Replica B swaps `t1` and `t2` (moving `t2` before `t1`).
+    let mut state_b = make_state();
+    state_b.windows[0].tabs.swap(1, 2);
+    ws_b.update(&state_b).unwrap();
+
+    // Merge both ways.
+    let upd_a = ws_a.doc().export(ExportMode::all_updates()).unwrap();
+    let upd_b = ws_b.doc().export(ExportMode::all_updates()).unwrap();
+    ws_a.import(&[upd_b]).unwrap();
+    ws_b.import(&[upd_a]).unwrap();
+
+    let proj_a = ws_a.project(state_a);
+    let proj_b = ws_b.project(state_b);
+    let order_a: Vec<u64> = proj_a.windows[0].tabs.iter().map(|t| t.id).collect();
+    let order_b: Vec<u64> = proj_b.windows[0].tabs.iter().map(|t| t.id).collect();
+    assert_eq!(order_a, order_b);
+
+    let mut expected = tab_ids[1..].to_vec();
+    expected.swap(0, 1);
+    assert_eq!(
+        order_a, expected,
+        "deleting the first tab on replica A (peer {peer_a}) clobbered replica B's (peer {peer_b}) concurrent reorder"
+    );
+}
+
+/// Verifies `Store::doc_is_empty`, `read_doc`, `write_doc`, and `archive_doc` behave
+/// consistently across live (`docs/`) and archived (`archive/`) notes.
+#[hegel::test(test_cases = 20)]
+fn store_archive_and_doc_is_empty(tc: TestCase) {
+    let key: [u8; 32] = tc.draw(gs::arrays(gs::integers::<u8>()));
+    let id = tc.draw(gs::integers::<u64>().min_value(1).max_value(100_000));
+    let content1 = tc.draw(gs::binary().min_size(1).max_size(128));
+    let content2 = tc.draw(gs::binary().min_size(1).max_size(128));
+
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-store-test-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), key).unwrap();
+
+    assert!(store.doc_is_empty(id));
+    assert_eq!(store.read_doc(id).unwrap(), None);
+
+    store.write_doc(id, &content1).unwrap();
+    assert!(!store.doc_is_empty(id));
+    assert_eq!(store.read_doc(id).unwrap().as_deref(), Some(content1.as_slice()));
+
+    store.archive_doc(id).unwrap();
+    // An archived document still has content on disk and is NOT empty!
+    assert_eq!(store.read_doc(id).unwrap().as_deref(), Some(content1.as_slice()));
+    assert!(
+        !store.doc_is_empty(id),
+        "archived document {id} was falsely reported as empty by Store::doc_is_empty"
+    );
+
+    store.write_doc(id, &content2).unwrap();
+    assert_eq!(store.read_doc(id).unwrap().as_deref(), Some(content2.as_slice()));
+    assert!(store.doc_ids().unwrap().contains(&id));
+
+    store.unarchive_doc(id).unwrap();
+    assert!(!store.doc_is_empty(id));
+    assert_eq!(store.read_doc(id).unwrap().as_deref(), Some(content2.as_slice()));
+    assert!(dir.join("docs").join(format!("{id}.qe")).exists());
+    assert!(!dir.join("archive").join(format!("{id}.qe")).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

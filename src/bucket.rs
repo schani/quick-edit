@@ -435,14 +435,20 @@ impl Worker {
             Some(etag) => Cond::IfMatch(etag),
             None => Cond::IfAbsent,
         };
-        match self.remote.put("head", &serde_json::to_vec(&head)?, cond)? {
-            Some(etag) => {
+        match self.remote.put("head", &serde_json::to_vec(&head)?, cond) {
+            Ok(Some(etag)) => {
                 self.head = Some((head, etag));
                 Ok(true)
             }
-            None => {
+            Ok(None) => {
                 self.head = None;
                 Ok(false)
+            }
+            Err(err) => {
+                // The write may have committed before the response was lost; drop our
+                // cached `head` so the next attempt observes the bucket's real state.
+                self.head = None;
+                Err(err)
             }
         }
     }
@@ -529,67 +535,76 @@ impl Worker {
 
     /// Fetches other devices' batches that haven't been seen yet.
     fn poll(&mut self) -> Result<()> {
-        let cached = self.head.as_ref().map(|(_, etag)| etag.clone());
-        let head: Head = match self.remote.get("head", cached.as_deref())? {
-            Got::NotModified => match &self.head {
-                Some((head, _)) => head.clone(),
-                None => return Ok(()),
-            },
-            Got::Missing => {
-                self.head = None;
-                return Ok(());
-            }
-            Got::Found(bytes, etag) => {
-                let head: Head = serde_json::from_slice(&bytes)?;
-                self.head = Some((head.clone(), etag));
-                head
-            }
-        };
-        let mut seen = self.seen.clone();
-        let mut batches = Vec::new();
-        let behind = |seen: &Seen, device: &u64, n: &u64| {
-            *device != self.device && seen.get(device).copied().unwrap_or(0) < *n
-        };
-        let mut stale = false;
-        if let Some(snapshot) = &head.snapshot
-            && snapshot.covers.iter().any(|(d, n)| behind(&seen, d, n))
-        {
-            match self.remote.get(&snapshot.key, None)? {
-                Got::Found(bytes, _) => {
-                    batches.push(Batch::decode(&bytes)?);
-                    for (&device, &n) in &snapshot.covers {
-                        let entry = seen.entry(device).or_default();
-                        *entry = (*entry).max(n);
-                    }
-                }
-                // Replaced meanwhile; the next poll reads the new head.
-                _ => {
+        for _ in 0..8 {
+            let cached = self.head.as_ref().map(|(_, etag)| etag.clone());
+            let head: Head = match self.remote.get("head", cached.as_deref())? {
+                Got::NotModified => match &self.head {
+                    Some((head, _)) => head.clone(),
+                    None => return Ok(()),
+                },
+                Got::Missing => {
                     self.head = None;
-                    stale = true;
+                    return Ok(());
+                }
+                Got::Found(bytes, etag) => {
+                    let head: Head = serde_json::from_slice(&bytes)?;
+                    self.head = Some((head.clone(), etag));
+                    head
+                }
+            };
+            let mut seen = self.seen.clone();
+            let mut batches = Vec::new();
+            let behind = |seen: &Seen, device: &u64, n: &u64| {
+                *device != self.device && seen.get(device).copied().unwrap_or(0) < *n
+            };
+            let mut compacted = false;
+            if let Some(snapshot) = &head.snapshot
+                && snapshot.covers.iter().any(|(d, n)| behind(&seen, d, n))
+            {
+                match self.remote.get(&snapshot.key, None)? {
+                    Got::Found(bytes, _) => {
+                        batches.push(Batch::decode(&bytes)?);
+                        for (&device, &n) in &snapshot.covers {
+                            let entry = seen.entry(device).or_default();
+                            *entry = (*entry).max(n);
+                        }
+                    }
+                    // Replaced meanwhile; discard this partial cut and re-read head.
+                    _ => {
+                        self.head = None;
+                        compacted = true;
+                    }
                 }
             }
-        }
-        if !stale {
-            'devices: for (&device, &n) in &head.logs {
-                while behind(&seen, &device, &n) {
-                    let k = seen.get(&device).copied().unwrap_or(0) + 1;
-                    match self.remote.get(&log_key(device, k), None)? {
-                        Got::Found(bytes, _) => {
-                            batches.push(Batch::decode(&bytes)?);
-                            seen.insert(device, k);
-                        }
-                        // Compacted into a snapshot meanwhile.
-                        _ => {
-                            self.head = None;
-                            break 'devices;
+            if !compacted {
+                'devices: for (&device, &n) in &head.logs {
+                    while behind(&seen, &device, &n) {
+                        let k = seen.get(&device).copied().unwrap_or(0) + 1;
+                        match self.remote.get(&log_key(device, k), None)? {
+                            Got::Found(bytes, _) => {
+                                batches.push(Batch::decode(&bytes)?);
+                                seen.insert(device, k);
+                            }
+                            // Compacted into a snapshot meanwhile; discard any partial
+                            // batches from this stale head so we never emit a causally
+                            // incomplete cut, and re-read the new head.
+                            _ => {
+                                self.head = None;
+                                compacted = true;
+                                break 'devices;
+                            }
                         }
                     }
                 }
             }
-        }
-        if !batches.is_empty() {
-            self.seen = seen.clone();
-            let _ = self.events.unbounded_send(Event::Remote { batches, seen });
+            if compacted {
+                continue;
+            }
+            if !batches.is_empty() {
+                self.seen = seen.clone();
+                let _ = self.events.unbounded_send(Event::Remote { batches, seen });
+            }
+            return Ok(());
         }
         Ok(())
     }

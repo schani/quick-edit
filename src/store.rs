@@ -83,6 +83,23 @@ impl Store {
         Ok((store, InstanceLock(lock)))
     }
 
+    #[cfg(test)]
+    pub fn open_for_test(root: PathBuf, key: [u8; 32]) -> Result<Self> {
+        fs::create_dir_all(root.join("docs"))?;
+        fs::create_dir_all(root.join("archive"))?;
+        let cipher = OnceLock::new();
+        let _ = cipher.set(Ok(XChaCha20Poly1305::new(&key.into())));
+        Ok(Self {
+            root,
+            keychain_suffix: String::new(),
+            state_writes: Arc::default(),
+            key: Arc::new(KeyCell {
+                fetch: Mutex::new(None),
+                cipher,
+            }),
+        })
+    }
+
     fn cipher(&self) -> Result<&XChaCha20Poly1305> {
         self.key
             .cipher
@@ -211,7 +228,7 @@ impl Store {
     }
 
     pub fn doc_is_empty(&self, id: TabId) -> bool {
-        !self.doc_path(id).exists()
+        !self.existing_doc_path(id).exists()
     }
 
     pub fn write_doc(&self, id: TabId, bytes: &[u8]) -> Result<()> {
@@ -281,6 +298,15 @@ impl Store {
         let from = self.doc_path(id);
         if from.exists() {
             fs::rename(&from, self.archive_path(id))?;
+        }
+        Ok(())
+    }
+
+    pub fn unarchive_doc(&self, id: TabId) -> Result<()> {
+        let from = self.archive_path(id);
+        let to = self.doc_path(id);
+        if from.exists() && !to.exists() {
+            fs::rename(&from, &to)?;
         }
         Ok(())
     }

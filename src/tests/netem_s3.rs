@@ -49,7 +49,6 @@ fn runtime() -> &'static Runtime {
 }
 
 /// Server-side fault injected on matching S3 requests (consumed one-shot in FIFO order).
-#[derive(Clone, Debug)]
 pub enum ServerFault {
     /// Return a specific HTTP status code (e.g. 500, 503, 429) instead of executing the request.
     HttpStatus {
@@ -64,6 +63,12 @@ pub enum ServerFault {
     TruncateGetBody { key_prefix: String },
     /// On a matching `GET` (200), flip a byte in the sealed ciphertext body before sending.
     CorruptGetBody { key_prefix: String },
+    /// Before serving a matching `GET`, run a synchronous hook (e.g., simulating another
+    /// device compacting a snapshot while this device is mid-poll).
+    BeforeGet {
+        key_prefix: String,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -402,7 +407,8 @@ async fn handle_s3_conn(
                 method == "PUT" && key.starts_with(key_prefix)
             }
             ServerFault::TruncateGetBody { key_prefix }
-            | ServerFault::CorruptGetBody { key_prefix } => {
+            | ServerFault::CorruptGetBody { key_prefix }
+            | ServerFault::BeforeGet { key_prefix, .. } => {
                 method == "GET" && key.starts_with(key_prefix)
             }
         });
@@ -411,6 +417,10 @@ async fn handle_s3_conn(
 
     if let Some(ServerFault::HttpStatus { status, .. }) = fault {
         return write_response(&mut stream, status, None, &[]).await;
+    }
+    if let Some(ServerFault::BeforeGet { hook, .. }) = &fault {
+        let hook = hook.clone();
+        let _ = tokio::task::spawn_blocking(move || hook()).await;
     }
 
     match method {

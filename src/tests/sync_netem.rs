@@ -159,12 +159,27 @@ impl Device {
             }
         }
         for (id, updates) in note_updates {
-            let doc = self.notes.entry(id).or_insert_with(|| {
-                let d = LoroDoc::new();
-                d.set_peer_id(self.id * 100 + id).unwrap();
-                d
-            });
-            let status = doc.import_batch(&updates).expect("import note updates");
+            // Mirror `Model::apply_to_stored_note`: load stored snapshot into a fresh
+            // LoroDoc, import the incoming batch, export Snapshot, and persist.
+            let stored = self
+                .notes
+                .get(&id)
+                .map(|d| d.export(ExportMode::Snapshot).expect("export stored note"));
+            let fresh = LoroDoc::new();
+            fresh.set_peer_id(self.id * 100 + id).unwrap();
+            if let Some(bytes) = stored {
+                fresh.import(&bytes).expect("import stored snapshot");
+            }
+            let status = fresh.import_batch(&updates).expect("import note updates");
+            let persisted = fresh
+                .export(ExportMode::Snapshot)
+                .expect("export persisted snapshot");
+            let reloaded = LoroDoc::new();
+            reloaded.set_peer_id(self.id * 100 + id).unwrap();
+            reloaded
+                .import(&persisted)
+                .expect("reload persisted snapshot");
+            self.notes.insert(id, reloaded);
             self.note_received(DocKey::Note(id), &status.success);
         }
         if !ws_updates.is_empty() {
@@ -763,6 +778,152 @@ fn hegel_s3_409_conflict_retries_cleanly(tc: TestCase) {
         "HTTP 409 on conditional PUT head should be treated as a lost race, not permanent Failed: {st:?}"
     );
     cluster.heal_and_verify_convergence();
+}
+
+/// Reproduces a causal compaction race in `Worker::poll`:
+/// Device 3 uploads `log/3/1`; Device 2 pulls it, appends a causally-dependent edit, and
+/// uploads `log/2/1`. Device 1 starts polling `head = { 2: 1, 3: 1 }`: it downloads `log/2/1`
+/// first (`BTreeMap` order), then Device 3 compacts `{ 3: 1 }` and deletes `log/3/1` right
+/// before Device 1 requests `log/3/1` (returning 404).
+///
+/// If `Worker::poll` emits the partial `[log/2/1]` cut and advances `seen[2] = 1`,
+/// `Model::apply_to_stored_note` drops Device 2's causally-blocked edit when exporting
+/// `ExportMode::Snapshot`, causing permanent silent data loss even after Device 1 later
+/// pulls Device 3's snapshot!
+#[hegel::test(test_cases = 10)]
+fn hegel_causal_compaction_race_preserves_dependent_updates(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let base = tc.draw(gs::text().alphabet("abc123 ").min_size(1).max_size(16));
+    let suffix = tc.draw(gs::text().alphabet("xyz789!").min_size(1).max_size(16));
+
+    let mut cluster = Cluster::new(3, seed, 50);
+
+    // 1. Device 3 creates the base edit and uploads `log/3/1`.
+    {
+        let dev3 = &mut cluster.devices[2];
+        let doc = dev3.notes.get(&1).unwrap();
+        doc.get_text("text").insert(0, &base).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev3.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev3.step(), Status::Reached);
+    }
+
+    // 2. Device 2 pulls `log/3/1`, then makes a causally-dependent edit (`base + suffix`)
+    //    and uploads `log/2/1`.
+    assert_eq!(cluster.devices[1].step(), Status::Reached);
+    assert_eq!(cluster.devices[1].note_text(1), base);
+    {
+        let dev2 = &mut cluster.devices[1];
+        let doc = dev2.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let end = text.to_string().chars().count();
+        text.insert(end, &suffix).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev2.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev2.step(), Status::Reached);
+    }
+
+    // 3. Stage Device 3's snapshot covering `{ 3: 1 }` and fire it right before Device 1
+    //    fetches `log/3/1` (after Device 1 has already fetched `log/2/1`).
+    let mut dev3 = cluster.devices.pop().unwrap();
+    dev3.enqueue_snapshot();
+    let dev3_shared = Arc::new(Mutex::new(dev3));
+    let dev3_hook = dev3_shared.clone();
+    cluster.bucket.inject_fault(ServerFault::BeforeGet {
+        key_prefix: format!("{TEST_PREFIX}{}", log_key(3, 1)),
+        hook: Arc::new(move || {
+            let st = dev3_hook.lock().unwrap().step();
+            assert_eq!(st, Status::Reached, "device 3 compaction step failed");
+        }),
+    });
+
+    // 4. Device 1 polls across the compaction race.
+    let _ = cluster.devices[0].step();
+
+    // Reclaim Device 3, heal everything, and verify full convergence to `base + suffix`.
+    let dev3 = Arc::try_unwrap(dev3_shared)
+        .ok()
+        .expect("reclaim dev3")
+        .into_inner()
+        .unwrap();
+    cluster.devices.push(dev3);
+    cluster.heal_and_verify_convergence();
+}
+
+/// Reproduces a permanent log leak when `PUT head` suffers an ambiguous `DropAfterCommit`
+/// TCP reset and another device compacts that committed log before the writer retries:
+/// if `replace_head` doesn't invalidate cached `self.head` on error, the retry computes
+/// the old sequence number `n` and re-PUTs an already-covered log that is never deleted.
+#[hegel::test(test_cases = 10)]
+fn hegel_ambiguous_upload_after_compaction_no_leaked_logs(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let part1 = tc.draw(gs::text().alphabet("abc123").min_size(1).max_size(12));
+    let part2 = tc.draw(gs::text().alphabet("xyz789").min_size(1).max_size(12));
+
+    let mut cluster = Cluster::new(2, seed, 50);
+
+    // 1. Device 1 uploads `log/1/1` cleanly so it caches `self.head` (`logs[1] = 1`).
+    {
+        let dev1 = &mut cluster.devices[0];
+        let doc = dev1.notes.get(&1).unwrap();
+        doc.get_text("text").insert(0, &part1).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+        assert_eq!(dev1.step(), Status::Reached);
+    }
+
+    // 2. Device 1 writes `part2` and attempts `log/1/2`, but `PUT head` drops TCP after commit.
+    {
+        let dev1 = &mut cluster.devices[0];
+        let doc = dev1.notes.get(&1).unwrap();
+        let text = doc.get_text("text");
+        let end = text.to_string().chars().count();
+        text.insert(end, &part2).unwrap();
+        doc.commit();
+        let upd = doc.export(ExportMode::all_updates()).unwrap();
+        cluster.oracle_notes.get(&1).unwrap().import(&upd).unwrap();
+        dev1.enqueue_upload(DocKey::Note(1));
+    }
+    cluster.bucket.inject_fault(ServerFault::DropAfterCommit {
+        key_prefix: format!("{TEST_PREFIX}head"),
+    });
+    let st = cluster.devices[0].step();
+    assert_eq!(st, Status::Unreachable);
+
+    // 3. Device 2 pulls `log/1/1` and `log/1/2`, then compacts them into a snapshot.
+    assert_eq!(cluster.devices[1].step(), Status::Reached);
+    cluster.devices[1].enqueue_snapshot();
+    assert_eq!(cluster.devices[1].step(), Status::Reached);
+
+    // 4. Device 1 retries its pending upload and everything converges.
+    cluster.heal_and_verify_convergence();
+
+    // 5. Verify no log already covered by `head.snapshot.covers` was leaked back into the bucket.
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+    let objects = cluster.bucket.objects();
+    let head_obj = objects
+        .get(&format!("{TEST_PREFIX}head"))
+        .expect("head exists");
+    let head: Head =
+        serde_json::from_slice(&open_with(&cipher, &head_obj.body, b"head").unwrap()).unwrap();
+    let snap = head.snapshot.expect("snapshot exists");
+    for (&dev, &cov) in &snap.covers {
+        for k in 1..=cov {
+            let key = format!("{TEST_PREFIX}{}", log_key(dev, k));
+            assert!(
+                !objects.contains_key(&key),
+                "leaked covered log {key} remained in bucket after ambiguous upload + compaction (covers={:?}, logs={:?})",
+                snap.covers,
+                head.logs
+            );
+        }
+    }
 }
 
 /// Concurrent Hegel state machine driving 3 REAL background `bucket::Sync` threads

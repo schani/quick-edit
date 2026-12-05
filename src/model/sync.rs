@@ -126,7 +126,6 @@ impl Model {
             .read_sync_state()
             .and_then(|bytes| serde_json::from_slice::<SyncState>(&bytes).ok())
             .filter(|state| state.bucket == bucket);
-        let fresh = saved.is_none();
         let state = saved.unwrap_or_else(|| SyncState {
             bucket,
             device: new_id(),
@@ -159,11 +158,10 @@ impl Model {
             shown: SyncStatus::Connecting,
             _events: events,
         });
-        // Whatever the bucket doesn't have yet.
+        // Whatever the bucket doesn't have yet — always scan stored docs too, since
+        // closed or inactive tabs may have saved edits that weren't uploaded before exit.
         let mut keys = vec![DocKey::Workspace];
-        if fresh {
-            keys.extend(self.store.doc_ids()?.into_iter().map(DocKey::Note));
-        }
+        keys.extend(self.store.doc_ids()?.into_iter().map(DocKey::Note));
         keys.extend(self.docs.keys().copied().map(DocKey::Note));
         for key in keys {
             self.sync_changed(key, cx);
@@ -388,6 +386,9 @@ impl Model {
             doc.import(&bytes)?;
         }
         let status = doc.import_batch(updates)?;
+        if let Some(pending) = &status.pending {
+            log::warn!("sync: note {id} has pending causal updates: {pending:?}");
+        }
         self.store
             .write_doc(id, &doc.export(ExportMode::Snapshot)?)?;
         Ok(status.success)
@@ -419,10 +420,15 @@ impl Model {
             if let Some(doc) = self.docs.remove(&id) {
                 doc.update(cx, |doc, cx| doc.save(cx));
             }
-            if self.state.archived.iter().any(|tab| tab.id == id)
-                && let Err(err) = self.store.archive_doc(id)
-            {
-                log::error!("archiving doc {id}: {err:#}");
+        }
+        for tab in &self.state.archived {
+            if let Err(err) = self.store.archive_doc(tab.id) {
+                log::error!("archiving doc {}: {err:#}", tab.id);
+            }
+        }
+        for &id in &live {
+            if let Err(err) = self.store.unarchive_doc(id) {
+                log::error!("unarchiving doc {id}: {err:#}");
             }
         }
         self.structure_generation += 1;

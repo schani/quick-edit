@@ -126,6 +126,7 @@ impl Workspace {
     pub fn update(&mut self, state: &State) -> Result<()> {
         let tree = self.tree();
         let mut live = HashSet::new();
+        let mut windows = Vec::with_capacity(state.windows.len());
         for window in &state.windows {
             live.insert(window.id);
             let parent = self.node(&tree, window.id, WINDOW, None)?;
@@ -134,18 +135,7 @@ impl Workspace {
                 live.insert(tab.id);
                 wanted.push(self.node(&tree, tab.id, TAB, Some(parent))?);
             }
-            if tree
-                .children(parent)
-                .unwrap_or_default()
-                .get(..wanted.len())
-                != Some(&wanted)
-            {
-                for (index, &node) in wanted.iter().enumerate() {
-                    if tree.children(parent).unwrap_or_default().get(index) != Some(&node) {
-                        tree.mov_to(node, parent, index)?;
-                    }
-                }
-            }
+            windows.push((parent, wanted));
         }
         for tab in &state.archived {
             live.insert(tab.id);
@@ -155,6 +145,8 @@ impl Workspace {
                     .insert(ARCHIVED_AT, tab.archived_at as i64)?;
             }
         }
+        // Delete removed nodes before aligning child order so deleting/archiving a tab
+        // doesn't shift subsequent siblings and emit spurious `mov_to` ops.
         // Tabs before windows, so no node is deleted along with its parent first.
         let mut gone: Vec<(u64, TreeID)> = self
             .nodes
@@ -166,6 +158,15 @@ impl Workspace {
         for (id, node) in gone {
             tree.delete(node)?;
             self.nodes.remove(&id);
+        }
+        for (parent, wanted) in windows {
+            if tree.children(parent).unwrap_or_default() != wanted {
+                for (index, &node) in wanted.iter().enumerate() {
+                    if tree.children(parent).unwrap_or_default().get(index) != Some(&node) {
+                        tree.mov_to(node, parent, index)?;
+                    }
+                }
+            }
         }
         self.doc.commit();
         Ok(())
