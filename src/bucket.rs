@@ -429,6 +429,53 @@ enum UploadOutcome {
     Dropped,
 }
 
+/// An object queued for deletion, carrying enough provenance to avoid deleting live
+/// post-wipe objects if a previous delete attempt failed and is retried later.
+enum PendingDelete {
+    /// A log covered by a committed snapshot; only safe while `head` stays in `epoch`
+    /// and its snapshot still covers `seq`.
+    CoveredLog { device: u64, seq: u64, epoch: u64 },
+    /// An uncommitted upload log; only safe while `head` stays in `epoch` and
+    /// `seq > head.device_seq(device)`.
+    OrphanLog { device: u64, seq: u64, epoch: u64 },
+    /// A superseded or uncommitted random snapshot key; never safe if active in `head`.
+    Snapshot(String),
+}
+
+impl PendingDelete {
+    fn key(&self) -> String {
+        match self {
+            Self::CoveredLog { device, seq, .. } | Self::OrphanLog { device, seq, .. } => {
+                log_key(*device, *seq)
+            }
+            Self::Snapshot(key) => key.clone(),
+        }
+    }
+
+    fn is_safe_against(&self, head: &Head, head_exists: bool) -> bool {
+        match self {
+            Self::CoveredLog { device, seq, epoch } => {
+                head_exists
+                    && (*epoch == 0 || head.epoch == 0 || head.epoch == *epoch)
+                    && head
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.covers.get(device))
+                        .copied()
+                        .unwrap_or(0)
+                        >= *seq
+            }
+            Self::OrphanLog { device, seq, epoch } => {
+                (*epoch == 0 || head.epoch == 0 || head.epoch == *epoch)
+                    && *seq > head.device_seq(*device)
+            }
+            Self::Snapshot(key) => {
+                head.snapshot.as_ref().map(|s| s.key.as_str()) != Some(key.as_str())
+            }
+        }
+    }
+}
+
 pub(crate) struct Worker {
     remote: Remote,
     device: u64,
@@ -445,7 +492,7 @@ pub(crate) struct Worker {
     events: UnboundedSender<Event>,
     pending: VecDeque<Command>,
     /// Superseded logs and snapshots waiting to be deleted from the bucket.
-    to_delete: VecDeque<String>,
+    to_delete: VecDeque<PendingDelete>,
     /// Sequence number of the log object uploaded for the `Command::Upload` at the front
     /// of `pending`, kept across retries so a post-wipe retry cleans up higher orphans.
     pending_upload_n: Option<u64>,
@@ -562,7 +609,7 @@ impl Worker {
 
     /// Sends queued uploads and snapshots, oldest first.
     fn flush(&mut self) -> Result<()> {
-        self.drain_deletes()?;
+        self.drain_deletes(true)?;
         while let Some(command) = self.pending.front() {
             let mut stop_for_poll = false;
             match command {
@@ -608,7 +655,7 @@ impl Worker {
                 } => {
                     if *generation != self.generation {
                         if let Some(pending) = self.pending_snapshot.take() {
-                            self.to_delete.push_back(pending.key);
+                            self.to_delete.push_back(PendingDelete::Snapshot(pending.key));
                         }
                         self.snapshot_wanted = false;
                     } else {
@@ -623,7 +670,7 @@ impl Worker {
                 Command::Active(_) => {}
             }
             self.pending.pop_front();
-            self.drain_deletes()?;
+            self.drain_deletes(false)?;
             if stop_for_poll {
                 break;
             }
@@ -631,18 +678,31 @@ impl Worker {
         Ok(())
     }
 
-    fn drain_deletes(&mut self) -> Result<()> {
-        while let Some(key) = self.to_delete.front() {
-            self.remote.delete(key)?;
+    fn drain_deletes(&mut self, verify_head: bool) -> Result<()> {
+        if self.to_delete.is_empty() {
+            return Ok(());
+        }
+        if verify_head {
+            let (head, etag) = self.refresh_head()?;
+            let head_exists = etag.is_some();
+            self.to_delete
+                .retain(|item| item.is_safe_against(&head, head_exists));
+        }
+        while let Some(item) = self.to_delete.front() {
+            self.remote.delete(&item.key())?;
             self.to_delete.pop_front();
         }
         Ok(())
     }
 
-    fn queue_log_deletes(&mut self, device: u64, after: u64, up_to: u64) {
+    fn queue_log_deletes(&mut self, device: u64, after: u64, up_to: u64, epoch: u64) {
         if after < up_to {
             for k in (after + 1)..=up_to {
-                self.to_delete.push_back(log_key(device, k));
+                self.to_delete.push_back(PendingDelete::CoveredLog {
+                    device,
+                    seq: k,
+                    epoch,
+                });
             }
         }
     }
@@ -710,7 +770,11 @@ impl Worker {
                 if let Some(prev) = self.pending_upload_n.take()
                     && prev > head.device_seq(self.device)
                 {
-                    self.to_delete.push_back(log_key(self.device, prev));
+                    self.to_delete.push_back(PendingDelete::OrphanLog {
+                        device: self.device,
+                        seq: prev,
+                        epoch: head.epoch,
+                    });
                 }
                 return Ok(UploadOutcome::Dropped);
             }
@@ -730,7 +794,11 @@ impl Worker {
                 if let Some(prev) = self.pending_upload_n
                     && prev > n
                 {
-                    self.to_delete.push_back(log_key(self.device, prev));
+                    self.to_delete.push_back(PendingDelete::OrphanLog {
+                        device: self.device,
+                        seq: prev,
+                        epoch: head.epoch,
+                    });
                 }
                 self.pending_upload_n = Some(n);
                 if let Err(err) = self
@@ -775,10 +843,11 @@ impl Worker {
                 // Bucket was wiped or rolled back; never publish a pre-wipe snapshot or
                 // delete post-wipe logs under this head.
                 if let Some(pending) = self.pending_snapshot.take() {
-                    self.to_delete.push_back(pending.key);
+                    self.to_delete.push_back(PendingDelete::Snapshot(pending.key));
                 }
                 return Ok(());
             }
+            let head_epoch = head.epoch;
             let old = head.snapshot.clone();
             let prev_replaced = self
                 .pending_snapshot
@@ -789,7 +858,8 @@ impl Worker {
             {
                 // A previous ambiguous `replace_head` succeeded (or someone else moved past
                 // `prev`); ensure the superseded snapshot is deleted.
-                self.to_delete.push_back(prev.key.clone());
+                self.to_delete
+                    .push_back(PendingDelete::Snapshot(prev.key.clone()));
             }
             if let Some(pending) = &self.pending_snapshot
                 && let Some(cur) = &old
@@ -800,7 +870,7 @@ impl Worker {
                 let prev_covers = prev_replaced.map(|s| s.covers).unwrap_or_default();
                 for (&device, &n) in &cur.covers {
                     let prev = prev_covers.get(&device).copied().unwrap_or(0);
-                    self.queue_log_deletes(device, prev, n);
+                    self.queue_log_deletes(device, prev, n, head_epoch);
                 }
                 return Ok(());
             }
@@ -821,7 +891,7 @@ impl Worker {
                 // Someone else's newer or equivalent snapshot got there first (or the
                 // bucket has nothing covered by this snapshot).
                 if let Some(pending) = self.pending_snapshot.take() {
-                    self.to_delete.push_back(pending.key);
+                    self.to_delete.push_back(PendingDelete::Snapshot(pending.key));
                     if pending.attempted {
                         // Our earlier ambiguous `replace_head` may have committed before being
                         // superseded; the superseding snapshot only deleted logs above our
@@ -831,7 +901,7 @@ impl Worker {
                         for (&device, &n) in &covers {
                             let prev = prev_covers.get(&device).copied().unwrap_or(0);
                             let up_to = n.min(old_covers.get(&device).copied().unwrap_or(0));
-                            self.queue_log_deletes(device, prev, up_to);
+                            self.queue_log_deletes(device, prev, up_to, head_epoch);
                         }
                     }
                 }
@@ -870,10 +940,10 @@ impl Worker {
             self.pending_snapshot = None;
             for (&device, &n) in &covers {
                 let prev = old_covers.get(&device).copied().unwrap_or(0);
-                self.queue_log_deletes(device, prev, n);
+                self.queue_log_deletes(device, prev, n, head_epoch);
             }
             if let Some(old) = old {
-                self.to_delete.push_back(old.key);
+                self.to_delete.push_back(PendingDelete::Snapshot(old.key));
             }
             return Ok(());
         }
@@ -896,6 +966,9 @@ impl Worker {
                         self.seen.clear();
                         self.epoch = 0;
                         self.uploaded = 0;
+                        self.snapshot_wanted = false;
+                        self.to_delete
+                            .retain(|item| !matches!(item, PendingDelete::CoveredLog { .. }));
                         self.generation += 1;
                         let _ = self.events.unbounded_send(Event::Remote {
                             batches: Vec::new(),
@@ -989,6 +1062,9 @@ impl Worker {
                 self.epoch = new_epoch;
                 if wiped {
                     self.uploaded = 0;
+                    self.snapshot_wanted = false;
+                    self.to_delete
+                        .retain(|item| !matches!(item, PendingDelete::CoveredLog { .. }));
                     self.generation += 1;
                 }
                 let _ = self.events.unbounded_send(Event::Remote {

@@ -167,8 +167,10 @@ impl Store {
     pub fn load_state(&self) -> Result<State> {
         self.unlock()?;
         let path = self.state_path();
-        let Ok(sealed) = fs::read(&path) else {
-            return Ok(State::default());
+        let sealed = match fs::read(&path) {
+            Ok(sealed) => sealed,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+            Err(err) => return Err(err.into()),
         };
         let state = self
             .open_sealed(&sealed, b"state")

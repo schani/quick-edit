@@ -7048,3 +7048,171 @@ fn hegel_netem_u64_max_sequence_and_backlog_never_overflow(tc: TestCase) {
     assert_eq!(snap_now.covers.get(&2), Some(&u64::MAX));
     assert!(objs.contains_key(&format!("{TEST_PREFIX}{}", snap_now.key)));
 }
+
+/// Property test under `tokio-netem`: when a snapshot commits and `drain_deletes` fails
+/// mid-way (leaving pre-wipe `log/<peer>/<k>` entries in `Worker::to_delete`), and the
+/// bucket is wiped and repopulated by the peer before the worker retries (either with a
+/// fresh epoch OR under legacy `epoch == 0`), retrying `flush()` MUST NOT delete the
+/// peer's live post-wipe logs that share the same deterministic `log/<peer>/<k>` keys.
+#[hegel::test(test_cases = 16)]
+fn hegel_netem_retried_delete_after_wipe_never_deletes_post_wipe_logs(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let legacy_epoch_zero = tc.draw(gs::booleans());
+    let pre_batches = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+    let post_batches = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let text_a = tc.draw(
+        gs::text()
+            .alphabet("abcdef0123")
+            .min_size(1)
+            .max_size(24),
+    );
+    let text_b = tc.draw(
+        gs::text()
+            .alphabet("uvwxyz4567")
+            .min_size(1)
+            .max_size(24),
+    );
+
+    let bucket = S3Bucket::start();
+    let cipher = XChaCha20Poly1305::new(&TEST_KEY.into());
+
+    // Set up Device 1 (compactor) and Device 2 (peer). Use high `snapshot_after` so we
+    // control the exact step when Device 1 compacts and hits the DELETE 503.
+    let mut dev1 = Device::new(1, &bucket, seed ^ 0x1111, 50);
+    let mut dev2 = Device::new(2, &bucket, seed ^ 0x2222, 50);
+
+    // Populate pre-wipe batches from both devices.
+    {
+        let doc = dev1.notes.get(&1).unwrap();
+        doc.get_text("text").insert(0, &text_a).unwrap();
+        doc.commit();
+    }
+    dev1.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev1.step(), Status::Reached);
+
+    for i in 0..pre_batches {
+        {
+            let doc = dev2.notes.get(&2).unwrap();
+            let pos = doc.get_text("text").len_unicode();
+            doc.get_text("text").insert(pos, &format!("-{i}")).unwrap();
+            doc.commit();
+        }
+        dev2.enqueue_upload(DocKey::Note(2));
+        assert_eq!(dev2.step(), Status::Reached);
+    }
+
+    // Device 1 polls Device 2's batches, then compacts them into a snapshot.
+    assert_eq!(dev1.step(), Status::Reached);
+    assert_eq!(dev1.note_text(2), dev2.note_text(2));
+
+    // Inject a 503 on the first DELETE of Device 2's covered logs so `drain_deletes`
+    // fails mid-way after `replace_head` commits the snapshot!
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("DELETE"),
+        key_prefix: format!("{TEST_PREFIX}{}", log_key(2, 1)),
+        status: 503,
+    });
+    dev1.enqueue_snapshot();
+    assert_eq!(
+        dev1.step(),
+        Status::Unreachable,
+        "DELETE 503 must leave pre-wipe log/<2>/* entries queued in Worker::to_delete"
+    );
+    assert!(
+        dev1.worker.pending_len() >= pre_batches,
+        "pre-wipe deletes must still be queued in Worker::to_delete"
+    );
+    bucket.clear_faults();
+
+    // Now wipe the bucket externally while Device 1 is offline!
+    for key in bucket.objects().into_keys().collect::<Vec<_>>() {
+        bucket.remove_raw(&key);
+    }
+
+    // Device 2 detects the wipe and re-uploads live post-wipe logs at `log/2/1..=post_batches`!
+    if legacy_epoch_zero {
+        // Seed a legacy `epoch == 0` post-wipe bucket with live `log/2/1..=post_batches`
+        // and NO snapshot covering them.
+        let mut logs = BTreeMap::new();
+        for k in 1..=(post_batches as u64) {
+            let doc = LoroDoc::new();
+            doc.set_peer_id(2000 + k).unwrap();
+            doc.get_text("text")
+                .insert(0, &format!("{text_b}-post-{k}"))
+                .unwrap();
+            doc.commit();
+            let batch = Batch(vec![(DocKey::Note(100 + k), doc.export(ExportMode::Snapshot).unwrap())]);
+            let key = log_key(2, k);
+            bucket.put_raw(
+                format!("{TEST_PREFIX}{key}"),
+                seal_with(&cipher, &batch.encode(), key.as_bytes()).unwrap(),
+            );
+            logs.insert(2, k);
+        }
+        let post_head = Head {
+            epoch: 0,
+            logs,
+            snapshot: None,
+        };
+        bucket.put_raw(
+            format!("{TEST_PREFIX}head"),
+            seal_with(&cipher, &serde_json::to_vec(&post_head).unwrap(), b"head").unwrap(),
+        );
+    } else {
+        // Normal epoch-based wipe: Device 2 polls empty bucket, resets, and re-uploads.
+        assert_eq!(dev2.step(), Status::Reached);
+        for i in 0..post_batches {
+            {
+                let doc = dev2.notes.get(&2).unwrap();
+                let pos = doc.get_text("text").len_unicode();
+                doc.get_text("text")
+                    .insert(pos, &format!("-post-{i}"))
+                    .unwrap();
+                doc.commit();
+            }
+            dev2.enqueue_upload(DocKey::Note(2));
+            assert_eq!(dev2.step(), Status::Reached);
+        }
+    }
+
+    let post_wipe_log1 = format!("{TEST_PREFIX}{}", log_key(2, 1));
+    assert!(
+        bucket.objects().contains_key(&post_wipe_log1),
+        "post-wipe log/2/1 must exist before Device 1 reconnects"
+    );
+
+    // Device 1 reconnects! Its `flush()` retries `drain_deletes(true)`, which MUST detect
+    // the wipe/uncovered head and drop pre-wipe `CoveredLog` entries WITHOUT deleting `log/2/*`.
+    assert_eq!(
+        dev1.step(),
+        Status::Reached,
+        "Device 1 must recover cleanly instead of deleting post-wipe logs and failing with missing object"
+    );
+    assert!(
+        bucket.objects().contains_key(&post_wipe_log1),
+        "Device 1 must NEVER delete Device 2's live post-wipe log/2/1!"
+    );
+
+    if legacy_epoch_zero {
+        for k in 1..=(post_batches as u64) {
+            assert_eq!(
+                dev1.note_text(100 + k),
+                format!("{text_b}-post-{k}"),
+                "Device 1 must have fetched intact post-wipe note {}",
+                100 + k
+            );
+        }
+    } else {
+        // Finish bidirectional convergence after wipe.
+        for _ in 0..4 {
+            assert_eq!(dev1.step(), Status::Reached);
+            assert_eq!(dev2.step(), Status::Reached);
+        }
+        assert_eq!(dev1.note_text(1), dev2.note_text(1));
+        assert_eq!(dev1.note_text(2), dev2.note_text(2));
+        assert!(dev1.note_text(1).contains(&text_a));
+        assert!(dev2.note_text(1).contains(&text_a));
+        assert!(dev1.note_text(2).contains("-post-0"));
+    }
+}
+

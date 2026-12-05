@@ -3000,3 +3000,31 @@ fn hegel_sync_code_and_head_reject_path_traversal_and_unsafe_keys(tc: TestCase) 
     let decoded = Head::decode(&serde_json::to_vec(&good_head).unwrap()).unwrap();
     assert_eq!(decoded.snapshot.unwrap().key, format!("snap/{seg}"));
 }
+
+/// Verifies `Store::load_state` returns `State::default()` only when `state.qe` is genuinely
+/// missing (`NotFound`), and propagates real I/O errors (such as `state.qe` being unreadable /
+/// a directory) instead of silently starting fresh and clobbering state.
+#[test]
+fn store_load_state_propagates_non_not_found_io_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "quick-edit-load-state-io-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    let store = crate::store::Store::open_for_test(dir.clone(), [0x42; 32]).unwrap();
+
+    // Missing `state.qe` -> clean default state.
+    let empty = store.load_state().expect("missing state.qe is ok");
+    assert!(empty.windows.is_empty());
+
+    // Directory at `state.qe` -> non-NotFound I/O error (`IsADirectory`) must be propagated.
+    std::fs::create_dir(dir.join("state.qe")).unwrap();
+    let err = store.load_state().err();
+    assert!(
+        err.is_some(),
+        "non-NotFound I/O error on state.qe must fail instead of returning empty default state"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

@@ -61,10 +61,12 @@ impl EditorWindow {
                 let bounds = saved_bounds(window.window_bounds());
                 Model::update(cx, |model, cx| model.set_bounds(id, bounds, cx));
             }),
-            cx.observe_window_activation(window, move |_, window, cx| {
+            cx.observe_window_activation(window, move |this, window, cx| {
                 if window.is_window_active() {
                     Model::update(cx, |model, cx| model.window_activated(id, cx));
                 } else {
+                    this.should_move = false;
+                    TabDrag::cancel(window, cx);
                     Model::update(cx, |model, cx| model.flush_window(id, cx));
                 }
             }),
@@ -470,7 +472,13 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button != MouseButton::Left || !cx.has_active_drag() {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        if !cx.has_active_drag() {
+            if TabDrag::dragging(cx).is_some() {
+                TabDrag::take(cx);
+            }
             return;
         }
         let Some(drag) = TabDrag::take(cx) else {
@@ -772,7 +780,11 @@ impl EditorWindow {
                         }))
                         .on_mouse_up(
                             MouseButton::Middle,
-                            cx.listener(move |this, _, window, cx| this.close(tab_id, window, cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                if TabDrag::dragging(cx).is_none() {
+                                    this.close(tab_id, window, cx);
+                                }
+                            }),
                         )
                         .on_mouse_down(
                             MouseButton::Right,
