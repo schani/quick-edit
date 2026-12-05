@@ -118,6 +118,15 @@ fn sync_code_roundtrip(tc: TestCase) {
     assert_eq!(parsed.bucket, code.bucket);
     assert_eq!(parsed.prefix, code.prefix);
     assert_eq!(parsed.encode(), encoded);
+
+    // Malformed endpoints, non-http(s) schemes, or empty bucket names must be rejected
+    // at parse time (before `join_sync` persists anything to Keychain).
+    let bad_endpoint = SyncCode::for_test("not a url".into(), code.bucket.clone(), String::new(), key);
+    assert!(SyncCode::parse(&bad_endpoint.encode()).is_err());
+    let bad_scheme = SyncCode::for_test("file:///tmp".into(), code.bucket.clone(), String::new(), key);
+    assert!(SyncCode::parse(&bad_scheme.encode()).is_err());
+    let empty_bucket = SyncCode::for_test(code.endpoint.clone(), String::new(), String::new(), key);
+    assert!(SyncCode::parse(&empty_bucket.encode()).is_err());
 }
 
 /// Applies Zed-style byte-range edits (ordered, non-overlapping offsets into `old`)

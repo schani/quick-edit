@@ -336,7 +336,13 @@ impl Model {
         for (id, updates) in notes {
             let result = match self.docs.get(&id) {
                 Some(doc) => doc.update(cx, |doc, cx| doc.apply_remote(&updates, cx)),
-                None => self.apply_to_stored_note(id, &updates),
+                None => {
+                    let result = self.apply_to_stored_note(id, &updates);
+                    if result.is_ok() && !self.store.doc_is_empty(id) {
+                        self.fresh_tabs.remove(&id);
+                    }
+                    result
+                }
             };
             match result {
                 Ok(range) => self.note_received(DocKey::Note(id), &range),
@@ -400,6 +406,7 @@ impl Model {
             .iter()
             .flat_map(|w| w.tabs.iter().map(|t| t.id))
             .collect();
+        self.fresh_tabs.retain(|id| live.contains(id));
         let gone: Vec<u64> = self
             .docs
             .keys()

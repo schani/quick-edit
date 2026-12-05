@@ -53,6 +53,7 @@ impl SyncCode {
             .ok_or_else(|| anyhow!("not a QuickEdit sync code"))?;
         let code: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(json)?)?;
         code.key()?;
+        code.bucket()?;
         Ok(code)
     }
 
@@ -66,6 +67,20 @@ impl SyncCode {
             .decode(&self.key)?
             .try_into()
             .map_err(|_| anyhow!("the sync key isn't 256 bits"))
+    }
+
+    fn bucket(&self) -> Result<Bucket> {
+        let endpoint = self.endpoint.parse().context("sync endpoint")?;
+        let bucket = Bucket::new(endpoint, UrlStyle::Path, self.bucket.clone(), "auto")?;
+        if !matches!(bucket.base_url().scheme(), "http" | "https")
+            || bucket.base_url().host().is_none()
+        {
+            bail!("sync endpoint must be an http(s) URL");
+        }
+        if self.bucket.trim().is_empty() {
+            bail!("sync bucket is empty");
+        }
+        Ok(bucket)
     }
 
     #[cfg(test)]
@@ -667,9 +682,8 @@ struct Remote {
 
 impl Remote {
     fn new_with_timeout(code: &SyncCode, timeout: Duration) -> Result<Self> {
-        let endpoint = code.endpoint.parse().context("sync endpoint")?;
         Ok(Self {
-            bucket: Bucket::new(endpoint, UrlStyle::Path, code.bucket.clone(), "auto")?,
+            bucket: code.bucket()?,
             prefix: code.prefix.clone(),
             credentials: Credentials::new(code.key_id.clone(), code.secret.clone()),
             cipher: XChaCha20Poly1305::new(&code.key()?.into()),

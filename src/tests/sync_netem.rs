@@ -28,6 +28,8 @@ const NOTE_IDS: [u64; 3] = [1, 2, 3];
 /// Simulated device mirroring `src/model/sync.rs` + real `bucket::Worker` + `tokio-netem` link.
 struct Device {
     id: u64,
+    prefix: String,
+    key: [u8; 32],
     link: NetemLink,
     worker: Worker,
     events: UnboundedReceiver<Event>,
@@ -46,8 +48,19 @@ struct Device {
 
 impl Device {
     fn new(id: u64, bucket: &S3Bucket, seed: u64, snapshot_after: u64) -> Self {
+        Self::new_with_config(id, bucket, TEST_PREFIX, TEST_KEY, seed, snapshot_after)
+    }
+
+    fn new_with_config(
+        id: u64,
+        bucket: &S3Bucket,
+        prefix: &str,
+        key: [u8; 32],
+        seed: u64,
+        snapshot_after: u64,
+    ) -> Self {
         let link = bucket.new_netem_link(seed);
-        let code = link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+        let code = link.sync_code(TEST_BUCKET, prefix, key);
         let (tx, events) = mpsc::unbounded();
         let worker = Worker::new_for_test(
             &code,
@@ -71,6 +84,8 @@ impl Device {
 
         Self {
             id,
+            prefix: prefix.to_string(),
+            key,
             link,
             worker,
             events,
@@ -215,7 +230,7 @@ impl Device {
 
     /// Simulates quitting/crashing and restarting the device from persisted `seen` and `known`.
     fn restart(&mut self) {
-        let code = self.link.sync_code(TEST_BUCKET, TEST_PREFIX, TEST_KEY);
+        let code = self.link.sync_code(TEST_BUCKET, &self.prefix, self.key);
         let (tx, events) = mpsc::unbounded();
         self.worker = Worker::new_for_test(
             &code,
@@ -2321,4 +2336,512 @@ fn hegel_netem_crash_restart_and_extreme_fragmentation_state_machine(tc: TestCas
         .run(tc);
     cluster.lock().unwrap().heal_and_verify();
 }
+
+/// Computes the exact set of bucket object keys expected for `prefix` given its `head`
+/// (zero leaked snapshots or covered logs) and verifies every object decrypts ONLY with `key`.
+fn verify_prefix_objects(
+    bucket: &S3Bucket,
+    prefix: &str,
+    key: [u8; 32],
+    wrong_key: Option<[u8; 32]>,
+) -> BTreeSet<String> {
+    let cipher = XChaCha20Poly1305::new(&key.into());
+    let wrong_cipher = wrong_key.map(|k| XChaCha20Poly1305::new(&k.into()));
+    let objects = bucket.objects();
+    let head_key = format!("{prefix}head");
+    let mut expected = BTreeSet::new();
+
+    if let Some(head_obj) = objects.get(&head_key) {
+        let head_bytes = open_with(&cipher, &head_obj.body, b"head")
+            .unwrap_or_else(|e| panic!("decrypt {head_key} failed: {e:#}"));
+        if let Some(wc) = &wrong_cipher {
+            assert!(
+                open_with(wc, &head_obj.body, b"head").is_err(),
+                "{head_key} must not decrypt with another group's key"
+            );
+        }
+        let head: Head = serde_json::from_slice(&head_bytes).expect("parse head");
+        expected.insert(head_key);
+
+        let covered = if let Some(snap) = &head.snapshot {
+            let full = format!("{prefix}{}", snap.key);
+            let obj = objects
+                .get(&full)
+                .unwrap_or_else(|| panic!("missing active snapshot {full}"));
+            open_with(&cipher, &obj.body, snap.key.as_bytes())
+                .unwrap_or_else(|e| panic!("decrypt {full} failed: {e:#}"));
+            if let Some(wc) = &wrong_cipher {
+                assert!(
+                    open_with(wc, &obj.body, snap.key.as_bytes()).is_err(),
+                    "{full} must not decrypt with another group's key"
+                );
+            }
+            expected.insert(full);
+            snap.covers.clone()
+        } else {
+            Seen::new()
+        };
+
+        for (&dev, &max_seq) in &head.logs {
+            let from = covered.get(&dev).copied().unwrap_or(0) + 1;
+            for seq in from..=max_seq {
+                let rel = log_key(dev, seq);
+                let full = format!("{prefix}{rel}");
+                let obj = objects
+                    .get(&full)
+                    .unwrap_or_else(|| panic!("missing uncovered log {full}"));
+                open_with(&cipher, &obj.body, rel.as_bytes())
+                    .unwrap_or_else(|e| panic!("decrypt {full} failed: {e:#}"));
+                if let Some(wc) = &wrong_cipher {
+                    assert!(
+                        open_with(wc, &obj.body, rel.as_bytes()).is_err(),
+                        "{full} must not decrypt with another group's key"
+                    );
+                }
+                expected.insert(full);
+            }
+        }
+    }
+
+    expected
+}
+
+/// Two independent sync groups sharing a single S3 bucket with distinct prefixes
+/// (including empty prefix vs nested prefix) and distinct 256-bit keys under `tokio-netem`
+/// faults must converge independently with zero cross-contamination and zero leaked objects.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_multi_prefix_isolation_same_bucket(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let prefix_a = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+        0 => "alpha/",
+        1 => "work/",
+        _ => "",
+    };
+    let prefix_b = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+        0 => "beta/",
+        1 => "personal/",
+        _ => "nested/deep/",
+    };
+    let key_a = [0x11u8; 32];
+    let key_b = [0x22u8; 32];
+
+    let bucket = S3Bucket::start();
+    let mut group_a = vec![
+        Device::new_with_config(1, &bucket, prefix_a, key_a, seed.wrapping_add(1), 3),
+        Device::new_with_config(2, &bucket, prefix_a, key_a, seed.wrapping_add(2), 3),
+    ];
+    let mut group_b = vec![
+        Device::new_with_config(1, &bucket, prefix_b, key_b, seed.wrapping_add(101), 3),
+        Device::new_with_config(2, &bucket, prefix_b, key_b, seed.wrapping_add(102), 3),
+    ];
+    let mut oracle_a: BTreeMap<u64, LoroDoc> =
+        NOTE_IDS.into_iter().map(|id| (id, LoroDoc::new())).collect();
+    let mut oracle_b: BTreeMap<u64, LoroDoc> =
+        NOTE_IDS.into_iter().map(|id| (id, LoroDoc::new())).collect();
+
+    let steps = tc.draw(gs::integers::<usize>().min_value(12).max_value(24));
+    for _ in 0..steps {
+        let action = tc.draw(gs::integers::<u8>().min_value(0).max_value(5));
+        match action {
+            0 | 1 => {
+                let is_a = action == 0;
+                let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+                let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(2))];
+                let s = if is_a {
+                    tc.draw(gs::text().alphabet("ABC12").min_size(1).max_size(5))
+                } else {
+                    tc.draw(gs::text().alphabet("xyz89").min_size(1).max_size(5))
+                };
+                let (devs, oracle) = if is_a {
+                    (&mut group_a, &mut oracle_a)
+                } else {
+                    (&mut group_b, &mut oracle_b)
+                };
+                let doc = devs[di].notes.get(&note_id).unwrap();
+                let text = doc.get_text("text");
+                let len = text.to_string().chars().count();
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+                text.insert(pos, &s).unwrap();
+                doc.commit();
+                let upd = doc.export(ExportMode::all_updates()).unwrap();
+                oracle.get(&note_id).unwrap().import(&upd).unwrap();
+                devs[di].enqueue_upload(DocKey::Note(note_id));
+            }
+            2 | 3 => {
+                let is_a = action == 2;
+                let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+                let devs = if is_a { &mut group_a } else { &mut group_b };
+                let _ = devs[di].step();
+            }
+            4 => {
+                let dev = if tc.draw(gs::booleans()) {
+                    &group_a[tc.draw(gs::integers::<usize>().min_value(0).max_value(1))]
+                } else {
+                    &group_b[tc.draw(gs::integers::<usize>().min_value(0).max_value(1))]
+                };
+                dev.link.slice_bytes.set(if tc.draw(gs::booleans()) { 16 } else { 0 });
+                dev.link
+                    .delay
+                    .set(Duration::from_millis(tc.draw(gs::integers::<u64>().min_value(0).max_value(3))));
+                dev.link.set_partitioned(tc.draw(gs::booleans()));
+            }
+            _ => {
+                let target_prefix = if tc.draw(gs::booleans()) {
+                    prefix_a
+                } else {
+                    prefix_b
+                };
+                if tc.draw(gs::booleans()) {
+                    bucket.inject_fault(ServerFault::DropAfterCommit {
+                        key_prefix: format!("{target_prefix}head"),
+                    });
+                } else {
+                    bucket.inject_fault(ServerFault::HttpStatus {
+                        method: None,
+                        key_prefix: target_prefix.into(),
+                        status: 503,
+                    });
+                }
+            }
+        }
+    }
+
+    // Heal everything and drive both groups to quiescence.
+    bucket.clear_faults();
+    for d in group_a.iter().chain(group_b.iter()) {
+        d.link.heal();
+    }
+    for _ in 0..80 {
+        let mut idle = true;
+        for d in group_a.iter_mut().chain(group_b.iter_mut()) {
+            let st = d.step();
+            if st != Status::Reached || d.worker.pending_len() > 0 {
+                idle = false;
+            }
+        }
+        let a_ok = NOTE_IDS.iter().all(|id| {
+            let exp = oracle_a[id].get_text("text").to_string();
+            group_a.iter().all(|d| d.note_text(*id) == exp)
+        });
+        let b_ok = NOTE_IDS.iter().all(|id| {
+            let exp = oracle_b[id].get_text("text").to_string();
+            group_b.iter().all(|d| d.note_text(*id) == exp)
+        });
+        if idle && a_ok && b_ok {
+            break;
+        }
+    }
+
+    // Assert exact independent convergence.
+    for id in NOTE_IDS {
+        let exp_a = oracle_a[&id].get_text("text").to_string();
+        let exp_b = oracle_b[&id].get_text("text").to_string();
+        for d in &group_a {
+            assert_eq!(d.note_text(id), exp_a, "group A note {id} diverged on dev {}", d.id);
+        }
+        for d in &group_b {
+            assert_eq!(d.note_text(id), exp_b, "group B note {id} diverged on dev {}", d.id);
+        }
+    }
+
+    // Assert cryptographic isolation and zero leaked objects across BOTH prefixes.
+    let expected_a = verify_prefix_objects(&bucket, prefix_a, key_a, Some(key_b));
+    let expected_b = verify_prefix_objects(&bucket, prefix_b, key_b, Some(key_a));
+    assert!(
+        expected_a.is_disjoint(&expected_b),
+        "prefixes collided: A={expected_a:?}, B={expected_b:?}"
+    );
+    let mut expected_all = expected_a;
+    expected_all.extend(expected_b);
+    let actual_all: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_all, expected_all,
+        "leaked or unexpected objects in shared multi-prefix bucket"
+    );
+}
+
+/// A brand-new cold device joining AFTER multiple rounds of snapshot compaction have
+/// deleted early logs (while existing devices keep editing and compacting under `tokio-netem`
+/// faults) must catch up to the exact full history of every note and workspace.
+#[hegel::test(test_cases = 12)]
+fn hegel_netem_late_joiner_after_multiple_compactions(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bucket = S3Bucket::start();
+    let mut devices = vec![
+        Device::new(1, &bucket, seed.wrapping_add(1), 2),
+        Device::new(2, &bucket, seed.wrapping_add(2), 2),
+    ];
+    let oracle_notes: BTreeMap<u64, LoroDoc> =
+        NOTE_IDS.into_iter().map(|id| (id, LoroDoc::new())).collect();
+    let mut oracle_ws = Workspace::load(None).unwrap();
+    let mut next_wid = 500u64;
+    let mut seen_snaps: BTreeSet<String> = BTreeSet::new();
+
+    // Phase 1: drive edits + workspace changes + compaction across 2 devices until at least
+    // 2 distinct snapshots have been committed and early logs are deleted.
+    for round in 0..10 {
+        let di = round % 2;
+        let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(2))];
+        let s = tc.draw(gs::text().alphabet("abcdef0123🚀").min_size(1).max_size(5));
+        {
+            let doc = devices[di].notes.get(&note_id).unwrap();
+            let text = doc.get_text("text");
+            let len = text.to_string().chars().count();
+            let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+            text.insert(pos, &s).unwrap();
+            doc.commit();
+            let upd = doc.export(ExportMode::all_updates()).unwrap();
+            oracle_notes.get(&note_id).unwrap().import(&upd).unwrap();
+            devices[di].enqueue_upload(DocKey::Note(note_id));
+        }
+        if round % 3 == 0 {
+            next_wid += 1;
+            let wid = next_wid;
+            let tid = next_wid + 1000;
+            let dev = &mut devices[di];
+            dev.ws_state.windows.push(WindowState {
+                id: wid,
+                tabs: vec![TabState {
+                    id: tid,
+                    ..Default::default()
+                }],
+                active_tab: tid,
+                open: true,
+                bounds: None,
+                last_activated: 0,
+            });
+            dev.workspace.update(&dev.ws_state).unwrap();
+            let upd = dev
+                .workspace
+                .doc()
+                .export(ExportMode::all_updates())
+                .unwrap();
+            oracle_ws.import(&[upd]).unwrap();
+            dev.enqueue_upload(DocKey::Workspace);
+        }
+
+        // Inject occasional faults during Phase 1 as well.
+        if tc.draw(gs::booleans()) {
+            devices[di].link.slice_bytes.set(24);
+            bucket.inject_fault(ServerFault::DropAfterCommit {
+                key_prefix: format!("{TEST_PREFIX}head"),
+            });
+        } else {
+            devices[di].link.heal();
+        }
+        for _ in 0..4 {
+            for d in &mut devices {
+                let _ = d.step();
+            }
+            for k in bucket.objects().keys() {
+                if k.starts_with(&format!("{TEST_PREFIX}snap/")) {
+                    seen_snaps.insert(k.clone());
+                }
+            }
+        }
+    }
+
+    // Flush Phase 1 deletes so early logs are genuinely gone before the late joiner arrives.
+    bucket.clear_faults();
+    for d in &devices {
+        d.link.heal();
+    }
+    for _ in 0..20 {
+        for d in &mut devices {
+            let _ = d.step();
+        }
+        for k in bucket.objects().keys() {
+            if k.starts_with(&format!("{TEST_PREFIX}snap/")) {
+                seen_snaps.insert(k.clone());
+            }
+        }
+    }
+    assert!(
+        seen_snaps.len() >= 2,
+        "expected at least 2 distinct snapshots before late joiner arrived, saw {seen_snaps:?}"
+    );
+    assert!(
+        !bucket.objects().contains_key(&format!("{TEST_PREFIX}log/1/1")),
+        "early log/1/1 should have been compacted and deleted before late joiner arrived"
+    );
+
+    // Phase 2: Device 3 joins cold while Devices 1 & 2 continue editing and compacting under netem!
+    let late = Device::new(3, &bucket, seed.wrapping_add(3), 2);
+    late.link.slice_bytes.set(16);
+    late.link.delay.set(Duration::from_millis(1));
+    devices.push(late);
+
+    let extra_steps = tc.draw(gs::integers::<usize>().min_value(8).max_value(16));
+    for _ in 0..extra_steps {
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+            0 => {
+                let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                let note_id = NOTE_IDS[tc.draw(gs::integers::<usize>().min_value(0).max_value(2))];
+                let s = tc.draw(gs::text().alphabet("XYZ789✨").min_size(1).max_size(4));
+                let doc = devices[di].notes.get(&note_id).unwrap();
+                let text = doc.get_text("text");
+                let len = text.to_string().chars().count();
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+                text.insert(pos, &s).unwrap();
+                doc.commit();
+                let upd = doc.export(ExportMode::all_updates()).unwrap();
+                oracle_notes.get(&note_id).unwrap().import(&upd).unwrap();
+                devices[di].enqueue_upload(DocKey::Note(note_id));
+            }
+            1 => {
+                let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                let _ = devices[di].step();
+            }
+            2 => {
+                bucket.inject_fault(ServerFault::HttpStatus {
+                    method: None,
+                    key_prefix: TEST_PREFIX.into(),
+                    status: 503,
+                });
+            }
+            _ => {
+                let di = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                devices[di].link.set_partitioned(tc.draw(gs::booleans()));
+            }
+        }
+    }
+
+    // Heal and verify all 3 devices (including late joiner) converge identically to oracle.
+    bucket.clear_faults();
+    for d in &devices {
+        d.link.heal();
+    }
+    for _ in 0..80 {
+        let mut idle = true;
+        for d in &mut devices {
+            let st = d.step();
+            if st != Status::Reached || d.worker.pending_len() > 0 {
+                idle = false;
+            }
+        }
+        let notes_ok = NOTE_IDS.iter().all(|id| {
+            let exp = oracle_notes[id].get_text("text").to_string();
+            devices.iter().all(|d| d.note_text(*id) == exp)
+        });
+        if idle && notes_ok {
+            break;
+        }
+    }
+
+    for id in NOTE_IDS {
+        let exp = oracle_notes[&id].get_text("text").to_string();
+        for d in &devices {
+            assert_eq!(
+                d.note_text(id),
+                exp,
+                "late joiner convergence failure on note {id}, device {}",
+                d.id
+            );
+        }
+    }
+    let mut expected_ws: Vec<(u64, Vec<u64>)> = oracle_ws
+        .project(State::default())
+        .windows
+        .into_iter()
+        .map(|w| (w.id, w.tabs.into_iter().map(|t| t.id).collect()))
+        .collect();
+    expected_ws.sort_by_key(|(id, _)| *id);
+    for d in &devices {
+        assert_eq!(
+            d.canonical_workspace(),
+            expected_ws,
+            "late joiner workspace divergence on device {}",
+            d.id
+        );
+    }
+
+    let expected_keys = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_keys: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_keys, expected_keys,
+        "leaked objects remain after late joiner compaction"
+    );
+}
+
+/// Syncing against an existing encrypted bucket with the wrong 256-bit sync key must return
+/// permanent `Status::Failed` (not `Reached` or `Unreachable`), must not corrupt local notes,
+/// must not pollute the bucket even if local uploads are queued, and must recover cleanly
+/// once reconfigured with the real key.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_wrong_key_rejected_cleanly(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let text_a = tc.draw(gs::text().alphabet("alpha123🚀").min_size(1).max_size(12));
+    let text_b = tc.draw(gs::text().alphabet("beta456✨").min_size(1).max_size(12));
+
+    let key_a = [0xAAu8; 32];
+    let mut key_b = [0xBBu8; 32];
+    key_b[0] = tc.draw(gs::integers::<u8>().min_value(0).max_value(255));
+    if key_b == key_a {
+        key_b[1] ^= 0xFF;
+    }
+
+    let bucket = S3Bucket::start();
+    let mut dev1 = Device::new_with_config(1, &bucket, TEST_PREFIX, key_a, seed.wrapping_add(1), 5);
+    dev1.link.slice_bytes.set(20);
+    dev1.notes.get(&1).unwrap().get_text("text").insert(0, &text_a).unwrap();
+    dev1.notes.get(&1).unwrap().commit();
+    dev1.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev1.step(), Status::Reached);
+
+    let bucket_before: BTreeMap<String, Vec<u8>> = bucket
+        .objects()
+        .into_iter()
+        .map(|(k, v)| (k, v.body))
+        .collect();
+
+    // Device 2 has local edits of its own AND the wrong sync key.
+    let mut dev2 = Device::new_with_config(2, &bucket, TEST_PREFIX, key_b, seed.wrapping_add(2), 5);
+    dev2.link.slice_bytes.set(20);
+    dev2.notes.get(&2).unwrap().get_text("text").insert(0, &text_b).unwrap();
+    dev2.notes.get(&2).unwrap().commit();
+    if tc.draw(gs::booleans()) {
+        // Test BOTH poll-only AND upload+poll with the wrong key!
+        dev2.enqueue_upload(DocKey::Note(2));
+    }
+
+    let st = dev2.step();
+    assert!(
+        matches!(st, Status::Failed(_)),
+        "wrong sync key must fail permanently with Status::Failed, got {st:?}"
+    );
+    assert_eq!(dev2.note_text(1), "", "wrong key must not alter note 1");
+    assert_eq!(dev2.note_text(2), text_b, "wrong key must preserve local note 2");
+    assert!(dev2.seen.is_empty(), "wrong key must not advance seen");
+
+    // Bucket must be completely untouched — even when dev2 had a queued upload!
+    let bucket_after: BTreeMap<String, Vec<u8>> = bucket
+        .objects()
+        .into_iter()
+        .map(|(k, v)| (k, v.body))
+        .collect();
+    assert_eq!(
+        bucket_after, bucket_before,
+        "device with wrong key must not write or overwrite any bucket object"
+    );
+
+    // Reconfigure Device 2 with the right key and restart: both devices must converge.
+    dev2.key = key_a;
+    dev2.restart();
+    for _ in 0..20 {
+        let s1 = dev1.step();
+        let s2 = dev2.step();
+        if s1 == Status::Reached
+            && s2 == Status::Reached
+            && dev1.note_text(2) == text_b
+            && dev2.note_text(1) == text_a
+        {
+            break;
+        }
+    }
+    assert_eq!(dev1.note_text(1), text_a);
+    assert_eq!(dev1.note_text(2), text_b);
+    assert_eq!(dev2.note_text(1), text_a);
+    assert_eq!(dev2.note_text(2), text_b);
+}
+
 

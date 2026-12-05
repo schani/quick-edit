@@ -694,6 +694,7 @@ impl Model {
         let target_window = self.state.window_mut(target).expect("target window");
         if let Some(blank) = blank {
             target_window.tabs.clear();
+            self.fresh_tabs.remove(&blank);
             self.docs.remove(&blank);
             self.store.delete_doc(blank);
         }
@@ -784,6 +785,7 @@ impl Model {
     }
 
     fn archive_doc(&mut self, tab_id: TabId, cx: &mut App) {
+        self.fresh_tabs.remove(&tab_id);
         let text = self.docs.remove(&tab_id).and_then(|doc| {
             doc.update(cx, |doc, cx| {
                 doc.save(cx);
@@ -825,6 +827,7 @@ impl Model {
         }
         if discard {
             for id in tab_ids {
+                self.fresh_tabs.remove(&id);
                 self.store.delete_doc(id);
             }
             self.state.windows.retain(|w| w.id != window_id);
