@@ -8630,6 +8630,363 @@ fn hegel_netem_upload_and_snapshot_cas_contention_exhaustion_recovers_without_le
     );
 }
 
+/// Tests `PUT log/<dev>/2` against a wiped-to-empty bucket (via cached `head`), followed by
+/// `PUT head` hitting 412 or AWS S3 404, followed by a transient HTTP 503 on `DELETE log/<dev>/2`:
+///   - `Worker::upload` must drop the pre-wipe incremental batch, queue `PendingDelete::OrphanLog`
+///     with `epoch: 0`, and preserve it across the transient 503 on `DELETE`.
+///   - Whether the bucket stays empty OR Device B recreates the bucket in a new epoch `E2` before
+///     Device A retries `drain_deletes(true)`, Device A must cleanly delete the orphaned `log/1/2`
+///     (without touching any live `E2` logs), reset to `E2`, re-upload full local state, and
+///     converge with Device B + a fresh Device C with zero leaked bucket objects.
+#[hegel::test(test_cases = 16)]
+fn hegel_netem_put_log_then_wipe_to_empty_with_transient_delete_failure_no_orphan_and_safe_resync(
+    tc: TestCase,
+) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let aws_404 = tc.draw(gs::booleans());
+    let b_recreates_first = tc.draw(gs::booleans());
+    let text_a1 = tc.draw(gs::text().alphabet("abcdef123 \n").min_size(1).max_size(24));
+    let text_a2 = tc.draw(gs::text().alphabet("ghijkl456 \n").min_size(1).max_size(24));
+    let text_b = tc.draw(gs::text().alphabet("mnopqr789 \n").min_size(1).max_size(24));
+
+    let bucket = S3Bucket::start();
+    if aws_404 {
+        bucket.set_if_match_missing_status(404);
+    }
+
+    let mut dev_a = Device::new(1, &bucket, seed ^ 0xD101, 10);
+    let mut dev_b = Device::new(2, &bucket, seed ^ 0xD102, 10);
+
+    // 1. Device A establishes epoch E1 with batch 1 (`log/1/1`) and caches `head`.
+    dev_a.notes[&1].get_text("text").insert(0, &text_a1).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    assert_eq!(dev_a.step(), Status::Reached);
+    let epoch_1 = dev_a.epoch;
+    assert_ne!(epoch_1, 0);
+    assert_eq!(dev_a.uploaded, 1);
+
+    // Device B syncs epoch E1 so both peers know E1.
+    assert_eq!(dev_b.step(), Status::Reached);
+    assert_eq!(dev_b.epoch, epoch_1);
+    assert_eq!(dev_b.note_text(1), text_a1);
+
+    // 2. Operator wipes the entire bucket to empty while Device A still holds cached `head`.
+    bucket.clear_objects();
+    assert!(bucket.objects().is_empty());
+
+    // Device A makes a second edit and tries to upload `log/<dev>/2` using its cached `head`, while
+    // `DELETE qe/log/<dev>/2` suffers a transient HTTP 503.
+    let orphan_key = format!("{TEST_PREFIX}{}", log_key(1, 2));
+    let len = dev_a.notes[&1].get_text("text").len_unicode();
+    dev_a.notes[&1].get_text("text").insert(len, &text_a2).unwrap();
+    dev_a.notes[&1].commit();
+    dev_a.enqueue_upload(DocKey::Note(1));
+    bucket.inject_fault(ServerFault::HttpStatus {
+        method: Some("DELETE"),
+        key_prefix: orphan_key.clone(),
+        status: 503,
+    });
+
+    assert_eq!(
+        dev_a.step(),
+        Status::Unreachable,
+        "transient 503 on orphan log DELETE must surface as Unreachable and retain to_delete"
+    );
+    assert!(
+        bucket.objects().contains_key(&orphan_key),
+        "orphaned log/1/2 must still exist in bucket while DELETE failed with 503"
+    );
+    assert!(
+        !bucket.objects().contains_key(&format!("{TEST_PREFIX}head")),
+        "head must remain absent after CAS failure against wiped bucket"
+    );
+
+    // 3. Optionally let Device B discover the empty bucket and recreate it in a fresh epoch E2
+    //    before Device A retries `drain_deletes(true)`.
+    if b_recreates_first {
+        dev_b.notes[&2].get_text("text").insert(0, &text_b).unwrap();
+        dev_b.notes[&2].commit();
+        dev_b.enqueue_upload(DocKey::Note(2));
+        for _ in 0..4 {
+            assert_eq!(dev_b.step(), Status::Reached);
+        }
+        assert_ne!(dev_b.epoch, 0);
+        assert_ne!(dev_b.epoch, epoch_1);
+        // Orphan `log/<dev>/2` is still sitting in the bucket because Device B never created it.
+        assert!(bucket.objects().contains_key(&orphan_key));
+    }
+
+    // 4. Retry Device A and converge both devices + a brand-new Device C.
+    for _ in 0..8 {
+        assert_eq!(dev_a.step(), Status::Reached);
+        assert_eq!(dev_b.step(), Status::Reached);
+    }
+    let mut dev_c = Device::new(3, &bucket, seed ^ 0xD103, 10);
+    for _ in 0..4 {
+        assert_eq!(dev_c.step(), Status::Reached);
+    }
+
+    assert_ne!(dev_a.epoch, 0);
+    assert_ne!(dev_a.epoch, epoch_1);
+    assert_eq!(dev_a.epoch, dev_b.epoch);
+    assert_eq!(dev_a.epoch, dev_c.epoch);
+
+    let expected_note1 = format!("{text_a1}{text_a2}");
+    assert_eq!(dev_a.note_text(1), expected_note1);
+    assert_eq!(dev_b.note_text(1), expected_note1);
+    assert_eq!(dev_c.note_text(1), expected_note1);
+    if b_recreates_first {
+        assert_eq!(dev_a.note_text(2), text_b);
+        assert_eq!(dev_b.note_text(2), text_b);
+        assert_eq!(dev_c.note_text(2), text_b);
+    }
+
+    let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_objs, expected_objs,
+        "bucket must have zero orphaned logs after wipe + 503 DELETE retry (aws_404={aws_404}, b_recreates_first={b_recreates_first})"
+    );
+}
+
+/// Three-device randomized chaos test combining real `tokio-netem` TCP impairments
+/// (small write slicing, latency, probabilistic stream termination, partitions/heals),
+/// aggressive snapshot compaction (`snapshot_after = 2`), clean restarts, and mid-flight
+/// bucket wipes across both note and workspace CRDTs.
+/// Verifies full 4-device convergence (including a fresh 4th joiner) and zero leaked objects.
+#[hegel::test(test_cases = 10)]
+fn hegel_netem_three_device_concurrent_network_impairment_with_compactions_and_wipes(
+    tc: TestCase,
+) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let steps = tc.draw(gs::integers::<usize>().min_value(16).max_value(28));
+
+    let bucket = S3Bucket::start();
+    let mut devices = vec![
+        Device::new(1, &bucket, seed ^ 0x3A01, 2),
+        Device::new(2, &bucket, seed ^ 0x3A02, 2),
+        Device::new(3, &bucket, seed ^ 0x3A03, 2),
+    ];
+    let mut next_id = 100u64;
+    let mut wipes_left = 2usize;
+
+    for _ in 0..steps {
+        let action = tc.draw(gs::integers::<u8>().min_value(0).max_value(9));
+        let dev_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+        match action {
+            // Note edit (insert/delete Unicode) + enqueue upload.
+            0 | 1 | 2 => {
+                let note_id = NOTE_IDS[tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(NOTE_IDS.len() - 1),
+                )];
+                let insert_text = tc.draw(
+                    gs::text()
+                        .alphabet("abcxyz123 \n😀é")
+                        .min_size(1)
+                        .max_size(14),
+                );
+                let do_delete = tc.draw(gs::booleans());
+                let dev = &mut devices[dev_idx];
+                let doc = dev.notes.get(&note_id).unwrap();
+                let text = doc.get_text("text");
+                let len = text.len_unicode();
+                if do_delete && len > 0 {
+                    let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len - 1));
+                    let del = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(1)
+                            .max_value((len - pos).min(4)),
+                    );
+                    text.delete(pos, del).unwrap();
+                } else {
+                    let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(len));
+                    text.insert(pos, &insert_text).unwrap();
+                }
+                doc.commit();
+                dev.enqueue_upload(DocKey::Note(note_id));
+            }
+            // Workspace mutation (new window, new tab, or archive tab) + enqueue upload.
+            3 => {
+                next_id += 2;
+                let wid = next_id - 1;
+                let tid = next_id;
+                let ws_op = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+                let dev = &mut devices[dev_idx];
+                match ws_op {
+                    0 => {
+                        dev.ws_state.windows.push(WindowState {
+                            id: wid,
+                            tabs: vec![TabState {
+                                id: tid,
+                                ..Default::default()
+                            }],
+                            active_tab: tid,
+                            open: true,
+                            bounds: None,
+                            last_activated: 0,
+                        });
+                    }
+                    1 if !dev.ws_state.windows.is_empty() => {
+                        let wi = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(dev.ws_state.windows.len() - 1),
+                        );
+                        dev.ws_state.windows[wi].tabs.push(TabState {
+                            id: tid,
+                            ..Default::default()
+                        });
+                    }
+                    _ if !dev.ws_state.windows.is_empty() => {
+                        let wi = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(dev.ws_state.windows.len() - 1),
+                        );
+                        if dev.ws_state.windows[wi].tabs.len() >= 2 {
+                            let ti = tc.draw(
+                                gs::integers::<usize>()
+                                    .min_value(0)
+                                    .max_value(dev.ws_state.windows[wi].tabs.len() - 1),
+                            );
+                            let tab = dev.ws_state.windows[wi].tabs.remove(ti);
+                            dev.ws_state.archived.push(crate::state::ArchivedTab {
+                                id: tab.id,
+                                archived_at: 2000 + tab.id,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                dev.workspace.update(&dev.ws_state).unwrap();
+                dev.enqueue_upload(DocKey::Workspace);
+            }
+            // Mutate `tokio-netem` link impairment profile on a device.
+            4 => {
+                let profile = tc.draw(gs::integers::<u8>().min_value(0).max_value(4));
+                let link = &devices[dev_idx].link;
+                match profile {
+                    0 => link.heal(),
+                    1 => {
+                        link.set_partitioned(false);
+                        link.slice_bytes.set(29);
+                        link.delay.set(Duration::from_millis(1));
+                        let _ = link.terminate_prob.set(0.0);
+                    }
+                    2 => {
+                        link.set_partitioned(false);
+                        link.slice_bytes.set(64);
+                        link.delay.set(Duration::from_millis(2));
+                        let _ = link.terminate_prob.set(0.12);
+                    }
+                    3 => link.set_partitioned(true),
+                    _ => {
+                        link.set_partitioned(false);
+                        link.slice_bytes.set(0);
+                        link.delay.set(Duration::ZERO);
+                        let _ = link.terminate_prob.set(0.05);
+                    }
+                }
+            }
+            // Step a device (may succeed or hit netem fault / partition / CAS conflict).
+            5 | 6 | 7 => {
+                let _ = devices[dev_idx].step();
+            }
+            // Graceful restart when worker has finished its current command queue cleanly.
+            8 => {
+                let dev = &mut devices[dev_idx];
+                if dev.last_status == Some(Status::Reached) && dev.worker.pending_len() == 0 {
+                    dev.restart();
+                } else {
+                    let _ = dev.step();
+                }
+            }
+            // Mid-flight bucket wipe (bounded to avoid starving progress).
+            _ => {
+                if wipes_left > 0 {
+                    wipes_left -= 1;
+                    bucket.clear_objects();
+                } else {
+                    let _ = devices[dev_idx].step();
+                }
+            }
+        }
+    }
+
+    // Heal all network links & faults and drive all 3 devices to quiescence.
+    bucket.clear_faults();
+    for dev in &devices {
+        dev.link.heal();
+    }
+    for _ in 0..24 {
+        let mut any_pending = false;
+        for dev in &mut devices {
+            assert_eq!(
+                dev.step(),
+                Status::Reached,
+                "healed device {} must reach bucket cleanly",
+                dev.id
+            );
+            if dev.worker.pending_len() > 0 {
+                any_pending = true;
+            }
+        }
+        if !any_pending
+            && devices.windows(2).all(|w| {
+                w[0].epoch == w[1].epoch
+                    && NOTE_IDS
+                        .iter()
+                        .all(|&id| w[0].note_text(id) == w[1].note_text(id))
+                    && w[0].canonical_workspace() == w[1].canonical_workspace()
+            })
+        {
+            break;
+        }
+    }
+    // One final round so every device has polled the latest head and drained deletes.
+    for dev in &mut devices {
+        assert_eq!(dev.step(), Status::Reached);
+        assert_eq!(dev.worker.pending_len(), 0);
+    }
+
+    // Fresh 4th joiner syncs from scratch and must match all 3 existing devices identically.
+    let mut joiner = Device::new(4, &bucket, seed ^ 0x3A04, 2);
+    for _ in 0..4 {
+        assert_eq!(joiner.step(), Status::Reached);
+    }
+
+    let ref_epoch = devices[0].epoch;
+    let ref_ws = devices[0].canonical_workspace();
+    for dev in devices.iter().chain(std::iter::once(&joiner)) {
+        assert_eq!(dev.epoch, ref_epoch, "all devices must converge on epoch");
+        for &note_id in &NOTE_IDS {
+            assert_eq!(
+                dev.note_text(note_id),
+                devices[0].note_text(note_id),
+                "device {} diverged on note {note_id}",
+                dev.id
+            );
+        }
+        assert_eq!(
+            dev.canonical_workspace(),
+            ref_ws,
+            "device {} diverged on workspace state",
+            dev.id
+        );
+    }
+
+    // Bucket must pass full decryption/integrity checks with zero leaked objects.
+    let expected_objs = verify_prefix_objects(&bucket, TEST_PREFIX, TEST_KEY, None);
+    let actual_objs: BTreeSet<String> = bucket.objects().into_keys().collect();
+    assert_eq!(
+        actual_objs, expected_objs,
+        "bucket must have zero leaked objects after 3-device netem chaos + compactions + wipes"
+    );
+}
+
 
 
 

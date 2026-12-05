@@ -4185,6 +4185,301 @@ fn hegel_record_received_range_preserves_causal_gaps_and_heals_missing_prefixes(
     assert_eq!(dev_c.oplog_vv(), dev_a.oplog_vv());
 }
 
+/// Property test for the `Doc::apply_remote` failure-safety contract:
+/// `mirror_buffer_edits` drains the `text::Subscription` before `import_batch` runs, so a
+/// subsequent `mirror_buffer_edits` returns `Ok(false)` (which is why `Doc::apply_remote`
+/// must mark dirty and schedule a save before calling `import_batch`).
+/// Even when `import_batch` fails on arbitrary corrupt bytes, the local edits mirrored into
+/// `LoroDoc` must remain completely intact, exportable, and cleanly mergeable with valid
+/// concurrent remote updates.
+#[hegel::test(test_cases = 40)]
+fn hegel_mirror_buffer_edits_followed_by_corrupt_remote_preserves_local_edits_for_merge(
+    tc: TestCase,
+) {
+    let initial = tc.draw(
+        gs::text()
+            .alphabet("abcXYZ012 \n—😀é中")
+            .min_size(0)
+            .max_size(30),
+    );
+    let num_edits = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+    let remote_text = tc.draw(
+        gs::text()
+            .alphabet("defUVW345 \n😀中")
+            .min_size(1)
+            .max_size(30),
+    );
+    let corrupt_payload = tc.draw(gs::binary().min_size(1).max_size(64));
+
+    let base_note = LoroDoc::new();
+    base_note.set_peer_id(1).unwrap();
+    if !initial.is_empty() {
+        base_note.get_text("text").insert(0, &initial).unwrap();
+        base_note.commit();
+    }
+    let base_snap = base_note.export(ExportMode::Snapshot).unwrap();
+
+    // Local peer starts from `base_snap` with a synced `text::Buffer`.
+    let local_note = LoroDoc::new();
+    local_note.set_peer_id(2).unwrap();
+    local_note.import(&base_snap).unwrap();
+    let mut buffer = text::Buffer::new(
+        text::ReplicaId::LOCAL,
+        text::BufferId::new(1).unwrap(),
+        initial.as_str(),
+    );
+    let edits = buffer.subscribe();
+
+    // Remote peer starts from the same `base_snap` and makes concurrent edits.
+    let remote_note = LoroDoc::new();
+    remote_note.set_peer_id(3).unwrap();
+    remote_note.import(&base_snap).unwrap();
+    let remote_pos = tc.draw(
+        gs::integers::<usize>()
+            .min_value(0)
+            .max_value(remote_note.get_text("text").len_unicode()),
+    );
+    remote_note
+        .get_text("text")
+        .insert(remote_pos, &remote_text)
+        .unwrap();
+    remote_note.commit();
+    let remote_update = remote_note
+        .export(ExportMode::updates(&base_note.oplog_vv()))
+        .unwrap();
+
+    // Apply random local edits to `buffer`.
+    let mut made_change = false;
+    for _ in 0..num_edits {
+        let cur = buffer.text();
+        let char_offsets: Vec<usize> = cur
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(cur.len()))
+            .collect();
+        let start_idx = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(char_offsets.len() - 1),
+        );
+        let end_idx = tc.draw(
+            gs::integers::<usize>()
+                .min_value(start_idx)
+                .max_value(char_offsets.len() - 1),
+        );
+        let insert = tc.draw(
+            gs::text()
+                .alphabet("xyz789 \n😀中")
+                .min_size(0)
+                .max_size(12),
+        );
+        let start = char_offsets[start_idx];
+        let end = char_offsets[end_idx];
+        if start == end && insert.is_empty() {
+            continue;
+        }
+        buffer.edit([(start..end, insert.as_str())]);
+        made_change = true;
+    }
+
+    // First mirror consumes the subscription and applies all local edits into `local_note`.
+    let applied = crate::model::mirror_buffer_edits(&buffer, &edits, &local_note).unwrap();
+    assert_eq!(applied, made_change);
+    assert_eq!(local_note.get_text("text").to_string(), buffer.text());
+
+    // Second mirror sees an already-drained subscription (the exact condition that previously
+    // caused deferred `Doc::edited` to exit early if `import_batch` returned `Err`).
+    assert!(
+        !crate::model::mirror_buffer_edits(&buffer, &edits, &local_note).unwrap(),
+        "subscription must be drained immediately after mirror_buffer_edits"
+    );
+
+    let text_before_corrupt = local_note.get_text("text").to_string();
+    let vv_before_corrupt = local_note.oplog_vv();
+
+    // Feed corrupt remote bytes (guarded against accidentally valid Loro headers).
+    let mut bad_bytes = corrupt_payload;
+    if bad_bytes.starts_with(b"loro") {
+        bad_bytes[0] = 0xFF;
+    }
+    assert!(
+        local_note.import_batch(&[bad_bytes]).is_err(),
+        "corrupt payload must fail import_batch"
+    );
+
+    // Local edits remain intact and exportable after failed remote import.
+    assert_eq!(local_note.get_text("text").to_string(), text_before_corrupt);
+    assert_eq!(local_note.oplog_vv(), vv_before_corrupt);
+    let saved_snap = local_note.export(ExportMode::Snapshot).unwrap();
+    let reloaded = LoroDoc::new();
+    reloaded.import(&saved_snap).unwrap();
+    assert_eq!(reloaded.get_text("text").to_string(), text_before_corrupt);
+
+    // Subsequent valid concurrent remote update merges cleanly and updates `buffer` via `byte_edits`.
+    let before = local_note.state_frontiers();
+    local_note.import_batch(&[remote_update]).unwrap();
+    let diff = local_note
+        .diff(&before, &local_note.state_frontiers())
+        .unwrap();
+    let old = buffer.text();
+    let text_id = local_note.get_text("text").id();
+    let buf_edits: Vec<_> = diff
+        .iter()
+        .filter(|(id, _)| **id == text_id)
+        .flat_map(|(_, d)| match d {
+            loro::event::Diff::Text(deltas) => crate::model::byte_edits(&old, deltas),
+            _ => Vec::new(),
+        })
+        .collect();
+    if !buf_edits.is_empty() {
+        buffer.edit(buf_edits);
+    }
+    assert_eq!(buffer.text(), local_note.get_text("text").to_string());
+
+    // Symmetric convergence on `remote_note` once it imports `local_note`'s saved snapshot.
+    remote_note.import(&saved_snap).unwrap();
+    assert_eq!(
+        remote_note.get_text("text").to_string(),
+        local_note.get_text("text").to_string()
+    );
+    assert_eq!(remote_note.oplog_vv(), local_note.oplog_vv());
+}
+
+/// Property tests pure helpers in `crate::window_view`:
+///   - `suggested_filename`: always safe, non-empty `.md` name without path separators, NULs,
+///     control chars, or leading dots; idempotent on its own output.
+///   - `sync_status_label`: never panics on multi-byte UTF-8 truncation, strips control chars,
+///     collapses whitespace, and bounds error detail length.
+///   - `csd_frame_layout` & `resize_edge`: exact tiling, shadow, corner-radius, and resize-edge
+///     invariants across all 16 `gpui::Tiling` combinations and arbitrary pointer coordinates.
+#[hegel::test(test_cases = 60)]
+fn hegel_window_chrome_helpers_invariants(tc: TestCase) {
+    use crate::model::SyncStatus;
+    use crate::window_view::{csd_frame_layout, resize_edge, suggested_filename, sync_status_label};
+    use gpui::{ResizeEdge, Tiling, point, px, size};
+
+    // 1. `suggested_filename` invariants.
+    let raw_title = tc.draw(
+        gs::text()
+            .alphabet("abcMDmd./\\:\0\n\r\t …_-#é😀")
+            .min_size(0)
+            .max_size(64),
+    );
+    let fname = suggested_filename(&raw_title);
+    assert!(!fname.is_empty());
+    assert!(
+        fname.to_ascii_lowercase().ends_with(".md"),
+        "suggested_filename must end with .md: got {fname:?} for {raw_title:?}"
+    );
+    assert!(
+        !fname.starts_with('.'),
+        "suggested_filename must not produce a hidden dotfile: got {fname:?} for {raw_title:?}"
+    );
+    assert!(
+        !fname
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control()),
+        "suggested_filename must strip separators and control chars: got {fname:?}"
+    );
+    // Calling `suggested_filename` again on its own output must be idempotent.
+    assert_eq!(
+        suggested_filename(&fname),
+        fname,
+        "suggested_filename must be idempotent"
+    );
+
+    // 2. `sync_status_label` invariants across all variants and multi-byte error strings.
+    let count = tc.draw(gs::integers::<usize>().min_value(0).max_value(100));
+    let err_msg = tc.draw(
+        gs::text()
+            .alphabet("abc \t\n\r\0\x07é中😀…/\\:")
+            .min_size(0)
+            .max_size(140),
+    );
+    for status in [
+        SyncStatus::Connecting,
+        SyncStatus::UpToDate,
+        SyncStatus::Uploading(count),
+        SyncStatus::Offline(count),
+        SyncStatus::Failed(err_msg.clone()),
+    ] {
+        let label = sync_status_label(&status);
+        assert!(!label.is_empty());
+        assert!(
+            !label.chars().any(|c| c.is_control()),
+            "sync_status_label must never contain control chars: {label:?}"
+        );
+        assert!(
+            !label.contains("  "),
+            "sync_status_label must collapse consecutive whitespace: {label:?}"
+        );
+        if let SyncStatus::Failed(_) = status {
+            let detail = label
+                .strip_prefix("Can't sync: ")
+                .expect("Failed label prefix");
+            assert!(
+                detail.chars().count() <= 61,
+                "Failed label detail must be <= 60 chars + ellipsis, got {}",
+                detail.chars().count()
+            );
+        }
+    }
+
+    // 3. `csd_frame_layout` & `resize_edge` invariants across tiling and geometry.
+    let tiling = Tiling {
+        top: tc.draw(gs::booleans()),
+        left: tc.draw(gs::booleans()),
+        bottom: tc.draw(gs::booleans()),
+        right: tc.draw(gs::booleans()),
+    };
+    let (shadow_inset, radii) = csd_frame_layout(tiling);
+    assert_eq!(shadow_inset == px(0.), tiling.is_tiled());
+    assert_eq!(radii.top_left > px(0.), !tiling.top && !tiling.left);
+    assert_eq!(radii.top_right > px(0.), !tiling.top && !tiling.right);
+    assert_eq!(radii.bottom_left > px(0.), !tiling.bottom && !tiling.left);
+    assert_eq!(radii.bottom_right > px(0.), !tiling.bottom && !tiling.right);
+
+    let shadow_val = tc.draw(gs::integers::<i32>().min_value(1).max_value(24)) as f32;
+    let width_val = tc.draw(gs::integers::<i32>().min_value(1).max_value(1200)) as f32;
+    let height_val = tc.draw(gs::integers::<i32>().min_value(1).max_value(900)) as f32;
+    let pos_x = tc.draw(gs::integers::<i32>().min_value(-20).max_value(1220)) as f32;
+    let pos_y = tc.draw(gs::integers::<i32>().min_value(-20).max_value(920)) as f32;
+
+    let shadow = px(shadow_val);
+    let win_size = size(px(width_val), px(height_val));
+    let pos = point(px(pos_x), px(pos_y));
+
+    let edge = resize_edge(pos, shadow, win_size, tiling);
+    // Out-of-bounds coordinates always return None.
+    if pos_x < 0.0 || pos_y < 0.0 || pos_x >= width_val || pos_y >= height_val {
+        assert_eq!(edge, None);
+    }
+    // Strictly inside the inner non-border region always returns None.
+    let inset = shadow_val * 1.5;
+    if pos_x >= inset
+        && pos_y >= inset
+        && pos_x < width_val - inset
+        && pos_y < height_val - inset
+    {
+        assert_eq!(edge, None);
+    }
+    // Returned edge must NEVER touch a tiled side.
+    if let Some(e) = edge {
+        match e {
+            ResizeEdge::Top => assert!(!tiling.top),
+            ResizeEdge::Bottom => assert!(!tiling.bottom),
+            ResizeEdge::Left => assert!(!tiling.left),
+            ResizeEdge::Right => assert!(!tiling.right),
+            ResizeEdge::TopLeft => assert!(!tiling.top && !tiling.left),
+            ResizeEdge::TopRight => assert!(!tiling.top && !tiling.right),
+            ResizeEdge::BottomLeft => assert!(!tiling.bottom && !tiling.left),
+            ResizeEdge::BottomRight => assert!(!tiling.bottom && !tiling.right),
+        }
+    }
+    // Fully tiled window never offers any resize edge.
+    assert_eq!(resize_edge(pos, shadow, win_size, Tiling::tiled()), None);
+}
+
 
 
 

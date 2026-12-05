@@ -120,11 +120,7 @@ impl Doc {
                 .get_text(TEXT)
                 .update(&normalized, Default::default());
             self.note.commit();
-            self.dirty = true;
-            self.pending_save = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(DOC_SAVE_DELAY).await;
-                this.update(cx, |this, cx| this.save(cx)).ok();
-            }));
+            self.schedule_save(cx);
         }
         self.edits = Some(buffer.update(cx, |buffer, _| buffer.subscribe()));
         self._buffer_subscription = Some(cx.subscribe(&buffer, |this, _, event, cx| {
@@ -178,6 +174,17 @@ impl Doc {
         title_of(&head).into()
     }
 
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty {
+            self.dirty = true;
+            cx.notify();
+        }
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DOC_SAVE_DELAY).await;
+            this.update(cx, |this, cx| this.save(cx)).ok();
+        }));
+    }
+
     fn edited(&mut self, cx: &mut Context<Self>) {
         match self.mirror_edits(cx) {
             // `apply_remote` already consumed its own buffer edits and saved.
@@ -185,15 +192,8 @@ impl Doc {
             Ok(true) => {}
             Err(err) => log::error!("recording edits to doc {}: {err:#}", self.id),
         }
-        if !self.dirty {
-            self.dirty = true;
-            cx.notify();
-        }
         self.update_title(cx);
-        self.pending_save = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(DOC_SAVE_DELAY).await;
-            this.update(cx, |this, cx| this.save(cx)).ok();
-        }));
+        self.schedule_save(cx);
     }
 
     fn update_title(&mut self, cx: &mut Context<Self>) {
@@ -236,6 +236,15 @@ impl Doc {
                 let _ = note_text.update(&current, Default::default());
                 self.note.commit();
                 notify_sync = true;
+            }
+        }
+        if notify_sync {
+            // `mirror_edits` already consumed `self.edits` (so any deferred `edited`
+            // callback will exit early); mark dirty and schedule a save before
+            // `import_batch` so a failed remote import cannot drop local edits.
+            self.update_title(cx);
+            if !self.dirty || self.pending_save.is_none() {
+                self.schedule_save(cx);
             }
         }
         let before = self.note.state_frontiers();
