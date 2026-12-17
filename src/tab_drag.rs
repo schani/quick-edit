@@ -52,6 +52,8 @@ impl Global for OpenWindows {}
 pub struct TabDrag {
     pub tab: Option<DraggedTab>,
     pub spot: Option<DropSpot>,
+    /// The pointer in screen coordinates.
+    pub pointer: Option<Point<Pixels>>,
 }
 
 impl Global for TabDrag {}
@@ -65,11 +67,20 @@ impl TabDrag {
         cx.try_global::<Self>()?.spot
     }
 
-    pub fn start(tab: DraggedTab, cx: &mut App) {
+    pub fn pointer(cx: &App) -> Option<Point<Pixels>> {
+        cx.try_global::<Self>()?.pointer
+    }
+
+    pub fn start(tab: DraggedTab, pointer: Point<Pixels>, cx: &mut App) {
         cx.set_global(TabDrag {
             tab: Some(tab),
             spot: None,
+            pointer: Some(pointer),
         });
+    }
+
+    pub fn set_pointer(pointer: Point<Pixels>, cx: &mut App) {
+        cx.update_default_global::<Self, _>(|drag, _| drag.pointer = Some(pointer));
     }
 
     pub fn set_spot(spot: Option<DropSpot>, cx: &mut App) {
@@ -160,32 +171,36 @@ pub fn drop_spot(
     None
 }
 
-/// The tab that follows the pointer while it's inside the source window.
-pub struct TabGhost {
-    pub tab: DraggedTab,
-    /// GPUI paints the drag in every window that redraws, each at its own last-known
-    /// pointer position, so only the window the drag started in shows it.
-    pub source: AnyWindowHandle,
-}
+/// The tab that follows the pointer, in whichever window is under it.
+pub struct TabGhost(pub DraggedTab);
 
 impl Render for TabGhost {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = self.tab.palette;
-        div()
-            .when(window.window_handle() != self.source, |this| this.invisible())
-            .font_family(UI_FONT)
-            .h(px(TITLE_BAR_HEIGHT))
-            .max_w(px(220.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .bg(p.title_bar)
-            .border_1()
-            .border_color(p.separator)
-            .rounded(px(5.))
-            .shadow_md()
-            .text_size(px(12.5))
-            .text_color(p.text)
-            .child(div().truncate().child(self.tab.title.clone()))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.0.palette;
+        // GPUI paints the drag in every window, at that window's last-known pointer
+        // position, which only the source window keeps current. Shift it to the real one.
+        let shift = TabDrag::pointer(cx).map_or_else(Point::default, |pointer| {
+            pointer - window.bounds().origin - window.mouse_position()
+        });
+        div().child(
+            div()
+                .absolute()
+                .left(shift.x)
+                .top(shift.y)
+                .font_family(UI_FONT)
+                .h(px(TITLE_BAR_HEIGHT))
+                .max_w(px(220.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .bg(p.title_bar)
+                .border_1()
+                .border_color(p.separator)
+                .rounded(px(5.))
+                .shadow_md()
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .child(div().truncate().child(self.0.title.clone())),
+        )
     }
 }
