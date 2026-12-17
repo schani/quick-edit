@@ -785,9 +785,13 @@ impl EditorWindow {
                             this.child(marker(true))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_drag(dragged, |dragged, _, _, cx| {
+                        .on_drag(dragged, |dragged, _, window, cx| {
                             TabDrag::start(dragged.clone(), cx);
-                            cx.new(|_| TabGhost(dragged.clone()))
+                            let source = window.window_handle();
+                            cx.new(|_| TabGhost {
+                                tab: dragged.clone(),
+                                source,
+                            })
                         })
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();

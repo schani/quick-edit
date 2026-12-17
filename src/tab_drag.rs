@@ -161,12 +161,18 @@ pub fn drop_spot(
 }
 
 /// The tab that follows the pointer while it's inside the source window.
-pub struct TabGhost(pub DraggedTab);
+pub struct TabGhost {
+    pub tab: DraggedTab,
+    /// GPUI paints the drag in every window that redraws, each at its own last-known
+    /// pointer position, so only the window the drag started in shows it.
+    pub source: AnyWindowHandle,
+}
 
 impl Render for TabGhost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = self.0.palette;
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.tab.palette;
         div()
+            .when(window.window_handle() != self.source, |this| this.invisible())
             .font_family(UI_FONT)
             .h(px(TITLE_BAR_HEIGHT))
             .max_w(px(220.))
@@ -180,6 +186,6 @@ impl Render for TabGhost {
             .shadow_md()
             .text_size(px(12.5))
             .text_color(p.text)
-            .child(div().truncate().child(self.0.title.clone()))
+            .child(div().truncate().child(self.tab.title.clone()))
     }
 }

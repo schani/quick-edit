@@ -282,6 +282,7 @@ impl Store {
         Ok(Some(self.open_sealed(&sealed, &doc_aad(id))?))
     }
 
+    #[cfg(test)]
     pub fn doc_is_empty(&self, id: TabId) -> bool {
         let _guard = self.doc_moves.read().unwrap();
         !self.doc_path(id).is_file() && !self.archive_path(id).is_file()

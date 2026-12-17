@@ -788,20 +788,6 @@ impl Model {
         })
     }
 
-    /// Whether a tab holds nothing and was never touched, so it can just go away.
-    fn is_blank(&self, tab_id: TabId, cx: &App) -> bool {
-        if self.fresh_tabs.contains(&tab_id) {
-            return true;
-        }
-        match self.docs.get(&tab_id) {
-            Some(doc) => {
-                let doc = doc.read(cx);
-                !doc.has_history() && doc.text(cx).is_some_and(|t| t.is_empty())
-            }
-            None => self.store.doc_is_empty(tab_id),
-        }
-    }
-
     /// Moves a tab, inserting it before `insert_at` in the target window (after the
     /// active tab if `None`). Within its own window, an index reorders the tab.
     /// Returns the target window and whether the source window was left empty (and
@@ -852,21 +838,6 @@ impl Model {
         }
         let source_empty = source_window.tabs.is_empty();
 
-        // A window's only tab, if blank, gives way to the incoming one.
-        let blank = self
-            .state
-            .window(target)
-            .and_then(|w| match w.tabs.as_slice() {
-                [only] if self.is_blank(only.id, cx) => Some(only.id),
-                _ => None,
-            });
-        let target_window = self.state.window_mut(target).expect("target window");
-        if let Some(blank) = blank {
-            target_window.tabs.clear();
-            self.fresh_tabs.remove(&blank);
-            self.docs.remove(&blank);
-            self.store.delete_doc(blank);
-        }
         let target_window = self.state.window_mut(target).expect("target window");
         let index = insert_at.map_or_else(
             || {
