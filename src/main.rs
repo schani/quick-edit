@@ -619,6 +619,7 @@ fn open_window(id: WindowId, cx: &mut App) {
         }),
         app_id: Some(APP_ID.into()),
         window_decorations: Some(WindowDecorations::Client),
+        app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(240.), px(120.))),
         focus: true,
         show: true,
