@@ -713,6 +713,9 @@ impl WorkspaceStoreMachine {
         let tid = self.next_id;
         let text = tc.draw(gs::text().alphabet("abc123 🚀").min_size(1).max_size(12));
         let r = &mut self.replicas[idx];
+        if r.state.windows.is_empty() {
+            return;
+        }
         let wi = tc.draw(
             gs::integers::<usize>()
                 .min_value(0)
@@ -755,6 +758,9 @@ impl WorkspaceStoreMachine {
     fn archive_tab(&mut self, tc: TestCase) {
         let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
         let r = &mut self.replicas[idx];
+        if r.state.windows.is_empty() {
+            return;
+        }
         let wi = tc.draw(
             gs::integers::<usize>()
                 .min_value(0)
@@ -784,7 +790,7 @@ impl WorkspaceStoreMachine {
     fn unarchive_tab(&mut self, tc: TestCase) {
         let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
         let r = &mut self.replicas[idx];
-        if r.state.archived.is_empty() {
+        if r.state.archived.is_empty() || r.state.windows.is_empty() {
             return;
         }
         let ai = tc.draw(
@@ -809,6 +815,9 @@ impl WorkspaceStoreMachine {
     fn reorder_or_move_tab(&mut self, tc: TestCase) {
         let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
         let r = &mut self.replicas[idx];
+        if r.state.windows.is_empty() {
+            return;
+        }
         let from_w = tc.draw(
             gs::integers::<usize>()
                 .min_value(0)
