@@ -1,0 +1,22 @@
+[
+  {
+    "AllowedOrigins": [
+      "https://YOUR-PUBLIC-PWA-ORIGIN"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "PUT",
+      "DELETE",
+      "HEAD"
+    ],
+    "AllowedHeaders": [
+      "if-match",
+      "if-none-match",
+      "content-type"
+    ],
+    "ExposeHeaders": [
+      "ETag"
+    ],
+    "MaxAgeSeconds": 86400
+  }
+]

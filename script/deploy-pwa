@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Builds quick-edit-wasm + the Vite PWA bundle and uploads pwa/dist/ to a public R2 bucket.
+#
+# Required env vars (or put in .env.pwa):
+#   PWA_R2_BUCKET=quick-edit-pwa           # public R2 bucket name (separate from sync bucket!)
+#   CLOUDFLARE_ACCOUNT_ID=...              # optional if wrangler is already scoped
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+if [[ -f .env.pwa ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env.pwa
+  set +a
+fi
+
+: "${PWA_R2_BUCKET:?Set PWA_R2_BUCKET to your public R2 bucket name}"
+
+echo "Building WASM + PWA..."
+(cd pwa && pnpm run build:all)
+
+echo "Uploading pwa/dist to r2://$PWA_R2_BUCKET..."
+while IFS= read -r -d '' file; do
+  rel="${file#pwa/dist/}"
+  case "$rel" in
+    index.html|sw.js|manifest.webmanifest)
+      cache="no-cache, must-revalidate"
+      ;;
+    *)
+      cache="public, max-age=31536000, immutable"
+      ;;
+  esac
+  case "$rel" in
+    *.html) ct="text/html; charset=utf-8" ;;
+    *.js) ct="application/javascript; charset=utf-8" ;;
+    *.css) ct="text/css; charset=utf-8" ;;
+    *.wasm) ct="application/wasm" ;;
+    *.webmanifest) ct="application/manifest+json" ;;
+    *.svg) ct="image/svg+xml" ;;
+    *.png) ct="image/png" ;;
+    *.ttf) ct="font/ttf" ;;
+    *) ct="application/octet-stream" ;;
+  esac
+  wrangler r2 object put "$PWA_R2_BUCKET/$rel" \
+    --file "$file" \
+    --content-type "$ct" \
+    --cache-control "$cache" \
+    --remote
+done < <(find pwa/dist -type f -print0)
+
+echo "Deployed QuickEdit PWA to r2://$PWA_R2_BUCKET"

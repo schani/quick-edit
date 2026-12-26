@@ -160,6 +160,9 @@ struct Unlocked<T: HttpTransport> {
     state: State,
     workspace: Workspace,
     active_window: Option<WindowId>,
+    /// Auto-created empty window on first boot; never synced until edited and replaced
+    /// automatically when remote windows arrive on initial sync.
+    placeholder_window: Option<WindowId>,
     docs: HashMap<TabId, OpenDoc>,
     fresh_tabs: HashSet<TabId>,
     state_dirty: bool,
@@ -284,6 +287,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         let (workspace, mut state, rebuilt) = self.load_workspace_and_state(&cipher).await?;
 
         let mut fresh_tabs = HashSet::new();
+        let mut placeholder_window = None;
         if state.windows.is_empty() {
             let wid = new_id();
             let tid = new_id();
@@ -300,6 +304,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             });
             state.activation_counter = 1;
             fresh_tabs.insert(tid);
+            placeholder_window = Some(wid);
         }
 
         let active_window = pick_active_window(&state);
@@ -311,9 +316,10 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             state,
             workspace,
             active_window,
+            placeholder_window,
             docs: HashMap::new(),
             fresh_tabs,
-            state_dirty: rebuilt,
+            state_dirty: rebuilt && placeholder_window.is_none(),
             sync: None,
             sync_code_str: sync_code_str.clone(),
         });
@@ -613,6 +619,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             doc.text = doc.note.get_text(TEXT).to_string();
             doc.word_count = count_words(&doc.text);
             doc.dirty = true;
+            if u.placeholder_window.take().is_some() {
+                u.state_dirty = true;
+            }
             let new_title = title_of(&doc.text);
             if new_title != doc.title {
                 doc.title = new_title.clone();
@@ -721,6 +730,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         });
         u.fresh_tabs.insert(tab_id);
         u.active_window = Some(id);
+        u.placeholder_window = None;
         u.state_dirty = true;
         Ok(id)
     }
@@ -766,6 +776,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         );
         window.active_tab = id;
         u.fresh_tabs.insert(id);
+        u.placeholder_window = None;
         u.state_dirty = true;
         Ok(id)
     }
@@ -1536,12 +1547,14 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     }
 
     async fn apply_remote_workspace(&mut self, updates: &[Vec<u8>]) -> Result<bool> {
-        let (prev_live, prev_archived, had_local_edits, range, has_pending) = {
+        let (prev_window_ids, prev_live, prev_archived, had_local_edits, range, has_pending) = {
             let u = self.unlocked.as_mut().unwrap();
-            let had_local_edits = u.state_dirty;
+            let had_local_edits = u.state_dirty && u.placeholder_window.is_none();
             if had_local_edits {
                 u.workspace.update(&u.state)?;
             }
+            let prev_window_ids: HashSet<WindowId> =
+                u.state.windows.iter().map(|w| w.id).collect();
             let prev_live: HashSet<u64> = u
                 .state
                 .windows
@@ -1550,17 +1563,53 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                 .collect();
             let prev_archived: HashSet<u64> = u.state.archived.iter().map(|t| t.id).collect();
             let (range, has_pending) = u.workspace.import(updates)?;
-            (prev_live, prev_archived, had_local_edits, range, has_pending)
+            (
+                prev_window_ids,
+                prev_live,
+                prev_archived,
+                had_local_edits,
+                range,
+                has_pending,
+            )
         };
 
         self.note_received(DocKey::Workspace, &range);
 
         let (live, archived, gone_open, sealed_ws, sealed_state) = {
             let u = self.unlocked.as_mut().unwrap();
+            let prev_active = u.active_window;
+            let was_placeholder = u.placeholder_window.take();
             let local = std::mem::take(&mut u.state);
             u.state = u.workspace.project(local);
             u.state.normalize();
-            u.active_window = pick_active_window(&u.state);
+
+            // On iPad (4 - Frame), newly synced windows from other devices should appear
+            // immediately on the left window rail rather than hidden as closed windows.
+            for w in &mut u.state.windows {
+                if !prev_window_ids.contains(&w.id) {
+                    w.open = true;
+                }
+            }
+            if u.state.windows.is_empty() {
+                let wid = new_id();
+                let tid = new_id();
+                u.state.windows.push(WindowState {
+                    id: wid,
+                    tabs: vec![TabState {
+                        id: tid,
+                        ..Default::default()
+                    }],
+                    active_tab: tid,
+                    open: true,
+                    bounds: None,
+                    last_activated: u.state.activation_counter.saturating_add(1),
+                });
+                u.fresh_tabs.insert(tid);
+                u.placeholder_window = Some(wid);
+            }
+            u.active_window = prev_active
+                .filter(|id| Some(*id) != was_placeholder && u.state.window(*id).is_some())
+                .or_else(|| pick_active_window(&u.state));
 
             let live: HashSet<u64> = u
                 .state

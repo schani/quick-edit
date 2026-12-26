@@ -111,9 +111,29 @@ S3_SECRET_ACCESS_KEY=...
 
 `script/sync-code` prints a sync code: those details plus a new encryption key. Copy
 it and choose **QuickEdit › Paste Sync Code** (or **Paste Sync Code** in the app menu on
-Linux) on each device; **Copy Sync Code** copies it from a device that already syncs. The
-code is kept in the platform keyring. It's the only way to read what's in the bucket, so
-keep a copy: with every device gone, only the code gets the notes back.
+Linux) on each device; **Copy Sync Code** copies it from a device that already syncs,
+and **Show Sync QR Code…** shows it as a QR code for pairing iOS/iPadOS (both require
+Touch ID/fingerprint or password authentication). The code is kept in the platform
+keyring. It's the only way to read what's in the bucket, so keep a copy: with every
+device gone, only the code gets the notes back.
+
+## iPad / iOS PWA
+
+`pwa/` is a static offline-first PWA built on `quick-edit-core` + `quick-edit-wasm`
+(Loro CRDT, XChaCha20-Poly1305 encryption, and S3 sync compiled to WebAssembly) with a
+CodeMirror 6 editor in the **4 - Frame** layout (windows on the left rail, tabs at the
+top). Secrets (`encryption-key` + `sync-code`) are stored in IndexedDB wrapped by a
+32-byte key derived via iOS 18+ WebAuthn Passkey PRF (Face ID / Touch ID).
+
+```sh
+cd pwa && pnpm install && pnpm run build:all   # builds WASM + Vite bundle into pwa/dist
+cd pwa && pnpm run test && pnpm run test:e2e   # Vitest + Playwright (Chromium & WebKit)
+```
+
+To host on a second (public) R2 bucket while keeping your sync bucket private:
+1. Apply `script/r2-cors.json` (with your public PWA origin and `ExposeHeaders: ["ETag"]`) to your private sync bucket.
+2. Deploy the static app: `PWA_R2_BUCKET=<public-bucket> script/deploy-pwa`.
+3. Open `https://<your-pwa-origin>/index.html` on iPad → **Share › Add to Home Screen** → launch → **Scan Sync QR Code** → **Protect with Face ID**.
 
 ## License
 

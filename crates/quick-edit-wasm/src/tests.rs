@@ -794,7 +794,9 @@ fn property_multi_device_pwa_convergence_with_faults(tc: TestCase) {
         assert_eq!(snap_a.sync_status, SyncStatus::UpToDate);
         assert_eq!(snap_b.sync_status, SyncStatus::UpToDate);
 
-        // Windows and their ordered tab IDs must be identical across both devices!
+        // Windows and their ordered tab IDs must be identical across both devices once
+        // anything has been synced (if neither device ever made an edit, each stays on its
+        // own local unsynced empty placeholder window).
         let structure_a: Vec<(String, Vec<String>)> = snap_a
             .windows
             .iter()
@@ -805,20 +807,24 @@ fn property_multi_device_pwa_convergence_with_faults(tc: TestCase) {
             .iter()
             .map(|w| (w.id.clone(), w.tabs.iter().map(|t| t.id.clone()).collect()))
             .collect();
-        assert_eq!(structure_a, structure_b);
-
-        // Every live tab's text must match across both devices AND match live CodeMirror mirrors!
-        for (_, tabs) in &structure_a {
-            for tid_str in tabs {
-                let tid: u64 = tid_str.parse().unwrap();
-                let ta = a.open_tab(tid).await.unwrap().text;
-                let tb = b.open_tab(tid).await.unwrap().text;
-                assert_eq!(ta, tb, "note {tid} diverged between A and B");
-                if let Some(m) = mirrors_a.get(&tid) {
-                    assert_eq!(*m, ta, "CodeMirror mirror A drifted for note {tid}");
-                }
-                if let Some(m) = mirrors_b.get(&tid) {
-                    assert_eq!(*m, tb, "CodeMirror mirror B drifted for note {tid}");
+        if bucket.object_keys().is_empty() {
+            assert_eq!(structure_a.len(), 1);
+            assert_eq!(structure_b.len(), 1);
+        } else {
+            assert_eq!(structure_a, structure_b);
+            // Every live tab's text must match across both devices AND match live CodeMirror mirrors!
+            for (_, tabs) in &structure_a {
+                for tid_str in tabs {
+                    let tid: u64 = tid_str.parse().unwrap();
+                    let ta = a.open_tab(tid).await.unwrap().text;
+                    let tb = b.open_tab(tid).await.unwrap().text;
+                    assert_eq!(ta, tb, "note {tid} diverged between A and B");
+                    if let Some(m) = mirrors_a.get(&tid) {
+                        assert_eq!(*m, ta, "CodeMirror mirror A drifted for note {tid}");
+                    }
+                    if let Some(m) = mirrors_b.get(&tid) {
+                        assert_eq!(*m, tb, "CodeMirror mirror B drifted for note {tid}");
+                    }
                 }
             }
         }

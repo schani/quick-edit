@@ -1,0 +1,150 @@
+/* QuickEdit Design Tokens — extracted from Paper (QuickEdit — Design System & iPad PWA) */
+
+@font-face {
+  font-family: "Iosevka Etoile";
+  src: url("/fonts/IosevkaEtoile-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Iosevka Etoile";
+  src: url("/fonts/IosevkaEtoile-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Iosevka Etoile";
+  src: url("/fonts/IosevkaEtoile-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/JetBrainsMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/JetBrainsMono-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+:root {
+  /* Light palette */
+  --color-editor: #ffffff;
+  --color-status-bar: #f7f7f8;
+  --color-title-bar: #f2f2f4;
+  --color-tab-bar: #dcdce0;
+  --color-separator: rgb(0 0 0 / 14%);
+  --color-text: #1d1d1f;
+  --color-text-secondary: #3a3a3c;
+  --color-muted: #6e6e73;
+  --color-strikethrough: #8e8e93;
+  --color-line-number: #b0b0b5;
+  --color-accent: #1b3a8c;
+  --color-active-line: rgb(27 58 140 / 5%);
+  --color-literal-wash: rgb(27 58 140 / 8%);
+  --color-selection: rgb(27 58 140 / 18%);
+  --color-saved: #28c840;
+  --color-danger: #c9342b;
+
+  /* Dark palette */
+  --color-dark-editor: #1e1e1e;
+  --color-dark-status-bar: #252527;
+  --color-dark-title-bar: #2c2c2e;
+  --color-dark-tab-bar: #1c1c1e;
+  --color-dark-separator: rgb(255 255 255 / 12%);
+  --color-dark-text: #f2f2f2;
+  --color-dark-text-secondary: #d1d1d6;
+  --color-dark-muted: #98989d;
+  --color-dark-line-number: #5a5a5e;
+  --color-dark-accent: #8aa4f0;
+  --color-dark-active-line: rgb(138 164 240 / 8%);
+  --color-dark-literal-wash: rgb(138 164 240 / 12%);
+  --color-dark-selection: rgb(138 164 240 / 25%);
+  --color-dark-saved: #32d74b;
+  --color-dark-danger: #ff6961;
+
+  /* Active theme semantic aliases (Light default) */
+  --surface-editor: var(--color-editor);
+  --surface-status-bar: var(--color-status-bar);
+  --surface-title-bar: var(--color-title-bar);
+  --surface-tab-bar: var(--color-tab-bar);
+  --border-separator: var(--color-separator);
+  --ink-text: var(--color-text);
+  --ink-secondary: var(--color-text-secondary);
+  --ink-muted: var(--color-muted);
+  --ink-strikethrough: var(--color-strikethrough);
+  --ink-line-number: var(--color-line-number);
+  --ink-accent: var(--color-accent);
+  --wash-active-line: var(--color-active-line);
+  --wash-literal: var(--color-literal-wash);
+  --wash-selection: var(--color-selection);
+  --ink-saved: var(--color-saved);
+  --ink-danger: var(--color-danger);
+
+  /* Typography */
+  --font-ui: "Iosevka Etoile", ui-sans-serif, -apple-system, sans-serif;
+  --font-code: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --text-status: 10.5px;
+  --text-touch-status: 11px;
+  --text-small: 12px;
+  --text-tab: 12.5px;
+  --text-title: 13px;
+  --text-touch-tab: 14px;
+  --text-touch-code: 15px;
+  --leading-ui: 16px;
+  --leading-touch: 18px;
+  --leading-touch-code: 23px;
+
+  /* Layout metrics */
+  --rail-width: 136px;
+  --rail-collapsed-width: 44px;
+  --sheet-frame-left: 10px;
+  --tab-bar-height: 44px;
+  --tab-min-width: 96px;
+  --tab-max-width: 220px;
+  --touch-target: 44px;
+  --radius-control: 4px;
+  --radius-window: 8px;
+  --app-height: 100dvh;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface-editor: var(--color-dark-editor);
+    --surface-status-bar: var(--color-dark-status-bar);
+    --surface-title-bar: var(--color-dark-title-bar);
+    --surface-tab-bar: var(--color-dark-tab-bar);
+    --border-separator: var(--color-dark-separator);
+    --ink-text: var(--color-dark-text);
+    --ink-secondary: var(--color-dark-text-secondary);
+    --ink-muted: var(--color-dark-muted);
+    --ink-line-number: var(--color-dark-line-number);
+    --ink-accent: var(--color-dark-accent);
+    --wash-active-line: var(--color-dark-active-line);
+    --wash-literal: var(--color-dark-literal-wash);
+    --wash-selection: var(--color-dark-selection);
+    --ink-saved: var(--color-dark-saved);
+    --ink-danger: var(--color-dark-danger);
+  }
+}

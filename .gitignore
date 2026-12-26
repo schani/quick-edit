@@ -1,3 +1,8 @@
 target/
 .env
 .hegel/
+pwa/node_modules/
+pwa/dist/
+pwa/src/wasm-pkg/
+pwa/test-results/
+pwa/playwright-report/
