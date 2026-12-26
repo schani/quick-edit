@@ -1,5 +1,6 @@
 target/
 .env
+.env.pwa
 .hegel/
 pwa/node_modules/
 pwa/dist/

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds quick-edit-wasm + the Vite PWA bundle and uploads pwa/dist/ to a public R2 bucket.
+# Builds quick-edit-wasm + the Vite PWA bundle and uploads pwa/dist/ to the public R2 bucket.
 #
-# Required env vars (or put in .env.pwa):
+# Optional env vars (or put in .env.pwa):
 #   PWA_R2_BUCKET=quick-edit-pwa           # public R2 bucket name (separate from sync bucket!)
 #   CLOUDFLARE_ACCOUNT_ID=...              # optional if wrangler is already scoped
 set -euo pipefail
@@ -16,14 +16,15 @@ if [[ -f .env.pwa ]]; then
   set +a
 fi
 
-: "${PWA_R2_BUCKET:?Set PWA_R2_BUCKET to your public R2 bucket name}"
+PWA_R2_BUCKET="${PWA_R2_BUCKET:-quick-edit-pwa}"
 
 echo "Building WASM + PWA..."
 (cd pwa && pnpm run build:all)
 
-echo "Uploading pwa/dist to r2://$PWA_R2_BUCKET..."
-while IFS= read -r -d '' file; do
-  rel="${file#pwa/dist/}"
+upload_one() {
+  local file="$1"
+  local rel="${file#pwa/dist/}"
+  local cache ct
   case "$rel" in
     index.html|sw.js|manifest.webmanifest)
       cache="no-cache, must-revalidate"
@@ -47,7 +48,13 @@ while IFS= read -r -d '' file; do
     --file "$file" \
     --content-type "$ct" \
     --cache-control "$cache" \
-    --remote
-done < <(find pwa/dist -type f -print0)
+    --remote >/dev/null
+  echo "  uploaded $rel ($ct)"
+}
+export -f upload_one
+export PWA_R2_BUCKET
+
+echo "Uploading pwa/dist to r2://$PWA_R2_BUCKET..."
+find pwa/dist -type f -print0 | xargs -0 -n 1 -P 6 bash -c 'upload_one "$1"' _
 
 echo "Deployed QuickEdit PWA to r2://$PWA_R2_BUCKET"
