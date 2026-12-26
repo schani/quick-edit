@@ -12,7 +12,9 @@ use anyhow::Result;
 use futures::StreamExt as _;
 use gpui::{App, AppContext as _, Task};
 use loro::{ExportMode, LoroDoc, VersionRange, VersionVector};
-use serde::{Deserialize, Serialize};
+use quick_edit_core::sync_model::SyncState;
+pub use quick_edit_core::sync_model::SyncStatus;
+pub(crate) use quick_edit_core::sync_model::record_received_range;
 
 use super::{Model, TEXT, title_of};
 use crate::{
@@ -21,23 +23,6 @@ use crate::{
 };
 
 const UPLOAD_DELAY: Duration = Duration::from_millis(500);
-
-/// What has been synced, kept across launches.
-#[derive(Serialize, Deserialize)]
-struct SyncState {
-    /// The bucket this is about; another one starts over.
-    bucket: String,
-    device: u64,
-    /// Bucket epoch last observed (`0` for buckets predating epochs or before first head).
-    #[serde(default)]
-    epoch: u64,
-    /// The newest batch of each other device that has been merged.
-    seen: Seen,
-    /// This device's newest batch in the bucket.
-    uploaded: u64,
-    /// The version of each document the bucket is known to have.
-    known: Vec<(DocKey, Vec<u8>)>,
-}
 
 pub struct Session {
     code: SyncCode,
@@ -62,16 +47,6 @@ pub struct Session {
     /// subsequent cumulative `Event::Remote.seen` updates cannot skip the failed batch.
     remote_apply_failed: bool,
     _events: Task<()>,
-}
-
-#[derive(Clone, PartialEq)]
-pub enum SyncStatus {
-    Connecting,
-    UpToDate,
-    /// How many documents have changes the bucket doesn't have yet.
-    Uploading(usize),
-    Offline(usize),
-    Failed(String),
 }
 
 impl Session {
@@ -725,26 +700,6 @@ pub(crate) fn build_snapshot_batch(
         }
     }
     Ok(Batch(entries))
-}
-
-/// Advances `vv` by the ranges in `range` that connect contiguously to `vv`
-/// (`start <= current < end`). Returns `true` if any non-empty range had a causal
-/// gap (`start > current`), indicating the bucket is missing `[current..start)`
-/// that this device already has locally and should upload to heal the bucket.
-pub(crate) fn record_received_range(vv: &mut VersionVector, range: &VersionRange) -> bool {
-    let mut has_gap = false;
-    for (&peer, &(start, end)) in range.iter() {
-        if start < 0 || end <= start {
-            continue;
-        }
-        let current = vv.get(&peer).copied().unwrap_or(0);
-        if start > current {
-            has_gap = true;
-        } else if current < end {
-            vv.insert(peer, end);
-        }
-    }
-    has_gap
 }
 
 /// Scans closed stored notes on disk and returns those with operations not yet in `sent`.

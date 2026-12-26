@@ -10,21 +10,19 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{Aead, Payload},
-};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use gpui::{App, AppContext as _, Task};
+use quick_edit_core::crypto::doc_aad;
+#[cfg(test)]
+pub use quick_edit_core::crypto::{open_with, seal_with};
+#[cfg(not(test))]
+use quick_edit_core::crypto::{open_with, seal_with};
+pub use quick_edit_core::state::now;
 
 use crate::state::{State, TabId};
-
-/// Marks an encrypted file; bumped if the format ever changes.
-const MAGIC: &[u8; 4] = b"QE1\0";
-const NONCE_LEN: usize = 24;
 
 #[derive(Clone)]
 pub struct Store {
@@ -432,44 +430,6 @@ impl Store {
     }
 }
 
-/// `MAGIC || nonce || ciphertext`, authenticated together with `aad` so a file
-/// can't be passed off as another one.
-pub fn seal_with(cipher: &XChaCha20Poly1305, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    let mut nonce = [0u8; NONCE_LEN];
-    getrandom::fill(&mut nonce).map_err(|err| anyhow!("no randomness: {err}"))?;
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| anyhow!("encryption failed"))?;
-    Ok([MAGIC.as_slice(), &nonce, &ciphertext].concat())
-}
-
-pub fn open_with(cipher: &XChaCha20Poly1305, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    let rest = sealed
-        .strip_prefix(MAGIC.as_slice())
-        .filter(|rest| rest.len() >= NONCE_LEN)
-        .ok_or_else(|| anyhow!("not encrypted by QuickEdit"))?;
-    let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
-    cipher
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
-        .map_err(|_| anyhow!("decryption failed (wrong key or damaged data)"))
-}
-
-fn doc_aad(id: TabId) -> Vec<u8> {
-    format!("doc:{id}").into_bytes()
-}
-
 /// Keeps an unreadable file around instead of overwriting it.
 fn set_aside(path: &Path) {
     let ts = now();
@@ -525,12 +485,6 @@ fn default_data_dir() -> Result<PathBuf> {
         let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME not set"))?;
         Ok(PathBuf::from(home).join(".local/share/quick-edit"))
     }
-}
-
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// The platform secret store (macOS Keychain / Linux Secret Service).

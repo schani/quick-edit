@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/quick-edit-core", "crates/quick-edit-wasm"]
+default-members = [".", "crates/quick-edit-core"]
+
 [package]
 name = "quick-edit"
 version = "0.1.0"
@@ -26,8 +30,8 @@ log = { version = "0.4", default-features = false, features = ["std"] }
 loro = "1.19"
 multi_buffer = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 qrcode = { version = "0.14", default-features = false }
+quick-edit-core = { path = "crates/quick-edit-core", features = ["native-http"] }
 release_channel = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
-rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0.144"
@@ -37,7 +41,6 @@ theme = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f2
 theme_settings = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 tree-sitter-md = { git = "https://github.com/zed-industries/tree-sitter-markdown", rev = "b596e737286780d7bfa9fcddceaeeb754574b352" }
 ui = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 util = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326", features = ["debug-embed"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -55,6 +58,7 @@ oo7 = { git = "https://github.com/zed-industries/oo7", rev = "731c1215edb6905876
 hegeltest = "0.54"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 tokio-netem = "0.1"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
 [patch.crates-io]
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
@@ -72,5 +76,14 @@ debug = "limited"
 debug = "limited"
 lto = "thin"
 codegen-units = 16
+panic = "abort"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+debug = false
+strip = true
+lto = true
+codegen-units = 1
 panic = "abort"
 

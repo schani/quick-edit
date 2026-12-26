@@ -1,0 +1,30 @@
+[package]
+name = "quick-edit-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+default = []
+native-http = ["dep:ureq"]
+wasm = ["dep:jiff", "getrandom/wasm_js"]
+
+[dependencies]
+anyhow = "1.0.86"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+futures = "0.3.34"
+getrandom = { version = "0.3", features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std", "js"], optional = true }
+log = { version = "0.4", default-features = false, features = ["std"] }
+loro = "1.19"
+rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0.144"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"], optional = true }
+web-time = "1.1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+hegeltest = "0.54"

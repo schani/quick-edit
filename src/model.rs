@@ -23,7 +23,9 @@ use gpui::{
     Subscription, Task,
 };
 use language::{Buffer, BufferEvent};
-use loro::{ContainerTrait as _, ExportMode, LoroDoc, TextDelta, VersionRange, event::Diff};
+use loro::{ContainerTrait as _, ExportMode, LoroDoc, VersionRange, event::Diff};
+use quick_edit_core::note::TEXT;
+pub(crate) use quick_edit_core::note::{byte_edits, count_words, note_from_text, title_of};
 use theme::ActiveTheme as _;
 
 use crate::{
@@ -38,9 +40,6 @@ use crate::{
 
 const DOC_SAVE_DELAY: Duration = Duration::from_millis(300);
 const STATE_SAVE_DELAY: Duration = Duration::from_millis(500);
-const TITLE_MAX_CHARS: usize = 40;
-/// The text container in a note's Loro document.
-const TEXT: &str = "text";
 
 pub struct Doc {
     pub id: TabId,
@@ -359,50 +358,6 @@ impl Doc {
         }
         Ok(false)
     }
-}
-
-/// A note's title: its first non-empty line, without Markdown heading marks.
-pub(crate) fn title_of(text: &str) -> String {
-    let line = text
-        .split(['\n', '\r'])
-        .map(|l| {
-            let clean: String = l
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            clean.trim().trim_start_matches('#').trim().to_string()
-        })
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
-    let mut title: String = line.chars().take(TITLE_MAX_CHARS).collect();
-    if line.chars().count() > TITLE_MAX_CHARS {
-        title.push('…');
-    }
-    title
-}
-
-/// Byte-range edits to `old` that a text diff (in characters) makes.
-pub(crate) fn byte_edits(old: &str, deltas: &[TextDelta]) -> Vec<(std::ops::Range<usize>, String)> {
-    let advance = |from: usize, chars: usize| {
-        old[from..]
-            .char_indices()
-            .nth(chars)
-            .map_or(old.len(), |(i, _)| from + i)
-    };
-    let mut pos = 0;
-    let mut edits = Vec::new();
-    for delta in deltas {
-        match delta {
-            TextDelta::Retain { retain, .. } => pos = advance(pos, *retain),
-            TextDelta::Insert { insert, .. } => edits.push((pos..pos, insert.clone())),
-            TextDelta::Delete { delete } => {
-                let end = advance(pos, *delete);
-                edits.push((pos..end, String::new()));
-                pos = end;
-            }
-        }
-    }
-    edits
 }
 
 /// Applies `edits` recorded on `buffer` into `note`'s text container.
@@ -1046,23 +1001,6 @@ pub(crate) fn stored_doc_status(store: &Store, id: TabId) -> (bool, bool) {
         doc.get_text(TEXT).is_empty(),
         !doc.oplog_vv().is_empty(),
     )
-}
-
-/// Notes used to be stored as plain text.
-pub(crate) fn note_from_text(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
-    if bytes.starts_with(b"loro") && LoroDoc::new().import(bytes).is_ok() {
-        return Ok(None);
-    }
-    let mut text = std::str::from_utf8(bytes)?.to_string();
-    text::LineEnding::normalize(&mut text);
-    let note = LoroDoc::new();
-    note.get_text(TEXT).insert(0, &text)?;
-    note.commit();
-    Ok(Some(note.export(ExportMode::Snapshot)?))
-}
-
-pub(crate) fn count_words(text: &str) -> usize {
-    text.split_whitespace().count()
 }
 
 fn log_err(result: Result<()>, what: &str) {

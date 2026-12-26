@@ -4819,10 +4819,12 @@ checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -7744,8 +7746,8 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "oo7",
  "qrcode",
+ "quick-edit-core",
  "release_channel",
- "rusty-s3",
  "security-framework-sys",
  "semver",
  "serde",
@@ -7760,6 +7762,49 @@ dependencies = [
  "ui",
  "ureq",
  "util",
+]
+
+[[package]]
+name = "quick-edit-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "futures",
+ "getrandom 0.3.4",
+ "hegeltest",
+ "jiff",
+ "log",
+ "loro",
+ "rusty-s3",
+ "serde",
+ "serde_json",
+ "ureq",
+ "web-time",
+ "zeroize",
+]
+
+[[package]]
+name = "quick-edit-wasm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chacha20poly1305",
+ "console_error_panic_hook",
+ "futures",
+ "hegeltest",
+ "js-sys",
+ "log",
+ "loro",
+ "quick-edit-core",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zeroize",
 ]
 
 [[package]]
@@ -8655,6 +8700,17 @@ dependencies = [
  "num-traits",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde-wasm-bindgen"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
+dependencies = [
+ "js-sys",
+ "serde",
+ "wasm-bindgen",
 ]
 
 [[package]]
