@@ -19,6 +19,7 @@ actions!(
         ShowAll,
         PasteSyncCode,
         CopySyncCode,
+        ShowSyncQrCode,
     ]
 );
 

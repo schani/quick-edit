@@ -1251,6 +1251,11 @@ fn app_menu(focus: FocusHandle, window: &mut Window, cx: &mut App) -> Entity<Con
                         "Copy Sync Code",
                         Some(Box::new(CopySyncCode)),
                         |window, cx| window.dispatch_action(Box::new(CopySyncCode), cx),
+                    )
+                    .entry(
+                        "Show Sync QR Code…",
+                        Some(Box::new(ShowSyncQrCode)),
+                        |window, cx| window.dispatch_action(Box::new(ShowSyncQrCode), cx),
                     );
             }
             None => {

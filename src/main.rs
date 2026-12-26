@@ -1,4 +1,5 @@
 mod actions;
+mod auth;
 mod bucket;
 mod chrome;
 #[cfg(target_os = "macos")]
@@ -7,6 +8,7 @@ mod markdown;
 mod model;
 mod state;
 mod store;
+mod sync_qr;
 mod tab_drag;
 #[cfg(test)]
 mod tests;
@@ -380,10 +382,69 @@ fn register_actions(cx: &mut App) {
         }
     });
     cx.on_action(|_: &CopySyncCode, cx| {
-        if let Some(session) = Model::global(cx).sync_session() {
-            cx.write_to_clipboard(ClipboardItem::new_string(session.code()));
-        }
+        authenticate_for_sync_secret(
+            "copy the QuickEdit sync code",
+            |code, cx| cx.write_to_clipboard(ClipboardItem::new_string(code)),
+            cx,
+        );
     });
+    cx.on_action(|_: &ShowSyncQrCode, cx| {
+        authenticate_for_sync_secret(
+            "show the QuickEdit sync QR code",
+            |code, cx| {
+                if let Err(err) = sync_qr::SyncQrWindow::open(&code, cx) {
+                    alert("Couldn't show QR code", &format!("{err:#}"), cx);
+                }
+            },
+            cx,
+        );
+    });
+}
+
+/// Prevents stacking multiple OS biometric/password prompts if clicked repeatedly.
+#[derive(Default)]
+struct SyncAuthInProgress(bool);
+
+impl gpui::Global for SyncAuthInProgress {}
+
+fn authenticate_for_sync_secret(
+    reason: &'static str,
+    on_authenticated: impl FnOnce(String, &mut App) + 'static,
+    cx: &mut App,
+) {
+    if Model::global(cx).sync_session().is_none() {
+        return;
+    }
+    if !cx.has_global::<SyncAuthInProgress>() {
+        cx.set_global(SyncAuthInProgress(false));
+    }
+    if cx.global::<SyncAuthInProgress>().0 {
+        return;
+    }
+    cx.global_mut::<SyncAuthInProgress>().0 = true;
+    cx.spawn(async move |cx| {
+        let outcome = cx
+            .background_spawn(async move { auth::authenticate(reason) })
+            .await;
+        cx.update(|cx| {
+            cx.global_mut::<SyncAuthInProgress>().0 = false;
+            match outcome {
+                auth::AuthOutcome::Authenticated => {
+                    if let Some(code) = Model::global(cx)
+                        .sync_session()
+                        .map(|session| session.code())
+                    {
+                        on_authenticated(code, cx);
+                    }
+                }
+                auth::AuthOutcome::Cancelled => {}
+                auth::AuthOutcome::Unavailable(detail) => {
+                    alert("Authentication failed", &detail, cx);
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 fn alert(message: &str, detail: &str, cx: &mut App) {
@@ -513,6 +574,7 @@ fn set_menus(cx: &mut App) {
                     disabled: true,
                 },
                 MenuItem::action(COPY_SYNC_CODE, CopySyncCode),
+                MenuItem::action("Show Sync QR Code…", ShowSyncQrCode),
             ]
         }
         None => vec![MenuItem::action("Paste Sync Code", PasteSyncCode)],

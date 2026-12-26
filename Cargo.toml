@@ -25,6 +25,7 @@ language = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d17
 log = { version = "0.4", default-features = false, features = ["std"] }
 loro = "1.19"
 multi_buffer = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
+qrcode = { version = "0.14", default-features = false }
 release_channel = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 semver = "1.0"
@@ -40,10 +41,11 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 util = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326", features = ["debug-embed"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 core-foundation = "0.10"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
 security-framework-sys = "2.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]
