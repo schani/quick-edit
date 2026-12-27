@@ -648,6 +648,59 @@ fn corrupted_local_state_and_workspace_recover_cleanly() {
     });
 }
 
+#[test]
+fn placeholder_window_never_leaks_on_record_view_before_first_sync() {
+    block_on(async {
+        let bucket = MockS3Bucket::new();
+        let code = bucket.sync_code("pair/", [0x88u8; 32]).encode();
+
+        let mut mac = PwaEngine::new(MemoryStore::new(), bucket.factory());
+        mac.setup_vault(&[0x01; 32], Some(code.clone())).await.unwrap();
+        let mac_t1: u64 = mac.workspace_snapshot().unwrap().windows[0].tabs[0]
+            .id
+            .parse()
+            .unwrap();
+        mac.open_tab(mac_t1).await.unwrap();
+        mac.apply_edits(
+            mac_t1,
+            &[Utf16Edit {
+                from: 0,
+                to: 0,
+                insert: "# Expensive Tables\nReal note".into(),
+            }],
+        )
+        .unwrap();
+        mac.sync_step().await.unwrap();
+
+        // Newly paired iPad opens its placeholder tab, fires record_view + flush_dirty
+        // BEFORE the first sync_step completes.
+        let mut ipad = PwaEngine::new(MemoryStore::new(), bucket.factory());
+        ipad.setup_vault(&[0x02; 32], Some(code)).await.unwrap();
+        let ph_win: u64 = ipad.workspace_snapshot().unwrap().windows[0]
+            .id
+            .parse()
+            .unwrap();
+        let ph_tab: u64 = ipad.workspace_snapshot().unwrap().windows[0].tabs[0]
+            .id
+            .parse()
+            .unwrap();
+        ipad.open_tab(ph_tab).await.unwrap();
+        ipad.record_view(ph_win, ph_tab, (0, 0), 0, (0.0, 0.0));
+        ipad.flush_dirty().await.unwrap();
+
+        // Sync now: iPad must pull Mac's 1 window and NOT leak the placeholder "Untitled" window!
+        ipad.sync_step().await.unwrap();
+        mac.sync_step().await.unwrap();
+
+        let ipad_snap = ipad.workspace_snapshot().unwrap();
+        let mac_snap = mac.workspace_snapshot().unwrap();
+        assert_eq!(ipad_snap.windows.len(), 1);
+        assert_eq!(mac_snap.windows.len(), 1);
+        assert_eq!(ipad_snap.windows[0].title, "Expensive Tables");
+        assert_eq!(mac_snap.windows[0].title, "Expensive Tables");
+    });
+}
+
 #[hegel::test]
 fn property_multi_device_pwa_convergence_with_faults(tc: TestCase) {
     block_on(async {

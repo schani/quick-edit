@@ -1,4 +1,4 @@
-const CACHE_NAME = 'quick-edit-pwa-v1';
+const CACHE_NAME = 'quick-edit-pwa-v2';
 
 const PRECACHE_URLS = [
   './',

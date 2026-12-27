@@ -24,6 +24,13 @@ impl FetchTransport {
 }
 
 impl HttpTransport for FetchTransport {
+    fn supports_conditional_get(&self) -> bool {
+        // Cloudflare R2 omits `Access-Control-Allow-Origin` on `304 Not Modified` responses,
+        // causing Safari/Chrome to reject conditional `GET head` polls as CORS errors.
+        // Skipping `If-None-Match` also makes `GET` a CORS simple request (1 RTT, no OPTIONS).
+        false
+    }
+
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let init = RequestInit::new();
         init.set_method(match request.method {

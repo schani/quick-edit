@@ -63,13 +63,18 @@ test.describe('QuickEdit iPad PWA (4 - Frame + real WASM + IndexedDB)', () => {
     await page.getByTestId('start-local-btn').click();
     await expect(page.locator('[data-screen="workspace"]')).toBeVisible();
 
-    // Verify 4-Frame exact landscape geometry (136px rail, 44px tab bar, active tile merges into frame).
+    // Verify 4-Frame exact landscape geometry (136px rail, 44px tab bar, sidebar toggle hidden,
+    // and top window tile sits flush with the top tab bar for the L-shaped Frame merge).
     const railWidth = await page.locator('.qe-rail').evaluate((el) => el.getBoundingClientRect().width);
-    const tabBarHeight = await page
-      .locator('.qe-tab-bar')
-      .evaluate((el) => el.getBoundingClientRect().height);
+    const tabBarRect = await page.locator('.qe-tab-bar').evaluate((el) => el.getBoundingClientRect());
+    const firstTileRect = await page
+      .locator('.qe-window-tile')
+      .first()
+      .evaluate((el) => el.getBoundingClientRect());
     expect(Math.round(railWidth)).toBe(136);
-    expect(Math.round(tabBarHeight)).toBe(44);
+    expect(Math.round(tabBarRect.height)).toBe(44);
+    expect(Math.round(firstTileRect.top)).toBe(Math.round(tabBarRect.top));
+    await expect(page.getByTestId('toggle-rail-btn')).toBeHidden();
 
     // Type Markdown with emoji & verify live title + word count + saved transition.
     await page.locator('.cm-content').click();

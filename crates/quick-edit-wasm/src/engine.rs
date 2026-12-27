@@ -687,22 +687,36 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         }
 
         if self.unlocked.as_ref().unwrap().state_dirty {
-            let (sealed_ws, sealed_state) = {
+            let is_placeholder = self.unlocked.as_ref().unwrap().placeholder_window.is_some();
+            if is_placeholder {
+                // Never publish an untouched bootstrap placeholder window into the synced
+                // Loro Workspace CRDT (otherwise pairing a new iPad leaks an empty "Untitled"
+                // window into the bucket alongside real desktop windows).
+                let sealed_state = {
+                    let u = self.unlocked.as_ref().unwrap();
+                    let state_bytes = serde_json::to_vec(&u.state)?;
+                    seal_with(&u.cipher, &state_bytes, b"state")?
+                };
+                self.store.put_meta(META_STATE, &sealed_state).await?;
+                self.unlocked.as_mut().unwrap().state_dirty = false;
+            } else {
+                let (sealed_ws, sealed_state) = {
+                    let u = self.unlocked.as_mut().unwrap();
+                    u.workspace.update(&u.state)?;
+                    let ws_bytes = u.workspace.snapshot()?;
+                    let state_bytes = serde_json::to_vec(&u.state)?;
+                    (
+                        seal_with(&u.cipher, &ws_bytes, b"workspace")?,
+                        seal_with(&u.cipher, &state_bytes, b"state")?,
+                    )
+                };
+                self.store.put_meta(META_WORKSPACE, &sealed_ws).await?;
+                self.store.put_meta(META_STATE, &sealed_state).await?;
                 let u = self.unlocked.as_mut().unwrap();
-                u.workspace.update(&u.state)?;
-                let ws_bytes = u.workspace.snapshot()?;
-                let state_bytes = serde_json::to_vec(&u.state)?;
-                (
-                    seal_with(&u.cipher, &ws_bytes, b"workspace")?,
-                    seal_with(&u.cipher, &state_bytes, b"state")?,
-                )
-            };
-            self.store.put_meta(META_WORKSPACE, &sealed_ws).await?;
-            self.store.put_meta(META_STATE, &sealed_state).await?;
-            let u = self.unlocked.as_mut().unwrap();
-            u.state_dirty = false;
-            if let Some(session) = &mut u.sync {
-                session.changed.insert(DocKey::Workspace);
+                u.state_dirty = false;
+                if let Some(session) = &mut u.sync {
+                    session.changed.insert(DocKey::Workspace);
+                }
             }
         }
         Ok(())
@@ -1005,6 +1019,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         let Some(u) = self.unlocked.as_mut() else {
             return;
         };
+        if u.placeholder_window == Some(window_id) {
+            return;
+        }
         if let Some(tab) = u
             .state
             .window_mut(window_id)

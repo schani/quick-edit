@@ -33,6 +33,19 @@ body {
   padding-right: env(safe-area-inset-right, 0px);
 }
 
+/* Solid opaque top cap prevents iPadOS 26 Liquid Glass scroll-edge blur if safe-area-inset-top > 0 */
+#app::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: env(safe-area-inset-top, 0px);
+  background-color: var(--surface-tab-bar);
+  z-index: 50;
+  pointer-events: none;
+}
+
 /* ================= 4 - Frame Shell ================= */
 
 .qe-shell {
@@ -206,12 +219,12 @@ body {
 }
 
 /* Collapsed rail on narrow Split View / Portrait (< 700px) */
-.qe-rail-toggle {
+.qe-icon-btn.qe-rail-toggle {
   display: none;
 }
 
 @media (max-width: 700px) {
-  .qe-rail-toggle {
+  .qe-icon-btn.qe-rail-toggle {
     display: flex;
   }
 
@@ -267,6 +280,9 @@ body {
 }
 
 .qe-tab-bar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
   display: flex;
   align-items: center;
   height: var(--tab-bar-height);

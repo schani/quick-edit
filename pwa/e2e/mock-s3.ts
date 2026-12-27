@@ -69,6 +69,10 @@ export async function startMockS3Server(bucketName = 'qe-e2e'): Promise<MockS3Se
           return;
         }
         if (req.headers['if-none-match'] === entry.etag) {
+          // Mirror Cloudflare R2's real behavior: omit CORS headers on 304 so E2E catches
+          // any regression if browser FetchTransport ever sends conditional GETs again!
+          res.removeHeader('Access-Control-Allow-Origin');
+          res.removeHeader('Access-Control-Expose-Headers');
           res.writeHead(304, { ETag: entry.etag });
           res.end();
           return;

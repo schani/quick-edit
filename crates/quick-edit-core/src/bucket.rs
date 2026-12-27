@@ -303,6 +303,13 @@ impl std::error::Error for TransportError {}
 /// Implementations MUST NOT follow HTTP 3xx redirects and MUST preserve all `ETag` headers.
 #[allow(async_fn_in_trait)]
 pub trait HttpTransport {
+    /// Whether this transport can safely send `If-None-Match` on `GET` requests.
+    /// Browser `fetch()` disables this because Cloudflare R2 omits `Access-Control-Allow-Origin`
+    /// on `304 Not Modified` responses (and omitting the header avoids CORS preflights on polls).
+    fn supports_conditional_get(&self) -> bool {
+        true
+    }
+
     async fn send(&self, request: HttpRequest) -> std::result::Result<HttpResponse, TransportError>;
 }
 
@@ -1034,7 +1041,8 @@ impl<T: HttpTransport> Remote<T> {
         let object = format!("{}{key}", self.prefix);
         let mut action = actions::GetObject::new(&self.bucket, Some(&self.credentials), &object);
         let mut headers = Vec::new();
-        if let Some(etag) = if_none_match {
+        let send_cond = if_none_match.filter(|_| self.transport.supports_conditional_get());
+        if let Some(etag) = send_cond {
             action.headers_mut().insert("if-none-match", etag);
             headers.push(("if-none-match", etag.to_string()));
         }
@@ -1050,11 +1058,14 @@ impl<T: HttpTransport> Remote<T> {
         match response.status {
             200 => {
                 let etag = validate_etags(&response.etags)?;
+                if send_cond.is_none() && if_none_match == Some(etag.as_str()) {
+                    return Ok(Got::NotModified);
+                }
                 let bytes = open_with(&self.cipher, &response.body, key.as_bytes())
                     .with_context(|| format!("{key} (wrong sync code?)"))?;
                 Ok(Got::Found(bytes, etag))
             }
-            304 if if_none_match.is_some() => Ok(Got::NotModified),
+            304 if send_cond.is_some() => Ok(Got::NotModified),
             404 => {
                 if is_no_such_bucket(&response.body) {
                     Err(HttpStatus(404))
