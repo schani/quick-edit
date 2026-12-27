@@ -1,11 +1,15 @@
 //! Transport- and storage-agnostic PWA engine shared between native property tests
 //! and the `wasm32-unknown-unknown` browser bundle.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
-use futures::channel::mpsc::{self, UnboundedReceiver};
+use futures::{
+    channel::mpsc::{self, UnboundedReceiver},
+    lock::Mutex as AsyncMutex,
+};
 use loro::{ExportMode, LoroDoc, VersionRange, VersionVector};
 use quick_edit_core::{
     bucket::{
@@ -108,7 +112,8 @@ struct OpenDoc {
 }
 
 struct SyncSession<T: HttpTransport> {
-    worker: Worker<T>,
+    session_id: u64,
+    worker: Option<Worker<T>>,
     events: UnboundedReceiver<Event>,
     worker_status: Option<Status>,
     state: SyncState,
@@ -187,7 +192,9 @@ pub struct PwaEngine<S: AsyncStore, F: TransportFactory> {
     store: S,
     transports: F,
     snapshot_after: u64,
-    unlocked: Option<Unlocked<F::Transport>>,
+    unlocked: RefCell<Option<Unlocked<F::Transport>>>,
+    io_lock: AsyncMutex<()>,
+    next_sync_session_id: Cell<u64>,
 }
 
 impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
@@ -196,7 +203,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             store,
             transports,
             snapshot_after: SNAPSHOT_AFTER,
-            unlocked: None,
+            unlocked: RefCell::new(None),
+            io_lock: AsyncMutex::new(()),
+            next_sync_session_id: Cell::new(1),
         }
     }
 
@@ -210,7 +219,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.unlocked.is_some()
+        self.unlocked.borrow().is_some()
     }
 
     /// Returns `true` if a Face ID / WebAuthn PRF-wrapped vault already exists in storage.
@@ -222,10 +231,11 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     /// and binds `sync_code`, seals the vault under the 32-byte WebAuthn PRF `wrapping_key`,
     /// and unlocks the engine.
     pub async fn setup_vault(
-        &mut self,
+        &self,
         wrapping_key: &[u8; 32],
         sync_code: Option<String>,
     ) -> Result<()> {
+        let _guard = self.io_lock.lock().await;
         let parsed_code = sync_code
             .as_deref()
             .map(str::trim)
@@ -240,33 +250,37 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         };
         let sealed = payload.seal(wrapping_key)?;
         self.store.put_meta(META_VAULT, &sealed).await?;
-        self.finish_unlock(payload).await
+        self.finish_unlock_locked(payload).await
     }
 
     /// Unlocks an existing vault using the 32-byte WebAuthn PRF `wrapping_key`.
-    pub async fn unlock(&mut self, wrapping_key: &[u8; 32]) -> Result<()> {
+    pub async fn unlock(&self, wrapping_key: &[u8; 32]) -> Result<()> {
+        let _guard = self.io_lock.lock().await;
         let sealed = self
             .store
             .get_meta(META_VAULT)
             .await?
             .ok_or_else(|| anyhow!("no QuickEdit vault found"))?;
         let payload = VaultPayload::open(wrapping_key, &sealed)?;
-        self.finish_unlock(payload).await
+        self.finish_unlock_locked(payload).await
     }
 
     /// Flushes dirty local data if unlocked, then drops and zeroizes all in-memory secrets
     /// and decrypted note content.
-    pub async fn lock(&mut self) {
-        let _ = self.flush_dirty().await;
-        self.unlocked = None;
+    pub async fn lock(&self) {
+        let _guard = self.io_lock.lock().await;
+        let _ = self.flush_dirty_locked().await;
+        *self.unlocked.borrow_mut() = None;
     }
 
     /// Configures or replaces the S3 sync code, re-sealing the vault under `wrapping_key`.
-    pub async fn join_sync(&mut self, wrapping_key: &[u8; 32], code_str: &str) -> Result<()> {
+    pub async fn join_sync(&self, wrapping_key: &[u8; 32], code_str: &str) -> Result<()> {
+        let _guard = self.io_lock.lock().await;
         let code = SyncCode::parse(code_str)?;
         let encoded = code.encode();
         let local_key = self
             .unlocked
+            .borrow()
             .as_ref()
             .ok_or_else(|| anyhow!("engine is locked"))?
             .local_key;
@@ -276,13 +290,13 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         };
         let sealed = payload.seal(wrapping_key)?;
         self.store.put_meta(META_VAULT, &sealed).await?;
-        if let Some(u) = &mut self.unlocked {
+        if let Some(u) = self.unlocked.borrow_mut().as_mut() {
             u.sync_code_str = Some(encoded);
         }
-        self.start_sync(code).await
+        self.start_sync_locked(code).await
     }
 
-    async fn finish_unlock(&mut self, payload: VaultPayload) -> Result<()> {
+    async fn finish_unlock_locked(&self, payload: VaultPayload) -> Result<()> {
         let cipher = XChaCha20Poly1305::new(&payload.local_key.into());
         let (workspace, mut state, rebuilt) = self.load_workspace_and_state(&cipher).await?;
 
@@ -310,7 +324,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         let active_window = pick_active_window(&state);
         let sync_code_str = payload.sync_code.clone();
 
-        self.unlocked = Some(Unlocked {
+        *self.unlocked.borrow_mut() = Some(Unlocked {
             local_key: payload.local_key,
             cipher,
             state,
@@ -327,7 +341,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         if let Some(code_str) = sync_code_str {
             match SyncCode::parse(&code_str) {
                 Ok(code) => {
-                    if let Err(err) = self.start_sync(code).await {
+                    if let Err(err) = self.start_sync_locked(code).await {
                         log::error!("sync: starting session: {err:#}");
                     }
                 }
@@ -416,18 +430,20 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         Ok(())
     }
 
-    async fn start_sync(&mut self, code: SyncCode) -> Result<()> {
+    async fn start_sync_locked(&self, code: SyncCode) -> Result<()> {
         let bucket = code.bucket_id()?;
-        let cipher = &self
+        let cipher = self
             .unlocked
+            .borrow()
             .as_ref()
             .ok_or_else(|| anyhow!("engine is locked"))?
-            .cipher;
+            .cipher
+            .clone();
         let saved = self
             .store
             .get_meta(META_SYNC)
             .await?
-            .and_then(|sealed| open_with(cipher, &sealed, b"sync").ok())
+            .and_then(|sealed| open_with(&cipher, &sealed, b"sync").ok())
             .and_then(|bytes| serde_json::from_slice::<SyncState>(&bytes).ok())
             .filter(|state| state.bucket == bucket && state.device != 0 && state.epoch != 0);
         let mut state = saved.unwrap_or_else(|| SyncState {
@@ -456,29 +472,35 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             tx,
             self.snapshot_after,
         )?;
-        let u = self.unlocked.as_mut().expect("unlocked");
-        u.sync = Some(SyncSession {
-            worker,
-            events: rx,
-            worker_status: None,
-            state,
-            sent: known.clone(),
-            known,
-            in_flight: VecDeque::new(),
-            changed: HashSet::new(),
-            generation: 0,
-            reached: None,
-            remote_apply_failed: false,
-            active: true,
-        });
-        self.queue_all_docs().await?;
-        self.refresh_closed_titles(&HashSet::new(), &HashMap::new())
+        let session_id = self.next_sync_session_id.get();
+        self.next_sync_session_id.set(session_id.wrapping_add(1).max(1));
+        {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let u = unlocked.as_mut().ok_or_else(|| anyhow!("engine is locked"))?;
+            u.sync = Some(SyncSession {
+                session_id,
+                worker: Some(worker),
+                events: rx,
+                worker_status: None,
+                state,
+                sent: known.clone(),
+                known,
+                in_flight: VecDeque::new(),
+                changed: HashSet::new(),
+                generation: 0,
+                reached: None,
+                remote_apply_failed: false,
+                active: true,
+            });
+        }
+        self.queue_all_docs_locked().await?;
+        self.refresh_closed_titles_locked(&HashSet::new(), &HashMap::new())
             .await;
         Ok(())
     }
 
-    pub fn set_active(&mut self, active: bool) {
-        if let Some(u) = &mut self.unlocked
+    pub fn set_active(&self, active: bool) {
+        if let Some(u) = self.unlocked.borrow_mut().as_mut()
             && let Some(session) = &mut u.sync
         {
             session.active = active;
@@ -486,8 +508,8 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     }
 
     pub fn workspace_snapshot(&self) -> Result<WorkspaceSnapshot> {
-        let u = self
-            .unlocked
+        let unlocked = self.unlocked.borrow();
+        let u = unlocked
             .as_ref()
             .ok_or_else(|| anyhow!("engine is locked"))?;
         let windows = u
@@ -535,20 +557,28 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     }
 
     /// Lazily loads & decrypts `tab_id` from storage into memory (or returns the cached copy).
-    pub async fn open_tab(&mut self, tab_id: TabId) -> Result<OpenedTab> {
-        if self.unlocked.is_none() {
-            anyhow::bail!("engine is locked");
-        }
-        let already_loaded = self.unlocked.as_ref().unwrap().docs.contains_key(&tab_id);
+    pub async fn open_tab(&self, tab_id: TabId) -> Result<OpenedTab> {
+        let _guard = self.io_lock.lock().await;
+        let (already_loaded, fresh, cipher) = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let u = unlocked
+                .as_mut()
+                .ok_or_else(|| anyhow!("engine is locked"))?;
+            let already_loaded = u.docs.contains_key(&tab_id);
+            let fresh = if already_loaded {
+                false
+            } else {
+                u.fresh_tabs.remove(&tab_id)
+            };
+            (already_loaded, fresh, u.cipher.clone())
+        };
         if !already_loaded {
-            let fresh = self.unlocked.as_mut().unwrap().fresh_tabs.remove(&tab_id);
             let note = LoroDoc::new();
             let mut dirty = false;
             if !fresh {
                 let sealed = self.store.get_doc(tab_id).await?;
                 if let Some(sealed) = sealed {
-                    let cipher = &self.unlocked.as_ref().unwrap().cipher;
-                    let bytes = open_with(cipher, &sealed, &doc_aad(tab_id))?;
+                    let bytes = open_with(&cipher, &sealed, &doc_aad(tab_id))?;
                     note.import(&bytes)?;
                 }
             }
@@ -560,7 +590,10 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             }
             let title = title_of(&text);
             let word_count = count_words(&text);
-            let u = self.unlocked.as_mut().unwrap();
+            let mut unlocked = self.unlocked.borrow_mut();
+            let u = unlocked
+                .as_mut()
+                .ok_or_else(|| anyhow!("engine is locked"))?;
             if let Some(tab) = tab_mut(&mut u.state, tab_id)
                 && tab.title != title
             {
@@ -579,7 +612,10 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             );
         }
 
-        let u = self.unlocked.as_ref().unwrap();
+        let unlocked = self.unlocked.borrow();
+        let u = unlocked
+            .as_ref()
+            .ok_or_else(|| anyhow!("engine is locked"))?;
         let doc = u.docs.get(&tab_id).expect("loaded");
         let tab_state = u
             .state
@@ -604,9 +640,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
 
     /// Applies ordered, non-overlapping CodeMirror 6 UTF-16 edits to an already-open tab.
     /// Zero disk/IndexedDB I/O — call [`flush_dirty`] on a 300ms debounce timer.
-    pub fn apply_edits(&mut self, tab_id: TabId, edits: &[Utf16Edit]) -> Result<EditAck> {
-        let u = self
-            .unlocked
+    pub fn apply_edits(&self, tab_id: TabId, edits: &[Utf16Edit]) -> Result<EditAck> {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let u = unlocked
             .as_mut()
             .ok_or_else(|| anyhow!("engine is locked"))?;
         let doc = u
@@ -644,38 +680,50 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
 
     /// Persists all dirty open documents and dirty workspace/state to encrypted storage,
     /// and marks changed keys for upload on the next sync step.
-    pub async fn flush_dirty(&mut self) -> Result<()> {
-        let Some(u) = self.unlocked.as_mut() else {
-            return Ok(());
+    pub async fn flush_dirty(&self) -> Result<()> {
+        let _guard = self.io_lock.lock().await;
+        self.flush_dirty_locked().await
+    }
+
+    async fn flush_dirty_locked(&self) -> Result<()> {
+        let dirty_ids: Vec<TabId> = {
+            let unlocked = self.unlocked.borrow();
+            let Some(u) = unlocked.as_ref() else {
+                return Ok(());
+            };
+            u.docs
+                .iter()
+                .filter_map(|(&id, doc)| doc.dirty.then_some(id))
+                .collect()
         };
-        let dirty_ids: Vec<TabId> = u
-            .docs
-            .iter()
-            .filter_map(|(&id, doc)| doc.dirty.then_some(id))
-            .collect();
 
         for id in dirty_ids {
-            let (has_history, snapshot_opt) = {
-                let u = self.unlocked.as_mut().unwrap();
-                let doc = u.docs.get_mut(&id).unwrap();
+            let (has_history, sealed_opt) = {
+                let mut unlocked = self.unlocked.borrow_mut();
+                let Some(u) = unlocked.as_mut() else {
+                    return Ok(());
+                };
+                let Some(doc) = u.docs.get_mut(&id) else {
+                    continue;
+                };
                 let has_history = !doc.note.oplog_vv().is_empty();
-                let snap = if has_history {
-                    Some(doc.note.export(ExportMode::Snapshot)?)
+                let sealed = if has_history {
+                    let bytes = doc.note.export(ExportMode::Snapshot)?;
+                    Some(seal_with(&u.cipher, &bytes, &doc_aad(id))?)
                 } else {
                     None
                 };
-                (has_history, snap)
+                (has_history, sealed)
             };
-            if let Some(bytes) = snapshot_opt {
-                let sealed = {
-                    let u = self.unlocked.as_ref().unwrap();
-                    seal_with(&u.cipher, &bytes, &doc_aad(id))?
-                };
+            if let Some(sealed) = sealed_opt {
                 self.store.put_doc(id, &sealed).await?;
             } else if !has_history {
                 self.store.delete_doc(id).await?;
             }
-            let u = self.unlocked.as_mut().unwrap();
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return Ok(());
+            };
             if let Some(doc) = u.docs.get_mut(&id) {
                 doc.dirty = false;
             }
@@ -686,35 +734,41 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             }
         }
 
-        if self.unlocked.as_ref().unwrap().state_dirty {
-            let is_placeholder = self.unlocked.as_ref().unwrap().placeholder_window.is_some();
-            if is_placeholder {
+        let state_flush = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return Ok(());
+            };
+            if !u.state_dirty {
+                None
+            } else if u.placeholder_window.is_some() {
                 // Never publish an untouched bootstrap placeholder window into the synced
                 // Loro Workspace CRDT (otherwise pairing a new iPad leaks an empty "Untitled"
                 // window into the bucket alongside real desktop windows).
-                let sealed_state = {
-                    let u = self.unlocked.as_ref().unwrap();
-                    let state_bytes = serde_json::to_vec(&u.state)?;
-                    seal_with(&u.cipher, &state_bytes, b"state")?
-                };
-                self.store.put_meta(META_STATE, &sealed_state).await?;
-                self.unlocked.as_mut().unwrap().state_dirty = false;
+                let state_bytes = serde_json::to_vec(&u.state)?;
+                Some((None, seal_with(&u.cipher, &state_bytes, b"state")?))
             } else {
-                let (sealed_ws, sealed_state) = {
-                    let u = self.unlocked.as_mut().unwrap();
-                    u.workspace.update(&u.state)?;
-                    let ws_bytes = u.workspace.snapshot()?;
-                    let state_bytes = serde_json::to_vec(&u.state)?;
-                    (
-                        seal_with(&u.cipher, &ws_bytes, b"workspace")?,
-                        seal_with(&u.cipher, &state_bytes, b"state")?,
-                    )
-                };
-                self.store.put_meta(META_WORKSPACE, &sealed_ws).await?;
-                self.store.put_meta(META_STATE, &sealed_state).await?;
-                let u = self.unlocked.as_mut().unwrap();
+                u.workspace.update(&u.state)?;
+                let ws_bytes = u.workspace.snapshot()?;
+                let state_bytes = serde_json::to_vec(&u.state)?;
+                Some((
+                    Some(seal_with(&u.cipher, &ws_bytes, b"workspace")?),
+                    seal_with(&u.cipher, &state_bytes, b"state")?,
+                ))
+            }
+        };
+        if let Some((sealed_ws, sealed_state)) = state_flush {
+            let published_ws = sealed_ws.is_some();
+            if let Some(ws) = sealed_ws {
+                self.store.put_meta(META_WORKSPACE, &ws).await?;
+            }
+            self.store.put_meta(META_STATE, &sealed_state).await?;
+            let mut unlocked = self.unlocked.borrow_mut();
+            if let Some(u) = unlocked.as_mut() {
                 u.state_dirty = false;
-                if let Some(session) = &mut u.sync {
+                if published_ws
+                    && let Some(session) = &mut u.sync
+                {
                     session.changed.insert(DocKey::Workspace);
                 }
             }
@@ -722,9 +776,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         Ok(())
     }
 
-    pub fn new_window(&mut self) -> Result<WindowId> {
-        let u = self
-            .unlocked
+    pub fn new_window(&self) -> Result<WindowId> {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let u = unlocked
             .as_mut()
             .ok_or_else(|| anyhow!("engine is locked"))?;
         let id = new_id();
@@ -749,9 +803,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         Ok(id)
     }
 
-    pub fn select_window(&mut self, window_id: WindowId) -> Result<()> {
-        let u = self
-            .unlocked
+    pub fn select_window(&self, window_id: WindowId) -> Result<()> {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let u = unlocked
             .as_mut()
             .ok_or_else(|| anyhow!("engine is locked"))?;
         if u.state.window(window_id).is_none() {
@@ -768,9 +822,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         Ok(())
     }
 
-    pub fn new_tab(&mut self, window_id: WindowId) -> Result<TabId> {
-        let u = self
-            .unlocked
+    pub fn new_tab(&self, window_id: WindowId) -> Result<TabId> {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let u = unlocked
             .as_mut()
             .ok_or_else(|| anyhow!("engine is locked"))?;
         let id = new_id();
@@ -795,9 +849,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         Ok(id)
     }
 
-    pub fn select_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Result<()> {
-        let u = self
-            .unlocked
+    pub fn select_tab(&self, window_id: WindowId, tab_id: TabId) -> Result<()> {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let u = unlocked
             .as_mut()
             .ok_or_else(|| anyhow!("engine is locked"))?;
         let window = u
@@ -814,10 +868,11 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         Ok(())
     }
 
-    pub async fn close_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Result<()> {
+    pub async fn close_tab(&self, window_id: WindowId, tab_id: TabId) -> Result<()> {
+        let _guard = self.io_lock.lock().await;
         let empty_window = {
-            let u = self
-                .unlocked
+            let mut unlocked = self.unlocked.borrow_mut();
+            let u = unlocked
                 .as_mut()
                 .ok_or_else(|| anyhow!("engine is locked"))?;
             let Some(window) = u.state.window_mut(window_id) else {
@@ -834,19 +889,22 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             window.tabs.is_empty()
         };
 
-        self.archive_tab_doc(tab_id).await?;
+        self.archive_tab_doc_locked(tab_id).await?;
         if empty_window {
             let _ = self.new_tab(window_id);
         }
-        self.unlocked.as_mut().unwrap().state_dirty = true;
+        if let Some(u) = self.unlocked.borrow_mut().as_mut() {
+            u.state_dirty = true;
+        }
         Ok(())
     }
 
-    pub async fn close_window(&mut self, window_id: WindowId) -> Result<()> {
-        self.flush_dirty().await?;
+    pub async fn close_window(&self, window_id: WindowId) -> Result<()> {
+        let _guard = self.io_lock.lock().await;
+        self.flush_dirty_locked().await?;
         let tab_ids: Vec<TabId> = {
-            let u = self
-                .unlocked
+            let unlocked = self.unlocked.borrow();
+            let u = unlocked
                 .as_ref()
                 .ok_or_else(|| anyhow!("engine is locked"))?;
             let Some(window) = u.state.window(window_id) else {
@@ -867,56 +925,75 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         }
 
         {
-            let u = self.unlocked.as_mut().unwrap();
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return Ok(());
+            };
             for &id in &tab_ids {
                 u.docs.remove(&id);
             }
         }
         if discard {
             for (id, has_history) in empty_tabs {
-                self.unlocked.as_mut().unwrap().fresh_tabs.remove(&id);
+                if let Some(u) = self.unlocked.borrow_mut().as_mut() {
+                    u.fresh_tabs.remove(&id);
+                }
                 if has_history {
                     let _ = self.store.archive_doc(id).await;
                 } else {
                     let _ = self.store.delete_doc(id).await;
                 }
             }
-            let u = self.unlocked.as_mut().unwrap();
-            u.state.windows.retain(|w| w.id != window_id);
-        } else if let Some(w) = self.unlocked.as_mut().unwrap().state.window_mut(window_id) {
+            if let Some(u) = self.unlocked.borrow_mut().as_mut() {
+                if u.placeholder_window == Some(window_id) {
+                    u.placeholder_window = None;
+                }
+                u.state.windows.retain(|w| w.id != window_id);
+            }
+        } else if let Some(w) = self
+            .unlocked
+            .borrow_mut()
+            .as_mut()
+            .and_then(|u| u.state.window_mut(window_id))
+        {
             w.open = false;
         }
 
-        let u = self.unlocked.as_mut().unwrap();
-        if u.state.windows.is_empty() {
-            let wid = new_id();
-            let tid = new_id();
-            u.state.windows.push(WindowState {
-                id: wid,
-                tabs: vec![TabState {
-                    id: tid,
-                    ..Default::default()
-                }],
-                active_tab: tid,
-                open: true,
-                bounds: None,
-                last_activated: u.state.activation_counter.saturating_add(1),
-            });
-            u.fresh_tabs.insert(tid);
+        {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return Ok(());
+            };
+            if u.state.windows.is_empty() {
+                let wid = new_id();
+                let tid = new_id();
+                u.state.windows.push(WindowState {
+                    id: wid,
+                    tabs: vec![TabState {
+                        id: tid,
+                        ..Default::default()
+                    }],
+                    active_tab: tid,
+                    open: true,
+                    bounds: None,
+                    last_activated: u.state.activation_counter.saturating_add(1),
+                });
+                u.fresh_tabs.insert(tid);
+            }
+            u.active_window = pick_active_window(&u.state);
+            u.state_dirty = true;
         }
-        u.active_window = pick_active_window(&u.state);
-        u.state_dirty = true;
-        self.flush_dirty().await
+        self.flush_dirty_locked().await
     }
 
     pub fn reorder_tab(
-        &mut self,
+        &self,
         window_id: WindowId,
         tab_id: TabId,
         insert_at: usize,
     ) -> Result<()> {
-        let u = self
-            .unlocked
+        let mut unlocked = self.unlocked.borrow_mut();
+        let u = unlocked
             .as_mut()
             .ok_or_else(|| anyhow!("engine is locked"))?;
         let window = u
@@ -941,22 +1018,23 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     }
 
     pub fn move_tab_to(
-        &mut self,
+        &self,
         tab_id: TabId,
         target: MoveTarget,
         insert_at: Option<usize>,
     ) -> Result<WindowId> {
-        let u = self
-            .unlocked
-            .as_mut()
-            .ok_or_else(|| anyhow!("engine is locked"))?;
-        let source = u
-            .state
-            .windows
-            .iter()
-            .find(|w| w.tab(tab_id).is_some())
-            .map(|w| w.id)
-            .ok_or_else(|| anyhow!("no such tab"))?;
+        let source = {
+            let unlocked = self.unlocked.borrow();
+            let u = unlocked
+                .as_ref()
+                .ok_or_else(|| anyhow!("engine is locked"))?;
+            u.state
+                .windows
+                .iter()
+                .find(|w| w.tab(tab_id).is_some())
+                .map(|w| w.id)
+                .ok_or_else(|| anyhow!("no such tab"))?
+        };
         let target_id = match target {
             MoveTarget::Window(id) if id == source => {
                 if let Some(index) = insert_at {
@@ -965,7 +1043,13 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                 return Ok(source);
             }
             MoveTarget::Window(id) => {
-                if u.state.window(id).is_none() {
+                if self
+                    .unlocked
+                    .borrow()
+                    .as_ref()
+                    .and_then(|u| u.state.window(id))
+                    .is_none()
+                {
                     anyhow::bail!("no such window");
                 }
                 id
@@ -973,7 +1057,8 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             MoveTarget::NewWindow => self.new_window()?,
         };
 
-        let u = self.unlocked.as_mut().unwrap();
+        let mut unlocked = self.unlocked.borrow_mut();
+        let u = unlocked.as_mut().expect("unlocked");
         let source_window = u.state.window_mut(source).expect("source");
         let index = source_window.tab_index(tab_id).expect("tab");
         let tab = source_window.tabs.remove(index);
@@ -1009,14 +1094,15 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     }
 
     pub fn record_view(
-        &mut self,
+        &self,
         window_id: WindowId,
         tab_id: TabId,
         selection: (usize, usize),
         scroll_row: u32,
         scroll_offset: (f64, f64),
     ) {
-        let Some(u) = self.unlocked.as_mut() else {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let Some(u) = unlocked.as_mut() else {
             return;
         };
         if u.placeholder_window == Some(window_id) {
@@ -1045,19 +1131,24 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         }
     }
 
-    async fn archive_tab_doc(&mut self, tab_id: TabId) -> Result<()> {
+    async fn archive_tab_doc_locked(&self, tab_id: TabId) -> Result<()> {
         // Flush if open & dirty first so history is saved before archiving.
-        let mut was_dirty = false;
-        if let Some(u) = self.unlocked.as_ref()
-            && u.docs.get(&tab_id).is_some_and(|d| d.dirty)
-        {
-            was_dirty = true;
-        }
+        let was_dirty = self
+            .unlocked
+            .borrow()
+            .as_ref()
+            .and_then(|u| u.docs.get(&tab_id))
+            .is_some_and(|d| d.dirty);
         if was_dirty {
-            self.flush_dirty().await?;
+            self.flush_dirty_locked().await?;
         }
-        let fresh = self.unlocked.as_mut().unwrap().fresh_tabs.remove(&tab_id);
-        let removed = self.unlocked.as_mut().unwrap().docs.remove(&tab_id);
+        let (fresh, removed) = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return Ok(());
+            };
+            (u.fresh_tabs.remove(&tab_id), u.docs.remove(&tab_id))
+        };
         let (is_empty, has_history) = match removed {
             Some(doc) => (doc.text.is_empty(), !doc.note.oplog_vv().is_empty()),
             None if fresh => (true, false),
@@ -1072,31 +1163,36 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             return Ok(());
         }
         let _ = self.store.archive_doc(tab_id).await;
-        let u = self.unlocked.as_mut().unwrap();
-        u.state.archived.retain(|t| t.id != tab_id);
-        u.state.archived.push(ArchivedTab {
-            id: tab_id,
-            archived_at: now(),
-        });
+        if let Some(u) = self.unlocked.borrow_mut().as_mut() {
+            u.state.archived.retain(|t| t.id != tab_id);
+            u.state.archived.push(ArchivedTab {
+                id: tab_id,
+                archived_at: now(),
+            });
+        }
         Ok(())
     }
 
     async fn inspect_doc_status(&self, id: TabId) -> (bool, bool) {
-        let Some(u) = self.unlocked.as_ref() else {
-            return (false, true);
+        let cipher = {
+            let unlocked = self.unlocked.borrow();
+            let Some(u) = unlocked.as_ref() else {
+                return (false, true);
+            };
+            if let Some(doc) = u.docs.get(&id) {
+                return (doc.text.is_empty(), !doc.note.oplog_vv().is_empty());
+            }
+            if u.fresh_tabs.contains(&id) {
+                return (true, false);
+            }
+            u.cipher.clone()
         };
-        if let Some(doc) = u.docs.get(&id) {
-            return (doc.text.is_empty(), !doc.note.oplog_vv().is_empty());
-        }
-        if u.fresh_tabs.contains(&id) {
-            return (true, false);
-        }
         let sealed = match self.store.get_doc(id).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return (true, false),
             Err(_) => return (false, true),
         };
-        let Ok(bytes) = open_with(&u.cipher, &sealed, &doc_aad(id)) else {
+        let Ok(bytes) = open_with(&cipher, &sealed, &doc_aad(id)) else {
             return (false, true);
         };
         let doc = LoroDoc::new();
@@ -1106,9 +1202,12 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         (doc.get_text(TEXT).is_empty(), !doc.oplog_vv().is_empty())
     }
 
-    async fn queue_all_docs(&mut self) -> Result<()> {
-        let (open_ids, sent_snapshot) = {
-            let u = self.unlocked.as_mut().unwrap();
+    async fn queue_all_docs_locked(&self) -> Result<()> {
+        let (open_ids, sent_snapshot, cipher) = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return Ok(());
+            };
             let open_ids: HashSet<u64> = u.docs.keys().copied().collect();
             let Some(session) = &mut u.sync else {
                 return Ok(());
@@ -1117,7 +1216,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             for &id in &open_ids {
                 session.changed.insert(DocKey::Note(id));
             }
-            (open_ids, session.sent.clone())
+            (open_ids, session.sent.clone(), u.cipher.clone())
         };
 
         let all_ids = self.store.list_doc_ids().await?;
@@ -1129,8 +1228,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             let Ok(Some(sealed)) = self.store.get_doc(id).await else {
                 continue;
             };
-            let cipher = &self.unlocked.as_ref().unwrap().cipher;
-            let Ok(bytes) = open_with(cipher, &sealed, &doc_aad(id)) else {
+            let Ok(bytes) = open_with(&cipher, &sealed, &doc_aad(id)) else {
                 continue;
             };
             let doc = LoroDoc::new();
@@ -1145,7 +1243,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                 unsynced.push(id);
             }
         }
-        if let Some(u) = self.unlocked.as_mut()
+        if let Some(u) = self.unlocked.borrow_mut().as_mut()
             && let Some(session) = &mut u.sync
         {
             for id in unsynced {
@@ -1156,26 +1254,35 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
     }
 
     async fn load_loro_doc(&self, key: DocKey) -> Result<LoroDoc> {
-        let u = self.unlocked.as_ref().unwrap();
-        Ok(match key {
-            DocKey::Workspace => u.workspace.doc().clone(),
-            DocKey::Note(id) => match u.docs.get(&id) {
-                Some(doc) => doc.note.clone(),
-                None => {
-                    let doc = LoroDoc::new();
-                    if let Some(sealed) = self.store.get_doc(id).await? {
-                        let bytes = open_with(&u.cipher, &sealed, &doc_aad(id))?;
-                        doc.import(&bytes)?;
-                    }
-                    doc
-                }
-            },
-        })
+        let (doc_opt, cipher) = {
+            let unlocked = self.unlocked.borrow();
+            let u = unlocked
+                .as_ref()
+                .ok_or_else(|| anyhow!("engine is locked"))?;
+            let doc_opt = match key {
+                DocKey::Workspace => Some(u.workspace.doc().clone()),
+                DocKey::Note(id) => u.docs.get(&id).map(|doc| doc.note.clone()),
+            };
+            (doc_opt, u.cipher.clone())
+        };
+        if let Some(doc) = doc_opt {
+            return Ok(doc);
+        }
+        let DocKey::Note(id) = key else {
+            unreachable!();
+        };
+        let doc = LoroDoc::new();
+        if let Some(sealed) = self.store.get_doc(id).await? {
+            let bytes = open_with(&cipher, &sealed, &doc_aad(id))?;
+            doc.import(&bytes)?;
+        }
+        Ok(doc)
     }
 
-    async fn prepare_uploads(&mut self) -> Result<()> {
+    async fn prepare_uploads_locked(&self) -> Result<()> {
         let changed: Vec<DocKey> = {
-            let Some(u) = self.unlocked.as_mut() else {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
                 return Ok(());
             };
             let Some(session) = &mut u.sync else {
@@ -1196,7 +1303,10 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                     continue;
                 }
             };
-            let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(session) = unlocked.as_mut().and_then(|u| u.sync.as_mut()) else {
+                return Ok(());
+            };
             let from = session.sent.get(&key).cloned().unwrap_or_default();
             let to = doc.oplog_vv();
             if from.includes_vv(&to) {
@@ -1212,64 +1322,132 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             }
         }
         if !batch.0.is_empty() {
-            let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
-            let generation = session.generation;
-            session.in_flight.push_back(versions);
-            session
-                .worker
-                .push_command(Command::Upload { batch, generation });
+            let mut unlocked = self.unlocked.borrow_mut();
+            if let Some(session) = unlocked.as_mut().and_then(|u| u.sync.as_mut())
+                && let Some(worker) = session.worker.as_mut()
+            {
+                let generation = session.generation;
+                session.in_flight.push_back(versions);
+                worker.push_command(Command::Upload { batch, generation });
+            }
         }
         Ok(())
     }
 
     /// Runs one full sync round-trip: flushes dirty docs, enqueues incremental uploads,
-    /// executes one `Worker::step_async()`, and applies all remote batches and compaction requests.
-    pub async fn sync_step(&mut self) -> Result<SyncStepReport> {
-        if self.unlocked.is_none() {
-            anyhow::bail!("engine is locked");
-        }
-        if self.unlocked.as_ref().unwrap().sync.is_none() {
+    /// executes one `Worker::step_async()` **without holding any lock or RefCell borrow**
+    /// (so typing, tab switches, and closing windows never contend with network I/O),
+    /// and applies all remote batches and compaction requests.
+    pub async fn sync_step(&self) -> Result<SyncStepReport> {
+        let taken = {
+            let _guard = self.io_lock.lock().await;
+            {
+                let unlocked = self.unlocked.borrow();
+                let u = unlocked
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("engine is locked"))?;
+                let Some(session) = &u.sync else {
+                    return Ok(SyncStepReport {
+                        status: SyncStatus::Connecting,
+                        structure_changed: false,
+                        remote_edits: Vec::new(),
+                        next_poll_ms: BACKGROUND_POLL.as_millis() as u32,
+                    });
+                };
+                if session.worker.is_none() {
+                    // Another sync_step is already awaiting network I/O.
+                    return Ok(SyncStepReport {
+                        status: session.status(),
+                        structure_changed: false,
+                        remote_edits: Vec::new(),
+                        next_poll_ms: FOREGROUND_POLL.as_millis() as u32,
+                    });
+                }
+            }
+
+            self.flush_dirty_locked().await?;
+            self.prepare_uploads_locked().await?;
+
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(session) = unlocked.as_mut().and_then(|u| u.sync.as_mut()) else {
+                return Ok(SyncStepReport {
+                    status: SyncStatus::Connecting,
+                    structure_changed: false,
+                    remote_edits: Vec::new(),
+                    next_poll_ms: BACKGROUND_POLL.as_millis() as u32,
+                });
+            };
+            session
+                .worker
+                .take()
+                .map(|w| (session.session_id, w, session.worker_status.take()))
+        };
+
+        let Some((session_id, mut worker, mut worker_status)) = taken else {
             return Ok(SyncStepReport {
                 status: SyncStatus::Connecting,
                 structure_changed: false,
                 remote_edits: Vec::new(),
-                next_poll_ms: BACKGROUND_POLL.as_millis() as u32,
+                next_poll_ms: FOREGROUND_POLL.as_millis() as u32,
             });
-        }
-
-        self.flush_dirty().await?;
-        self.prepare_uploads().await?;
-
-        let worker_status = {
-            let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
-            session.worker.step_async(&mut session.worker_status).await
         };
 
-        let mut drained = Vec::new();
-        {
-            let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
+        // Network I/O runs completely unlocked so UI edits & actions never block or alias.
+        let step_status = worker.step_async(&mut worker_status).await;
+
+        let _guard = self.io_lock.lock().await;
+        let drained = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(session) = unlocked
+                .as_mut()
+                .and_then(|u| u.sync.as_mut())
+                .filter(|s| s.session_id == session_id)
+            else {
+                // Engine was locked or switched to a different sync session while in flight.
+                return Ok(SyncStepReport {
+                    status: SyncStatus::Connecting,
+                    structure_changed: false,
+                    remote_edits: Vec::new(),
+                    next_poll_ms: BACKGROUND_POLL.as_millis() as u32,
+                });
+            };
+            session.worker = Some(worker);
+            session.worker_status = worker_status;
+            let mut drained = Vec::new();
             while let Ok(ev) = session.events.try_recv() {
                 drained.push(ev);
             }
-        }
+            drained
+        };
 
         let mut structure_changed = false;
         let mut remote_edits = Vec::new();
         for event in drained {
             match event {
                 Event::Uploaded { seq, epoch } => {
-                    let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
-                    let batch = session.in_flight.pop_front().unwrap_or_default();
-                    for (key, vv) in batch {
-                        session.known.entry(key).or_default().merge(&vv);
+                    {
+                        let mut unlocked = self.unlocked.borrow_mut();
+                        let Some(session) = unlocked.as_mut().and_then(|u| u.sync.as_mut()) else {
+                            break;
+                        };
+                        let batch = session.in_flight.pop_front().unwrap_or_default();
+                        for (key, vv) in batch {
+                            session.known.entry(key).or_default().merge(&vv);
+                        }
+                        session.state.uploaded = seq;
+                        session.state.epoch = epoch;
                     }
-                    session.state.uploaded = seq;
-                    session.state.epoch = epoch;
-                    self.save_sync_state().await;
+                    self.save_sync_state_locked().await;
                 }
                 Event::UploadDropped => {
-                    let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
-                    session.in_flight.pop_front();
+                    if let Some(session) = self
+                        .unlocked
+                        .borrow_mut()
+                        .as_mut()
+                        .and_then(|u| u.sync.as_mut())
+                    {
+                        session.in_flight.pop_front();
+                    }
                 }
                 Event::Remote {
                     batches,
@@ -1278,7 +1456,10 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                     generation,
                 } => {
                     let wiped = {
-                        let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
+                        let mut unlocked = self.unlocked.borrow_mut();
+                        let Some(session) = unlocked.as_mut().and_then(|u| u.sync.as_mut()) else {
+                            break;
+                        };
                         let wiped = generation != session.generation;
                         if wiped {
                             session.reset_for_wipe(epoch, 0, generation);
@@ -1288,43 +1469,69 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                         wiped
                     };
                     if batches.is_empty() {
-                        let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
-                        if !session.remote_apply_failed {
-                            session.state.seen = seen;
-                        } else {
-                            session
-                                .state
-                                .seen
-                                .retain(|d, s| seen.get(d).is_some_and(|&n| *s <= n));
+                        if let Some(session) = self
+                            .unlocked
+                            .borrow_mut()
+                            .as_mut()
+                            .and_then(|u| u.sync.as_mut())
+                        {
+                            if !session.remote_apply_failed {
+                                session.state.seen = seen;
+                            } else {
+                                session
+                                    .state
+                                    .seen
+                                    .retain(|d, s| seen.get(d).is_some_and(|&n| *s <= n));
+                            }
                         }
                     } else {
-                        let (applied, changed_ws, diffs) = self.apply_remote(batches).await;
+                        let (applied, changed_ws, diffs) = self.apply_remote_locked(batches).await;
                         structure_changed |= changed_ws;
                         remote_edits.extend(diffs);
-                        let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
-                        if !applied {
-                            session.remote_apply_failed = true;
-                        } else if !session.remote_apply_failed {
-                            session.state.seen = seen;
+                        if let Some(session) = self
+                            .unlocked
+                            .borrow_mut()
+                            .as_mut()
+                            .and_then(|u| u.sync.as_mut())
+                        {
+                            if !applied {
+                                session.remote_apply_failed = true;
+                            } else if !session.remote_apply_failed {
+                                session.state.seen = seen;
+                            }
                         }
                     }
                     if wiped {
-                        let _ = self.queue_all_docs().await;
+                        let _ = self.queue_all_docs_locked().await;
                     }
-                    self.save_sync_state().await;
+                    self.save_sync_state_locked().await;
                 }
                 Event::WantSnapshot => {
-                    self.send_snapshot().await;
+                    self.send_snapshot_locked().await;
                 }
                 Event::Status(st) => {
-                    let session = self.unlocked.as_mut().unwrap().sync.as_mut().unwrap();
-                    session.reached = Some(st);
+                    if let Some(session) = self
+                        .unlocked
+                        .borrow_mut()
+                        .as_mut()
+                        .and_then(|u| u.sync.as_mut())
+                    {
+                        session.reached = Some(st);
+                    }
                 }
             }
         }
 
-        let session = self.unlocked.as_ref().unwrap().sync.as_ref().unwrap();
-        let next_poll = match (worker_status, session.active) {
+        let unlocked = self.unlocked.borrow();
+        let Some(session) = unlocked.as_ref().and_then(|u| u.sync.as_ref()) else {
+            return Ok(SyncStepReport {
+                status: SyncStatus::Connecting,
+                structure_changed,
+                remote_edits,
+                next_poll_ms: BACKGROUND_POLL.as_millis() as u32,
+            });
+        };
+        let next_poll = match (step_status, session.active) {
             (Status::Reached, true) => FOREGROUND_POLL,
             (Status::Reached, false) => BACKGROUND_POLL,
             _ => RETRY,
@@ -1337,9 +1544,12 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         })
     }
 
-    async fn save_sync_state(&mut self) {
+    async fn save_sync_state_locked(&self) {
         let sealed = {
-            let u = self.unlocked.as_mut().unwrap();
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return;
+            };
             let Some(session) = &mut u.sync else {
                 return;
             };
@@ -1362,8 +1572,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         }
     }
 
-    fn note_received(&mut self, key: DocKey, range: &VersionRange) {
-        let Some(session) = self.unlocked.as_mut().and_then(|u| u.sync.as_mut()) else {
+    fn note_received(&self, key: DocKey, range: &VersionRange) {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let Some(session) = unlocked.as_mut().and_then(|u| u.sync.as_mut()) else {
             return;
         };
         record_received_range(session.known.entry(key).or_default(), range);
@@ -1373,7 +1584,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         }
     }
 
-    async fn apply_remote(&mut self, batches: Vec<Batch>) -> (bool, bool, Vec<RemoteTabDiff>) {
+    async fn apply_remote_locked(&self, batches: Vec<Batch>) -> (bool, bool, Vec<RemoteTabDiff>) {
         let mut all_ok = true;
         let mut structure_changed = false;
         let mut diffs = Vec::new();
@@ -1390,13 +1601,21 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         let mut closed_titles: HashMap<u64, String> = HashMap::new();
 
         for (id, updates) in notes {
-            let is_open = self.unlocked.as_ref().unwrap().docs.contains_key(&id);
+            let is_open = self
+                .unlocked
+                .borrow()
+                .as_ref()
+                .is_some_and(|u| u.docs.contains_key(&id));
             if is_open {
-                match self.apply_remote_to_open_doc(id, &updates).await {
+                match self.apply_remote_to_open_doc_locked(id, &updates).await {
                     Ok((range, has_pending, needs_sync, diff, title_changed)) => {
                         self.note_received(DocKey::Note(id), &range);
                         if needs_sync
-                            && let Some(session) = &mut self.unlocked.as_mut().unwrap().sync
+                            && let Some(session) = self
+                                .unlocked
+                                .borrow_mut()
+                                .as_mut()
+                                .and_then(|u| u.sync.as_mut())
                         {
                             session.changed.insert(DocKey::Note(id));
                         }
@@ -1418,8 +1637,10 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             } else {
                 match self.apply_remote_to_stored_doc(id, &updates).await {
                     Ok((range, has_pending, has_history, title)) => {
-                        if has_history {
-                            self.unlocked.as_mut().unwrap().fresh_tabs.remove(&id);
+                        if has_history
+                            && let Some(u) = self.unlocked.borrow_mut().as_mut()
+                        {
+                            u.fresh_tabs.remove(&id);
                         }
                         closed_titles.insert(id, title);
                         self.note_received(DocKey::Note(id), &range);
@@ -1436,7 +1657,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         }
 
         if !workspace_updates.is_empty() {
-            match self.apply_remote_workspace(&workspace_updates).await {
+            match self.apply_remote_workspace_locked(&workspace_updates).await {
                 Ok(has_pending) => {
                     structure_changed = true;
                     if has_pending {
@@ -1452,32 +1673,41 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
 
         let live: HashSet<u64> = self
             .unlocked
+            .borrow()
             .as_ref()
-            .unwrap()
-            .state
-            .windows
-            .iter()
-            .flat_map(|w| w.tabs.iter().map(|t| t.id))
-            .collect();
+            .map(|u| {
+                u.state
+                    .windows
+                    .iter()
+                    .flat_map(|w| w.tabs.iter().map(|t| t.id))
+                    .collect()
+            })
+            .unwrap_or_default();
         for &id in &notes_seen {
             if !live.contains(&id) {
                 let _ = self.store.archive_doc(id).await;
             }
         }
 
-        if self.refresh_closed_titles(&notes_seen, &closed_titles).await {
+        if self
+            .refresh_closed_titles_locked(&notes_seen, &closed_titles)
+            .await
+        {
             structure_changed = true;
         }
         (all_ok, structure_changed, diffs)
     }
 
-    async fn apply_remote_to_open_doc(
-        &mut self,
+    async fn apply_remote_to_open_doc_locked(
+        &self,
         id: TabId,
         updates: &[Vec<u8>],
     ) -> Result<(VersionRange, bool, bool, Option<RemoteTabDiff>, bool)> {
-        let (range, has_pending, needs_sync, diff, title_changed, snap_opt) = {
-            let u = self.unlocked.as_mut().unwrap();
+        let (range, has_pending, needs_sync, diff, title_changed, sealed_opt) = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let u = unlocked
+                .as_mut()
+                .ok_or_else(|| anyhow!("engine is locked"))?;
             let doc = u.docs.get_mut(&id).expect("open doc");
             let mut needs_sync = doc.dirty;
             let before = doc.note.state_frontiers();
@@ -1509,8 +1739,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                 tab.title = new_title;
             }
 
-            let snap_opt = if !doc.note.oplog_vv().is_empty() {
-                Some(doc.note.export(ExportMode::Snapshot)?)
+            let sealed_opt = if !doc.note.oplog_vv().is_empty() {
+                let bytes = doc.note.export(ExportMode::Snapshot)?;
+                Some(seal_with(&u.cipher, &bytes, &doc_aad(id))?)
             } else {
                 None
             };
@@ -1527,14 +1758,17 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             } else {
                 None
             };
-            (status.success, has_pending, needs_sync, diff, title_changed, snap_opt)
+            (
+                status.success,
+                has_pending,
+                needs_sync,
+                diff,
+                title_changed,
+                sealed_opt,
+            )
         };
 
-        if let Some(bytes) = snap_opt {
-            let sealed = {
-                let u = self.unlocked.as_ref().unwrap();
-                seal_with(&u.cipher, &bytes, &doc_aad(id))?
-            };
+        if let Some(sealed) = sealed_opt {
             self.store.put_doc(id, &sealed).await?;
         }
         Ok((range, has_pending, needs_sync, diff, title_changed))
@@ -1545,10 +1779,16 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         id: TabId,
         updates: &[Vec<u8>],
     ) -> Result<(VersionRange, bool, bool, String)> {
-        let u = self.unlocked.as_ref().unwrap();
+        let cipher = self
+            .unlocked
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| anyhow!("engine is locked"))?
+            .cipher
+            .clone();
         let doc = LoroDoc::new();
         if let Some(sealed) = self.store.get_doc(id).await? {
-            let bytes = open_with(&u.cipher, &sealed, &doc_aad(id))?;
+            let bytes = open_with(&cipher, &sealed, &doc_aad(id))?;
             doc.import(&bytes)?;
         }
         let status = doc.import_batch(updates)?;
@@ -1556,16 +1796,19 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         let has_history = !doc.oplog_vv().is_empty();
         if has_history {
             let snap = doc.export(ExportMode::Snapshot)?;
-            let sealed = seal_with(&u.cipher, &snap, &doc_aad(id))?;
+            let sealed = seal_with(&cipher, &snap, &doc_aad(id))?;
             self.store.put_doc(id, &sealed).await?;
         }
         let title = title_of(&doc.get_text(TEXT).to_string());
         Ok((status.success, has_pending, has_history, title))
     }
 
-    async fn apply_remote_workspace(&mut self, updates: &[Vec<u8>]) -> Result<bool> {
+    async fn apply_remote_workspace_locked(&self, updates: &[Vec<u8>]) -> Result<bool> {
         let (prev_window_ids, prev_live, prev_archived, had_local_edits, range, has_pending) = {
-            let u = self.unlocked.as_mut().unwrap();
+            let mut unlocked = self.unlocked.borrow_mut();
+            let u = unlocked
+                .as_mut()
+                .ok_or_else(|| anyhow!("engine is locked"))?;
             let had_local_edits = u.state_dirty && u.placeholder_window.is_none();
             if had_local_edits {
                 u.workspace.update(&u.state)?;
@@ -1593,7 +1836,10 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         self.note_received(DocKey::Workspace, &range);
 
         let (live, archived, gone_open, sealed_ws, sealed_state) = {
-            let u = self.unlocked.as_mut().unwrap();
+            let mut unlocked = self.unlocked.borrow_mut();
+            let u = unlocked
+                .as_mut()
+                .ok_or_else(|| anyhow!("engine is locked"))?;
             let prev_active = u.active_window;
             let was_placeholder = u.placeholder_window.take();
             let local = std::mem::take(&mut u.state);
@@ -1672,7 +1918,12 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
 
         for (id, sealed) in gone_open {
             let _ = self.store.put_doc(id, &sealed).await;
-            if let Some(session) = &mut self.unlocked.as_mut().unwrap().sync {
+            if let Some(session) = self
+                .unlocked
+                .borrow_mut()
+                .as_mut()
+                .and_then(|u| u.sync.as_mut())
+            {
                 session.changed.insert(DocKey::Note(id));
             }
         }
@@ -1701,13 +1952,16 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
         Ok(has_pending)
     }
 
-    async fn refresh_closed_titles(
-        &mut self,
+    async fn refresh_closed_titles_locked(
+        &self,
         changed: &HashSet<u64>,
         known_titles: &HashMap<u64, String>,
     ) -> bool {
         let stale: Vec<u64> = {
-            let u = self.unlocked.as_ref().unwrap();
+            let unlocked = self.unlocked.borrow();
+            let Some(u) = unlocked.as_ref() else {
+                return false;
+            };
             u.state
                 .windows
                 .iter()
@@ -1726,31 +1980,37 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                     Err(_) => continue,
                 },
             };
-            let u = self.unlocked.as_mut().unwrap();
-            if let Some(tab) = tab_mut(&mut u.state, id)
+            if let Some(u) = self.unlocked.borrow_mut().as_mut()
+                && let Some(tab) = tab_mut(&mut u.state, id)
                 && tab.title != title
             {
                 tab.title = title;
                 renamed = true;
             }
         }
-        if renamed {
-            self.unlocked.as_mut().unwrap().state_dirty = true;
+        if renamed
+            && let Some(u) = self.unlocked.borrow_mut().as_mut()
+        {
+            u.state_dirty = true;
         }
         renamed
     }
 
-    async fn send_snapshot(&mut self) {
-        let (generation, covers, epoch, open_ids, mut entries) = {
-            let u = self.unlocked.as_mut().unwrap();
+    async fn send_snapshot_locked(&self) {
+        let (generation, covers, epoch, open_ids, mut entries, cipher) = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            let Some(u) = unlocked.as_mut() else {
+                return;
+            };
+            let cipher = u.cipher.clone();
             let Some(session) = &mut u.sync else {
                 return;
             };
             let generation = session.generation;
             if session.remote_apply_failed {
-                session
-                    .worker
-                    .push_command(Command::CancelSnapshot { generation });
+                if let Some(worker) = session.worker.as_mut() {
+                    worker.push_command(Command::CancelSnapshot { generation });
+                }
                 return;
             }
             let open_ids: HashSet<u64> = u.docs.keys().copied().collect();
@@ -1759,9 +2019,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                 Ok(ws) => entries.push((DocKey::Workspace, ws)),
                 Err(err) => {
                     log::error!("sync: snapshot workspace: {err:#}");
-                    session
-                        .worker
-                        .push_command(Command::CancelSnapshot { generation });
+                    if let Some(worker) = session.worker.as_mut() {
+                        worker.push_command(Command::CancelSnapshot { generation });
+                    }
                     return;
                 }
             }
@@ -1772,9 +2032,9 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                         Ok(bytes) => entries.push((DocKey::Note(id), bytes)),
                         Err(err) => {
                             log::error!("sync: snapshot open note {id}: {err:#}");
-                            session
-                                .worker
-                                .push_command(Command::CancelSnapshot { generation });
+                            if let Some(worker) = session.worker.as_mut() {
+                                worker.push_command(Command::CancelSnapshot { generation });
+                            }
                             return;
                         }
                     }
@@ -1782,17 +2042,21 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             }
             let mut covers = session.state.seen.clone();
             covers.insert(session.state.device, session.state.uploaded);
-            (generation, covers, session.state.epoch, open_ids, entries)
+            (generation, covers, session.state.epoch, open_ids, entries, cipher)
         };
 
         let all_ids = match self.store.list_doc_ids().await {
             Ok(ids) => ids,
             Err(err) => {
                 log::error!("sync: listing docs for snapshot: {err:#}");
-                if let Some(session) = &mut self.unlocked.as_mut().unwrap().sync {
-                    session
-                        .worker
-                        .push_command(Command::CancelSnapshot { generation });
+                if let Some(worker) = self
+                    .unlocked
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|u| u.sync.as_mut())
+                    .and_then(|s| s.worker.as_mut())
+                {
+                    worker.push_command(Command::CancelSnapshot { generation });
                 }
                 return;
             }
@@ -1804,8 +2068,7 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
             let Ok(Some(sealed)) = self.store.get_doc(id).await else {
                 continue;
             };
-            let cipher = &self.unlocked.as_ref().unwrap().cipher;
-            let Ok(bytes) = open_with(cipher, &sealed, &doc_aad(id)) else {
+            let Ok(bytes) = open_with(&cipher, &sealed, &doc_aad(id)) else {
                 continue;
             };
             let doc = LoroDoc::new();
@@ -1818,21 +2081,26 @@ impl<S: AsyncStore, F: TransportFactory> PwaEngine<S, F> {
                 entries.push((DocKey::Note(id), snap));
             }
         }
-        if let Some(session) = &mut self.unlocked.as_mut().unwrap().sync {
+        if let Some(session) = self
+            .unlocked
+            .borrow_mut()
+            .as_mut()
+            .and_then(|u| u.sync.as_mut())
+        {
             if session.generation != generation {
                 return;
             }
-            if session.remote_apply_failed {
-                session
-                    .worker
-                    .push_command(Command::CancelSnapshot { generation });
-            } else {
-                session.worker.push_command(Command::Snapshot {
-                    batch: Batch(entries),
-                    covers,
-                    epoch,
-                    generation,
-                });
+            if let Some(worker) = session.worker.as_mut() {
+                if session.remote_apply_failed {
+                    worker.push_command(Command::CancelSnapshot { generation });
+                } else {
+                    worker.push_command(Command::Snapshot {
+                        batch: Batch(entries),
+                        covers,
+                        epoch,
+                        generation,
+                    });
+                }
             }
         }
     }

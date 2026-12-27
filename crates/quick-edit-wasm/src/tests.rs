@@ -270,7 +270,7 @@ fn vault_lifecycle_wrong_key_tamper_and_lock_zeroize() {
         let prf_key = [0x11u8; 32];
         let wrong_key = [0x22u8; 32];
 
-        let mut app = PwaEngine::new(store.clone(), bucket.factory());
+        let app = PwaEngine::new(store.clone(), bucket.factory());
         assert!(!app.has_vault().await.unwrap());
         assert!(!app.is_unlocked());
         assert!(app.workspace_snapshot().is_err());
@@ -327,7 +327,7 @@ fn windows_tabs_reorder_move_and_archive_semantics() {
         let bucket = MockS3Bucket::new();
         let store = MemoryStore::new();
         let prf_key = [0x33u8; 32];
-        let mut app = PwaEngine::new(store.clone(), bucket.factory());
+        let app = PwaEngine::new(store.clone(), bucket.factory());
         app.setup_vault(&prf_key, None).await.unwrap();
 
         let w1: u64 = app.workspace_snapshot().unwrap().windows[0]
@@ -407,9 +407,9 @@ fn two_devices_sync_concurrent_edits_compaction_and_third_device_join() {
         let prf_b = [0xB2u8; 32];
         let prf_c = [0xC3u8; 32];
 
-        let mut dev_a =
+        let dev_a =
             PwaEngine::new(MemoryStore::new(), bucket.factory()).with_snapshot_after(3);
-        let mut dev_b =
+        let dev_b =
             PwaEngine::new(MemoryStore::new(), bucket.factory()).with_snapshot_after(3);
 
         dev_a.setup_vault(&prf_a, Some(code.clone())).await.unwrap();
@@ -530,7 +530,7 @@ fn two_devices_sync_concurrent_edits_compaction_and_third_device_join() {
         );
 
         // Brand-new Device C joins purely from the compacted snapshot + remaining logs.
-        let mut dev_c = PwaEngine::new(MemoryStore::new(), bucket.factory());
+        let dev_c = PwaEngine::new(MemoryStore::new(), bucket.factory());
         dev_c.setup_vault(&prf_c, Some(code)).await.unwrap();
         let rc = dev_c.sync_step().await.unwrap();
         assert!(rc.structure_changed);
@@ -553,7 +553,7 @@ fn fault_injection_offline_drop_after_commit_wipe_and_redirect() {
         let code = bucket.sync_code("fault/", [0x77u8; 32]).encode();
         let prf = [0x99u8; 32];
 
-        let mut app = PwaEngine::new(MemoryStore::new(), bucket.factory());
+        let app = PwaEngine::new(MemoryStore::new(), bucket.factory());
         app.setup_vault(&prf, Some(code.clone())).await.unwrap();
         let t1: u64 = app.workspace_snapshot().unwrap().windows[0].tabs[0]
             .id
@@ -587,7 +587,7 @@ fn fault_injection_offline_drop_after_commit_wipe_and_redirect() {
         let _ = app.sync_step().await.unwrap(); // re-uploads everything
         assert!(bucket.object_keys().iter().any(|k| k.ends_with("/head")));
 
-        let mut verifier = PwaEngine::new(MemoryStore::new(), bucket.factory());
+        let verifier = PwaEngine::new(MemoryStore::new(), bucket.factory());
         verifier.setup_vault(&[0x44; 32], Some(code)).await.unwrap();
         verifier.sync_step().await.unwrap();
         assert_eq!(verifier.open_tab(t1).await.unwrap().text, "Resilient note");
@@ -616,7 +616,7 @@ fn corrupted_local_state_and_workspace_recover_cleanly() {
         let store = MemoryStore::new();
         let prf = [0x12; 32];
 
-        let mut app = PwaEngine::new(store.clone(), bucket.factory());
+        let app = PwaEngine::new(store.clone(), bucket.factory());
         app.setup_vault(&prf, None).await.unwrap();
         let t1: u64 = app.workspace_snapshot().unwrap().windows[0].tabs[0]
             .id
@@ -654,7 +654,7 @@ fn placeholder_window_never_leaks_on_record_view_before_first_sync() {
         let bucket = MockS3Bucket::new();
         let code = bucket.sync_code("pair/", [0x88u8; 32]).encode();
 
-        let mut mac = PwaEngine::new(MemoryStore::new(), bucket.factory());
+        let mac = PwaEngine::new(MemoryStore::new(), bucket.factory());
         mac.setup_vault(&[0x01; 32], Some(code.clone())).await.unwrap();
         let mac_t1: u64 = mac.workspace_snapshot().unwrap().windows[0].tabs[0]
             .id
@@ -674,7 +674,7 @@ fn placeholder_window_never_leaks_on_record_view_before_first_sync() {
 
         // Newly paired iPad opens its placeholder tab, fires record_view + flush_dirty
         // BEFORE the first sync_step completes.
-        let mut ipad = PwaEngine::new(MemoryStore::new(), bucket.factory());
+        let ipad = PwaEngine::new(MemoryStore::new(), bucket.factory());
         ipad.setup_vault(&[0x02; 32], Some(code)).await.unwrap();
         let ph_win: u64 = ipad.workspace_snapshot().unwrap().windows[0]
             .id
@@ -698,6 +698,122 @@ fn placeholder_window_never_leaks_on_record_view_before_first_sync() {
         assert_eq!(mac_snap.windows.len(), 1);
         assert_eq!(ipad_snap.windows[0].title, "Expensive Tables");
         assert_eq!(mac_snap.windows[0].title, "Expensive Tables");
+    });
+}
+
+#[test]
+fn close_window_and_edits_succeed_concurrently_during_in_flight_sync_step() {
+    use futures::channel::oneshot;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct GatedTransportFactory {
+        inner: MockTransportFactory,
+        entered: Rc<RefCell<Option<oneshot::Sender<()>>>>,
+        release: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    }
+
+    struct GatedTransport {
+        inner: MockTransport,
+        entered: Rc<RefCell<Option<oneshot::Sender<()>>>>,
+        release: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl TransportFactory for GatedTransportFactory {
+        type Transport = GatedTransport;
+        fn create(&self) -> Self::Transport {
+            GatedTransport {
+                inner: self.inner.create(),
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }
+        }
+    }
+
+    impl HttpTransport for GatedTransport {
+        async fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+            if let Some(tx) = self.entered.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release.borrow_mut().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            self.inner.send(req).await
+        }
+    }
+
+    block_on(async {
+        let bucket = MockS3Bucket::new();
+        let code = bucket.sync_code("conc/", [0x99u8; 32]).encode();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let factory = GatedTransportFactory {
+            inner: bucket.factory(),
+            entered: Rc::new(RefCell::new(Some(entered_tx))),
+            release: Rc::new(RefCell::new(Some(release_rx))),
+        };
+
+        let app = PwaEngine::new(MemoryStore::new(), factory);
+        app.setup_vault(&[0x33; 32], Some(code)).await.unwrap();
+
+        let w1: u64 = app.workspace_snapshot().unwrap().windows[0]
+            .id
+            .parse()
+            .unwrap();
+        let t1: u64 = app.workspace_snapshot().unwrap().windows[0].tabs[0]
+            .id
+            .parse()
+            .unwrap();
+        app.open_tab(t1).await.unwrap();
+        app.apply_edits(
+            t1,
+            &[Utf16Edit {
+                from: 0,
+                to: 0,
+                insert: "# Real Window\nHello".into(),
+            }],
+        )
+        .unwrap();
+        let untitled_win = app.new_window().unwrap();
+        app.flush_dirty().await.unwrap();
+        assert_eq!(app.workspace_snapshot().unwrap().windows.len(), 2);
+
+        // Start sync_step() and suspend it mid-network-GET while running UI edits and
+        // close_window(untitled_win) concurrently on the same engine!
+        let sync_fut = app.sync_step();
+        let ui_fut = async {
+            entered_rx.await.unwrap();
+            // While sync_step() is awaiting HTTP GET, all sync & async UI methods must work!
+            assert!(app.is_unlocked());
+            assert_eq!(app.workspace_snapshot().unwrap().windows.len(), 2);
+            app.apply_edits(
+                t1,
+                &[Utf16Edit {
+                    from: 19,
+                    to: 19,
+                    insert: " world".into(),
+                }],
+            )
+            .unwrap();
+            app.close_window(untitled_win).await.unwrap();
+            let after_close = app.workspace_snapshot().unwrap();
+            assert_eq!(after_close.windows.len(), 1);
+            assert_eq!(after_close.windows[0].id, w1.to_string());
+            let _ = release_tx.send(());
+        };
+
+        let (sync_res, _) = futures::join!(sync_fut, ui_fut);
+        sync_res.unwrap();
+
+        // One more sync_step uploads both the close_window deletion and the concurrent edit.
+        app.sync_step().await.unwrap();
+        let snap = app.workspace_snapshot().unwrap();
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].title, "Real Window");
+        assert_eq!(app.open_tab(t1).await.unwrap().text, "# Real Window\nHello world");
     });
 }
 

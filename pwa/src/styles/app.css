@@ -4,10 +4,20 @@
   box-sizing: border-box;
 }
 
-html,
+html {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--surface-tab-bar);
+}
+
 body {
   margin: 0;
   padding: 0;
+  position: fixed;
+  inset: 0;
   width: 100%;
   height: 100%;
   overflow: hidden;
@@ -22,6 +32,10 @@ body {
   overscroll-behavior: none;
 }
 
+.qe-pwa-top-cap {
+  display: none;
+}
+
 #app {
   width: 100%;
   height: var(--app-height);
@@ -33,17 +47,31 @@ body {
   padding-right: env(safe-area-inset-right, 0px);
 }
 
-/* Solid opaque top cap prevents iPadOS 26 Liquid Glass scroll-edge blur if safe-area-inset-top > 0 */
-#app::before {
-  content: "";
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: env(safe-area-inset-top, 0px);
-  background-color: var(--surface-tab-bar);
-  z-index: 50;
-  pointer-events: none;
+/*
+ * On iPadOS 26+ standalone PWAs, WebKit applies a Liquid Glass scroll-edge blur across the
+ * top ~44px unless a REAL (non-pseudo-element), full-width, opaque, hit-testable fixed element
+ * (>= 12px tall) occupies the top edge. This cap matches Frame's outer bezel and clears the
+ * blur whether or not viewport-fit=cover is cached on the Home Screen webclip.
+ */
+@media (display-mode: standalone) {
+  :root {
+    --pwa-top-cap: max(env(safe-area-inset-top, 0px), 16px);
+  }
+
+  .qe-pwa-top-cap {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--pwa-top-cap);
+    background-color: var(--surface-tab-bar);
+    z-index: 9999;
+  }
+
+  #app {
+    padding-top: var(--pwa-top-cap);
+  }
 }
 
 /* ================= 4 - Frame Shell ================= */

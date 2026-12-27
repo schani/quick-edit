@@ -229,4 +229,75 @@ test.describe('QuickEdit iPad PWA (4 - Frame + real WASM + IndexedDB)', () => {
     await ctxA.close();
     await ctxB.close();
   });
+
+  test('closes an empty Untitled window cleanly and types without aliasing errors while slow S3 sync is in flight', async ({
+    browser,
+  }) => {
+    const syncCode = s3.makeSyncCode('close-win/');
+    const ctx = await browser.newContext({ viewport: { width: 1194, height: 834 } });
+    await injectPrf(ctx, 0x55);
+    const page = await ctx.newPage();
+
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/index.html');
+    // Real non-pseudo-element top cap exists for iPadOS 26 standalone blur suppression.
+    await expect(page.locator('.qe-pwa-top-cap')).toHaveCount(1);
+
+    await page.getByTestId('scan-qr-btn').click();
+    await page.getByTestId('sync-code-input').fill(syncCode);
+    await page.getByTestId('sync-code-submit-btn').click();
+    await page.getByTestId('finish-faceid-setup-btn').click();
+    await expect(page.locator('[data-screen="workspace"]')).toBeVisible();
+
+    await page.locator('.cm-content').click();
+    await page.keyboard.type('# Main Note\nBody text');
+    await expect(page.getByTestId('sync-status-btn')).toContainText('Up to Date');
+
+    // Create an extra empty "Untitled" window and let it sync.
+    await page.getByTestId('new-window-btn').click();
+    await expect(page.locator('.qe-window-tile')).toHaveCount(2);
+    await expect(page.locator('.qe-window-tile.is-active .qe-window-tile-title')).toHaveText(
+      'Untitled',
+    );
+    await expect(page.getByTestId('sync-status-btn')).toContainText('Up to Date');
+
+    // Simulate real VPN / Cloudflare R2 latency so sync_step() stays in flight across UI actions.
+    s3.setDelayMs(350);
+
+    // Trigger Sync Now, then immediately close the Untitled window while sync_step() is in flight!
+    await page.getByTestId('sync-status-btn').click();
+    await page.getByRole('button', { name: 'Sync Now' }).click();
+    await page.getByTestId('sync-status-btn').click();
+    await expect(page.getByTestId('close-current-window-btn')).toHaveText(
+      'Close “Untitled” Window',
+    );
+    await page.getByTestId('close-current-window-btn').click();
+
+    // Untitled window must disappear immediately with zero WASM aliasing errors.
+    await expect(page.locator('.qe-window-tile')).toHaveCount(1);
+    await expect(page.locator('.qe-window-tile.is-active .qe-window-tile-title')).toHaveText(
+      'Main Note',
+    );
+
+    // Also type concurrently while slow sync is active.
+    await page.locator('.cm-content').click();
+    await page.keyboard.press('End');
+    await page.keyboard.type('\nTyped during slow sync');
+
+    s3.setDelayMs(0);
+    await expect(page.getByTestId('word-status')).toContainText('saved');
+    await expect(page.getByTestId('sync-status-btn')).toContainText('Up to Date');
+
+    // Reload and unlock -> Untitled window must stay gone!
+    await page.reload();
+    await page.getByTestId('unlock-faceid-btn').click();
+    await expect(page.locator('[data-screen="workspace"]')).toBeVisible();
+    await expect(page.locator('.qe-window-tile')).toHaveCount(1);
+    await expect(page.locator('.cm-content')).toContainText('Typed during slow sync');
+
+    expect(pageErrors).toEqual([]);
+    await ctx.close();
+  });
 });

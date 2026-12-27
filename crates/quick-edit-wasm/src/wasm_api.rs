@@ -50,7 +50,7 @@ impl WasmApp {
     }
 
     pub async fn setup_vault(
-        &mut self,
+        &self,
         prf_key: &[u8],
         sync_code: Option<String>,
     ) -> Result<(), JsValue> {
@@ -61,16 +61,16 @@ impl WasmApp {
             .map_err(js_err)
     }
 
-    pub async fn unlock(&mut self, prf_key: &[u8]) -> Result<(), JsValue> {
+    pub async fn unlock(&self, prf_key: &[u8]) -> Result<(), JsValue> {
         let key = parse_key(prf_key)?;
         self.engine.unlock(&key).await.map_err(js_err)
     }
 
-    pub async fn lock(&mut self) {
+    pub async fn lock(&self) {
         self.engine.lock().await;
     }
 
-    pub async fn join_sync(&mut self, prf_key: &[u8], sync_code: &str) -> Result<(), JsValue> {
+    pub async fn join_sync(&self, prf_key: &[u8], sync_code: &str) -> Result<(), JsValue> {
         let key = parse_key(prf_key)?;
         self.engine
             .join_sync(&key, sync_code)
@@ -78,7 +78,7 @@ impl WasmApp {
             .map_err(js_err)
     }
 
-    pub fn set_active(&mut self, active: bool) {
+    pub fn set_active(&self, active: bool) {
         self.engine.set_active(active);
     }
 
@@ -87,46 +87,46 @@ impl WasmApp {
         serde_wasm_bindgen::to_value(&snap).map_err(js_err)
     }
 
-    pub async fn open_tab(&mut self, tab_id: &str) -> Result<JsValue, JsValue> {
+    pub async fn open_tab(&self, tab_id: &str) -> Result<JsValue, JsValue> {
         let id = parse_id(tab_id)?;
         let opened = self.engine.open_tab(id).await.map_err(js_err)?;
         serde_wasm_bindgen::to_value(&opened).map_err(js_err)
     }
 
-    pub fn apply_edits(&mut self, tab_id: &str, edits: JsValue) -> Result<JsValue, JsValue> {
+    pub fn apply_edits(&self, tab_id: &str, edits: JsValue) -> Result<JsValue, JsValue> {
         let id = parse_id(tab_id)?;
         let edits: Vec<Utf16Edit> = serde_wasm_bindgen::from_value(edits).map_err(js_err)?;
         let ack = self.engine.apply_edits(id, &edits).map_err(js_err)?;
         serde_wasm_bindgen::to_value(&ack).map_err(js_err)
     }
 
-    pub async fn flush_dirty(&mut self) -> Result<(), JsValue> {
+    pub async fn flush_dirty(&self) -> Result<(), JsValue> {
         self.engine.flush_dirty().await.map_err(js_err)
     }
 
-    pub async fn sync_step(&mut self) -> Result<JsValue, JsValue> {
+    pub async fn sync_step(&self) -> Result<JsValue, JsValue> {
         let report = self.engine.sync_step().await.map_err(js_err)?;
         serde_wasm_bindgen::to_value(&report).map_err(js_err)
     }
 
-    pub fn new_window(&mut self) -> Result<String, JsValue> {
+    pub fn new_window(&self) -> Result<String, JsValue> {
         Ok(self.engine.new_window().map_err(js_err)?.to_string())
     }
 
-    pub fn select_window(&mut self, window_id: &str) -> Result<(), JsValue> {
+    pub fn select_window(&self, window_id: &str) -> Result<(), JsValue> {
         self.engine
             .select_window(parse_id(window_id)?)
             .map_err(js_err)
     }
 
-    pub async fn close_window(&mut self, window_id: &str) -> Result<(), JsValue> {
+    pub async fn close_window(&self, window_id: &str) -> Result<(), JsValue> {
         self.engine
             .close_window(parse_id(window_id)?)
             .await
             .map_err(js_err)
     }
 
-    pub fn new_tab(&mut self, window_id: &str) -> Result<String, JsValue> {
+    pub fn new_tab(&self, window_id: &str) -> Result<String, JsValue> {
         Ok(self
             .engine
             .new_tab(parse_id(window_id)?)
@@ -134,13 +134,13 @@ impl WasmApp {
             .to_string())
     }
 
-    pub fn select_tab(&mut self, window_id: &str, tab_id: &str) -> Result<(), JsValue> {
+    pub fn select_tab(&self, window_id: &str, tab_id: &str) -> Result<(), JsValue> {
         self.engine
             .select_tab(parse_id(window_id)?, parse_id(tab_id)?)
             .map_err(js_err)
     }
 
-    pub async fn close_tab(&mut self, window_id: &str, tab_id: &str) -> Result<(), JsValue> {
+    pub async fn close_tab(&self, window_id: &str, tab_id: &str) -> Result<(), JsValue> {
         self.engine
             .close_tab(parse_id(window_id)?, parse_id(tab_id)?)
             .await
@@ -148,7 +148,7 @@ impl WasmApp {
     }
 
     pub fn reorder_tab(
-        &mut self,
+        &self,
         window_id: &str,
         tab_id: &str,
         insert_at: usize,
@@ -159,7 +159,7 @@ impl WasmApp {
     }
 
     pub fn move_tab_to_window(
-        &mut self,
+        &self,
         tab_id: &str,
         target_window_id: Option<String>,
         insert_at: Option<usize>,
@@ -177,7 +177,7 @@ impl WasmApp {
 
     #[allow(clippy::too_many_arguments)]
     pub fn record_view(
-        &mut self,
+        &self,
         window_id: &str,
         tab_id: &str,
         sel_start: usize,

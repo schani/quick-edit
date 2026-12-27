@@ -6,6 +6,7 @@ export interface MockS3Server {
   bucket: string;
   makeSyncCode(prefix?: string, key?: Buffer): string;
   setFault(fault: { status?: number; noSuchBucket?: boolean } | null): void;
+  setDelayMs(delayMs: number): void;
   wipe(): void;
   objectKeys(): string[];
   close(): Promise<void>;
@@ -23,6 +24,7 @@ export async function startMockS3Server(bucketName = 'qe-e2e'): Promise<MockS3Se
   const objects = new Map<string, { body: Buffer; etag: string }>();
   let nextEtag = 0;
   let fault: { status?: number; noSuchBucket?: boolean } | null = null;
+  let delayMs = 0;
 
   const setCors = (req: http.IncomingMessage, res: http.ServerResponse) => {
     const origin = req.headers.origin ?? '*';
@@ -44,6 +46,7 @@ export async function startMockS3Server(bucketName = 'qe-e2e'): Promise<MockS3Se
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
+      const handle = () => {
       const body = Buffer.concat(chunks);
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       const path = url.pathname.replace(/^\/+/, '');
@@ -113,6 +116,12 @@ export async function startMockS3Server(bucketName = 'qe-e2e'): Promise<MockS3Se
 
       res.writeHead(405);
       res.end();
+      };
+      if (delayMs > 0) {
+        setTimeout(handle, delayMs);
+      } else {
+        handle();
+      }
     });
   });
 
@@ -139,6 +148,9 @@ export async function startMockS3Server(bucketName = 'qe-e2e'): Promise<MockS3Se
     },
     setFault(next) {
       fault = next;
+    },
+    setDelayMs(ms) {
+      delayMs = ms;
     },
     wipe() {
       objects.clear();

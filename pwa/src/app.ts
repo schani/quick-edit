@@ -978,10 +978,15 @@ export class QuickEditApp {
       const closeWinBtn = document.createElement('button');
       closeWinBtn.type = 'button';
       closeWinBtn.className = 'qe-btn';
-      closeWinBtn.textContent = 'Close Current Window';
+      closeWinBtn.dataset.testid = 'close-current-window-btn';
+      const winLabel = curWin.title || 'Untitled';
+      const shortLabel = winLabel.length > 24 ? `${winLabel.slice(0, 23)}…` : winLabel;
+      closeWinBtn.textContent = `Close “${shortLabel}” Window`;
       closeWinBtn.addEventListener('click', () => {
         this.closeModal();
-        void this.handleCloseWindow(curWin.id);
+        void this.handleCloseWindow(curWin.id).catch((err) => {
+          console.error('closing window failed:', err);
+        });
       });
       actionsSection.appendChild(closeWinBtn);
     }

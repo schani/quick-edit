@@ -1,4 +1,4 @@
-const CACHE_NAME = 'quick-edit-pwa-v2';
+const CACHE_NAME = 'quick-edit-pwa-v3';
 
 const PRECACHE_URLS = [
   './',
@@ -47,7 +47,7 @@ self.addEventListener('fetch', (event) => {
   if (req.mode === 'navigate' || url.pathname.endsWith('/index.html')) {
     // Network-first for HTML so new deploys take effect immediately, with offline fallback.
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-cache' })
         .then((resp) => {
           if (resp.ok) {
             const copy = resp.clone();
